@@ -29,7 +29,7 @@ cbuffer C : register(b0)
     float TOL;  // interface mask: brightness tolerance, evidence needed
     uint NEED;
     uint RAD;   // growing radius
-    uint pad0;
+    float FS;   // fast variant: full size / analysis size
 };
 
 RWStructuredBuffer<float> A0 : register(u0);

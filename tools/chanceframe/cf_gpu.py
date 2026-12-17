@@ -20,7 +20,7 @@ U, S = wgpu.BufferUsage, wgpu.ShaderStage
 CB_FIELDS = (
     ("H", "I"), ("W", "I"), ("BS", "I"), ("R", "i"), ("LAM", "f"), ("FIRST", "I"), ("PH", "I"), ("PW", "I"),
     ("SUB", "I"), ("WIN", "I"), ("TURN", "I"), ("MOVED", "I"), ("ANG", "f"), ("DY", "f"), ("F", "f"), ("PART", "f"),
-    ("TOL", "f"), ("NEED", "I"), ("RAD", "I"), ("pad0", "I"),
+    ("TOL", "f"), ("NEED", "I"), ("RAD", "I"), ("FS", "f"),
 )  # fmt: skip
 CB_FMT = "<" + "".join(t for _, t in CB_FIELDS)
 CB_SIZE = struct.calcsize(CB_FMT)

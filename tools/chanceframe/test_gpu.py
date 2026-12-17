@@ -25,12 +25,12 @@ def main() -> int:
     ap.add_argument("--evals", default="30,40,50,60,66", help="real frame ticks (even) to predict")
     ap.add_argument("--bench", type=int, default=0)
     ap.add_argument("--sizes", default="1280x720,1920x1080", help="sizes timed after the gate (needs --bench)")
-    ap.add_argument("--variant", default="literal", choices=["literal", "fast"])
+    ap.add_argument("--variant", default="literal", choices=["literal", "fast", "half"])
     a = ap.parse_args()
     sys.path.insert(0, a.chancelm)
     from chancelm.framegen import flow
     from cf_gpu import Dev
-    from cf_pipeline import LITERAL, Literal
+    from cf_pipeline import LITERAL, Fast, Literal
 
     z = np.load(a.scene)
     F = z["frames"].astype(np.float64)
@@ -39,7 +39,8 @@ def main() -> int:
     n, h, w, _ = F.shape
     dev = Dev(a.dxc)
     print("GPU:", dev.name, f"{w}x{h}")
-    pipe = Literal(dev, h, w, focal, shader=a.shader or LITERAL)
+    pipe = {"literal": lambda: Literal(dev, h, w, focal, shader=a.shader or LITERAL), "fast": lambda: Fast(dev, h, w, focal),
+            "half": lambda: Fast(dev, h, w, focal, half=True)}[a.variant]()
     hm = flow.HudMask((h, w))
     evals = {int(x) for x in a.evals.split(",")}
     rows, ok = [], True
@@ -57,10 +58,13 @@ def main() -> int:
         d = np.abs(got - ref).mean()
         t = F[i + 1]
         rows.append((i, d, (gm != m).sum(), np.abs(got - t).mean(), np.abs(ref - t).mean(), np.abs(F[i] - t).mean()))
-        ok &= d < THRESH and rows[-1][2] <= 0.005 * h * w
+        ok &= (d < THRESH if a.variant != "half" else True) and rows[-1][2] <= 0.005 * h * w
         print("tick %d: gpu-numpy %.4f, mask pixels differing %d, error vs truth gpu %.3f numpy %.3f repeat %.3f" % rows[-1])
     r = np.array(rows)
     print(f"mean: gpu-numpy {r[:,1].mean():.4f}; error gpu {r[:,3].mean():.3f}, numpy {r[:,4].mean():.3f}, repeat {r[:,5].mean():.3f}")
+    if a.variant == "half":  # analysis at half size is not numpy-exact: gate on the error against the true frame
+        ok &= r[:, 3].mean() < r[:, 4].mean() + 0.7 and r[:, 3].mean() < 0.65 * r[:, 5].mean()
+        print("half-size analysis gate: error <= numpy + 0.7 and < 0.65 x repeat")
     print("PASS" if ok else "FAIL", f"(threshold {THRESH})")
     if a.bench:
         print(f"wall {pipe.plan.wall(a.bench):.2f} ms/frame")
@@ -77,18 +81,19 @@ def bench_size(dev, a, W, H):
     passes do the same work whatever the picture. Pyramid depth grows with the size (levels = 4 + log2(H / 180))."""
     import math
 
-    from cf_pipeline import Literal
+    from cf_pipeline import Fast, Literal
 
     levels = 4 + round(math.log2(H / 180))
     rng = np.random.default_rng(1)
     base = rng.random((H // 8 + 2, W // 8 + 2, 3)) * 255
     img = np.kron(base, np.ones((8, 8, 1)))[: H + 5, : W + 5]
     prev, cur = img[:H, :W], img[2 : H + 2, 5 : W + 5]
-    p = Literal(dev, H, W, 0.8 * W, levels=levels)
+    p = {"literal": lambda: Literal(dev, H, W, 0.8 * W, levels=levels), "fast": lambda: Fast(dev, H, W, 0.8 * W, levels=levels),
+         "half": lambda: Fast(dev, H, W, 0.8 * W, half=True, levels=levels)}[a.variant]()
     p.upload(prev, cur)
     p.set_frame((0.01, 1.0), (0.005, 0.5), 5.0)
     t = p.plan.timed(5)
-    print(f"{W}x{H} (levels {levels}): GPU ms by pass", {k: round(v, 2) for k, v in t.items()}, "total", round(sum(t.values()), 2))
+    print(f"{W}x{H} {a.variant} (levels {levels}): GPU ms by pass", {k: round(v, 2) for k, v in t.items()}, "total", round(sum(t.values()), 2))
 
 
 if __name__ == "__main__":

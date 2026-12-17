@@ -66,3 +66,71 @@ class Literal:
     def result(self):
         n = self.h * self.w
         return self.dev.read(self.b["out"], n * 3).reshape(self.h, self.w, 3), self.dev.read(self.b["mask"], n).reshape(self.h, self.w) > 0.5
+
+
+FAST = SHADER_DIR / "chanceframe_fast.hlsl"
+LIT = LITERAL
+
+
+class Fast:
+    """The fast passes. half=False: analysis at full size (must still match numpy); half=True: brightness,
+    pyramid, block search and per-pixel choice at half size, the picture sampled at full size (quality gate)."""
+
+    def __init__(self, dev: Dev, h, w, focal, half=False, block=24, levels=4, cs=3, refine=1, lam=0.5, winc=None):
+        self.dev, self.h, self.w, self.half = dev, h, w, half
+        winc = winc or (2 if half else 5)
+        s = 2 if half else 1
+        ha, wa = h // s, w // s
+        fa = focal / s
+        n, na = h * w, ha * wa
+        B = dev.buffer
+        self.b = b = {k: B(v) for k, v in dict(prev=n*3, cur=n*3, wprev=n*3, wcur=n*3, out=n*3, mask0=n, mask=n, score=n,
+                      l0=na, t1=na, field=na * 2, zero=2).items()}  # fmt: skip
+        dev.write(b["score"], np.zeros(n)); dev.write(b["zero"], np.zeros(2))  # noqa: E702
+        lv = levels - (1 if half else 0)
+        b0 = block // s
+        self.sizes = [(ha >> l, wa >> l) for l in range(lv)]
+        bs = [max(b0 >> l, 2) if l else b0 for l in range(lv)]
+        self.lp = [B(a * c) for a, c in self.sizes]
+        self.lc = [B(a * c) for a, c in self.sizes]
+        self.mv = [B((a // q) * (c // q) * 2) for (a, c), q in zip(self.sizes, bs)]
+        P = self.plan = Plan(dev)
+        self.hud = P.add(LIT, "CSHud", [b["prev"], b["cur"], b["score"], b["mask0"]], g2(h, w), H=h, W=w, TOL=3.0, NEED=6, MOVED=1)
+        P.add(LIT, "CSGrow", [b["mask0"], b["mask"]], g2(h, w), H=h, W=w, RAD=2)
+        P.add(FAST, "CSWithoutPix", [b["cur"], b["mask"], b["wcur"]], g2(h, w), H=h, W=w)
+        if half:
+            P.add(FAST, "CSLumaHalf", [b["prev"], b["mask"], b["l0"]], g2(ha, wa), H=h, W=w)
+            P.add(FAST, "CSLumaHalf", [b["cur"], b["mask"], self.lc[0]], g2(ha, wa), H=h, W=w)
+        else:
+            P.add(FAST, "CSWithoutPix", [b["prev"], b["mask"], b["wprev"]], g2(h, w), H=h, W=w)
+            P.add(LIT, "CSLuma", [b["wprev"], b["l0"]], g2(h, w), H=h, W=w)
+            P.add(LIT, "CSLuma", [b["wcur"], self.lc[0]], g2(h, w), H=h, W=w)
+        self.turn = P.add(LIT, "CSTurn", [b["l0"], b["t1"]], g2(ha, wa), H=ha, W=wa, F=fa)
+        self.shy = P.add(LIT, "CSShiftY", [b["t1"], self.lp[0]], g2(ha, wa), H=ha, W=wa)
+        for l in range(1, lv):
+            a, c = self.sizes[l - 1]
+            for pyr in (self.lp, self.lc):
+                P.add(LIT, "CSHalf", [pyr[l - 1], pyr[l]], g2(a // 2, c // 2), H=a, W=c)
+        for l in range(lv - 1, -1, -1):
+            a, c = self.sizes[l]
+            first = l == lv - 1
+            ph, pw = (1, 1) if first else (self.sizes[l + 1][0] // bs[l + 1], self.sizes[l + 1][1] // bs[l + 1])
+            par = b["zero"] if first else self.mv[l + 1]
+            P.add(FAST, "CSSearchWG", [self.lp[l], self.lc[l], par, self.mv[l]], (c // bs[l], a // bs[l], 1), H=a, W=c,
+                  BS=bs[l], R=cs if first else refine, LAM=lam, FIRST=int(first), PH=ph, PW=pw, SUB=int(l == 0))  # fmt: skip
+        P.add(FAST, "CSPickFused", [self.lp[0], self.lc[0], self.mv[0], b["field"]], g2(ha, wa), defines=(f"WINC={winc}",), H=ha, W=wa, BS=b0)
+        self.final = P.add(FAST, "CSFinalH", [b["wcur"], b["mask"], b["cur"], b["field"], b["out"]], g2(h, w), H=h, W=w,
+                           PH=ha, PW=wa, FS=float(s), F=focal, PART=0.5)  # fmt: skip
+        self.s = s
+
+    def set_frame(self, turn_prev, turn_next, moved, part=0.5):
+        s = self.s
+        self.hud.cb["MOVED"] = int(moved >= 2.0)
+        self.turn.cb.update(ANG=turn_prev[0], DY=turn_prev[1] / s)
+        self.shy.cb.update(DY=turn_prev[1] / s)
+        self.final.cb.update(TURN=1, ANG=turn_next[0], DY=turn_next[1], PART=part)
+        for p in self.plan.passes:
+            p.push()
+
+    upload = Literal.upload
+    result = Literal.result
