@@ -12,6 +12,16 @@ NVIDIA CARDS ONLY. AMD cards (e.g. RX 580) do not work.
 No game files are included. / Nenhum arquivo do jogo incluso.
 
 PT-BR
+COMO ABRIR (NOVO LANCADOR: Samogon.cmd)
+1. De dois cliques em Samogon.cmd, dentro da pasta AURA.
+2. Clique em "Escolher..." e selecione o .exe do jogo uma vez so (o lancador lembra).
+3. Escolha o modo: Sbalanceado (padrao), Qualidade ou Maximo FPS. Os detalhes ficam em
+   "Configuracoes avancadas" (FPS, escala de render, upscaler, geracao de quadros, raytracing).
+4. Aperte o botao grande (Enter tambem funciona). O alambique no canto anima enquanto os
+   shaders sao preparados na primeira vez: espere a porcentagem chegar a 100.
+Relatorio: "Montar relatorio" gera um zip para o autor. Logs: "Abrir logs".
+Os arquivos aura.cmd e configure.cmd antigos continuam funcionando.
+
 ATUALIZAR DA v1.0.0, v1.0.1 OU v1.0.2 PARA A v1.0.3 (sem baixar tudo de novo)
 1. Feche o jogo.
 2. Baixe o zip UPDATE da release e extraia por cima da sua pasta AURA (substituir tudo).
@@ -35,6 +45,16 @@ INSTALAR DO ZERO
 Logs: logs\play.log, e cada execucao em logs\old.
 
 EN
+HOW TO START (NEW LAUNCHER: Samogon.cmd)
+1. Double-click Samogon.cmd in the AURA folder.
+2. Click "Choose..." and pick the game's .exe file once (the launcher remembers it).
+3. Pick a mode: Balanced (default), Quality or Maximum FPS. For the details open
+   "Advanced settings" (FPS, render scale, upscaler, frame generation, ray tracing).
+4. Press the big button (Enter also works). The still in the corner runs while the
+   shaders are prepared the first time: wait for the percentage to reach 100.
+Reports: "Build report" makes a zip for the maintainer. Logs: "Open logs".
+The old aura.cmd and configure.cmd still work.
+
 UPDATE FROM v1.0.0, v1.0.1 OR v1.0.2 TO v1.0.3 (no full download)
 1. Close the game.
 2. Download the UPDATE zip from the release and extract it over your AURA folder (replace all).
