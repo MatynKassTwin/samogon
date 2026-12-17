@@ -22,8 +22,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SHADER = ROOT / "shaders" / "chancescale" / "chancescale.hlsl"
 
 
-def compile_spirv(dxc: str, entry: str, out: pathlib.Path) -> bytes:
-    cmd = [dxc, "-spirv", "-fspv-target-env=vulkan1.1", "-DCS_OUT_BUFFER", "-T", "cs_6_6", "-E", entry, str(SHADER), "-Fo", str(out)]
+def compile_spirv(dxc: str, entry: str, out: pathlib.Path, shader: pathlib.Path = SHADER, defines: tuple = ()) -> bytes:
+    cmd = [dxc, "-spirv", "-fspv-target-env=vulkan1.1", "-DCS_OUT_BUFFER", *[f"-D{d}" for d in defines], "-T", "cs_6_6", "-E", entry, str(shader), "-Fo", str(out)]
     subprocess.run(cmd, check=True, capture_output=True, text=True)
     return out.read_bytes()
 
@@ -53,6 +53,11 @@ def main() -> int:
     ap.add_argument("--dxc", default="dxc")
     ap.add_argument("--h", type=int, default=90)
     ap.add_argument("--w", type=int, default=160)
+    ap.add_argument("--input", help="low-res picture as .npy float (h, w, 3), 0..255; replaces the synthetic one")
+    ap.add_argument("--save", help="write the GPU result to this .npy file")
+    ap.add_argument("--shader", default=str(SHADER), help="HLSL file to test")
+    ap.add_argument("--entries", default="CSBase,CSGrad,CSApply", help="entry points, run in this order (one per pass)")
+    ap.add_argument("--define", action="append", default=[], help="extra dxc -D define, repeatable")
     ap.add_argument("--bench", type=int, default=0, help="frames to time after the check (0 = skip)")
     a = ap.parse_args()
     sys.path.insert(0, a.chancelm)
@@ -60,9 +65,9 @@ def main() -> int:
 
     m = ChanceScale.load(a.model)
     assert m.s == 2 and m.p == 7 and len(m.str_edges) <= 4 and len(m.coh_edges) <= 4
-    h, w = a.h, a.w
+    lr = np.load(a.input).astype(np.float64) if a.input else test_image(a.h, a.w)
+    h, w = lr.shape[:2]
     H, W = 2 * h, 2 * w
-    lr = test_image(h, w)
     ref = m.upscale(lr)
 
     adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
@@ -70,7 +75,8 @@ def main() -> int:
     dev = adapter.request_device_sync(required_features=["timestamp-query"] if has_ts else [])
     print("GPU:", dev.adapter.info["device"])
     tmp = pathlib.Path(tempfile.mkdtemp())
-    mods = {e: dev.create_shader_module(code=compile_spirv(a.dxc, e, tmp / f"{e}.spv")) for e in ("CSBase", "CSGrad", "CSApply")}
+    names = tuple(a.entries.split(","))
+    mods = {e: dev.create_shader_module(code=compile_spirv(a.dxc, e, tmp / f"{e}.spv", pathlib.Path(a.shader), tuple(a.define))) for e in names}
 
     se = list(m.str_edges) + [0.0] * (4 - len(m.str_edges))
     ce = list(m.coh_edges) + [0.0] * (4 - len(m.coh_edges))
@@ -110,7 +116,6 @@ def main() -> int:
         {"binding": 6, "resource": {"buffer": obuf, "offset": 0, "size": obuf.size}},
     ])
     pl = dev.create_pipeline_layout(bind_group_layouts=[layout])
-    names = ("CSBase", "CSGrad", "CSApply")
     pipes = {e: dev.create_compute_pipeline(layout=pl, compute={"module": mods[e], "entry_point": e}) for e in names}
 
     def record(enc, qs=None):
@@ -130,6 +135,8 @@ def main() -> int:
     rb.map_sync(wgpu.MapMode.READ)
     got = np.frombuffer(rb.read_mapped(), np.float32).reshape(H, W, 4)[..., :3] * 255.0
 
+    if a.save:
+        np.save(a.save, got)
     d = np.abs(got - ref)
     print(f"size {w}x{h} -> {W}x{H}, LUT {'on' if m.lut is not None else 'off'}")
     print(f"mean abs diff {d.mean():.5f} /255, max {d.max():.3f}, pixels > 0.5: {100.0 * (d > 0.5).mean():.3f} %")
@@ -148,15 +155,15 @@ def main() -> int:
         wall = (time.perf_counter() - t0) / a.bench * 1000
         print(f"bench {a.bench} frames, wall time per frame (3 passes): {wall:.3f} ms")
         if has_ts:
-            qs = dev.create_query_set(type="timestamp", count=6)
-            res = dev.create_buffer(size=6 * 8, usage=U.QUERY_RESOLVE | U.COPY_SRC)
-            rd = dev.create_buffer(size=6 * 8, usage=U.COPY_DST | U.MAP_READ)
-            tot = np.zeros(3)
+            qs = dev.create_query_set(type="timestamp", count=2 * len(names))
+            res = dev.create_buffer(size=2 * len(names) * 8, usage=U.QUERY_RESOLVE | U.COPY_SRC)
+            rd = dev.create_buffer(size=2 * len(names) * 8, usage=U.COPY_DST | U.MAP_READ)
+            tot = np.zeros(len(names))
             n = max(5, min(a.bench, 30))
             for _ in range(n):
                 e = dev.create_command_encoder(); record(e, qs)
-                e.resolve_query_set(qs, 0, 6, res, 0)
-                e.copy_buffer_to_buffer(res, 0, rd, 0, 48)
+                e.resolve_query_set(qs, 0, 2 * len(names), res, 0)
+                e.copy_buffer_to_buffer(res, 0, rd, 0, 2 * len(names) * 8)
                 dev.queue.submit([e.finish()])
                 rd.map_sync(wgpu.MapMode.READ)
                 t = np.frombuffer(rd.read_mapped(), np.uint64).astype(np.float64); rd.unmap()
