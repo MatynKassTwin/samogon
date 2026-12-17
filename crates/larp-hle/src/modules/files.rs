@@ -255,17 +255,37 @@ const BLOCKED: &str = r"\\?\LARP_BLOCKED_PATH\x";
 /// True for a path that leaves the title's files: UNC (`\\server\share`),
 /// device (`\\.\`), NT-namespace (`\??\`) and `\\?\` non-drive
 /// (`\\?\UNC\`, `\\?\Volume{..}`) forms, with either separator.
-/// `\\?\C:\..` is a drive path and stays. `LARP_ALLOW_HOST_PATHS=1` lifts it.
+/// `\\?\C:\..` is a drive path and stays. `\\.\pipe\NAME` (named pipes) stays,
+/// with no `..` after it. `LARP_ALLOW_HOST_PATHS=1` lifts it.
 fn forbidden<T: Copy + Into<u32>>(path: &[T]) -> bool {
-    let at = |i: usize| path.get(i).map_or(0, |&c| c.into());
-    let sep = |c: u32| c == u32::from(b'\\') || c == u32::from(b'/');
+    // Separators unified and ASCII letters lower-cased, so the checks below
+    // are case-insensitive and see `/` as `\`.
+    let at = |i: usize| {
+        path.get(i).map_or(0, |&c| {
+            let c: u32 = c.into();
+            match u8::try_from(c) {
+                Ok(b'/') => u32::from(b'\\'),
+                Ok(b) => u32::from(b.to_ascii_lowercase()),
+                Err(_) => c,
+            }
+        })
+    };
+    let sep = |c: u32| c == u32::from(b'\\');
     let q = u32::from(b'?');
+    let dot = u32::from(b'.');
+    let pipe = sep(at(0))
+        && sep(at(1))
+        && at(2) == dot
+        && sep(at(3))
+        && "pipe".bytes().enumerate().all(|(i, b)| at(4 + i) == u32::from(b))
+        && sep(at(8))
+        && !(9..path.len()).any(|i| at(i) == dot && at(i + 1) == dot);
     let forbidden = if sep(at(0)) && sep(at(1)) {
         !(matches!(at(2), c if c == q) && sep(at(3)) && char::from_u32(at(4)).is_some_and(|c| c.is_ascii_alphabetic()) && at(5) == u32::from(b':'))
     } else {
         sep(at(0)) && at(1) == q && at(2) == q && sep(at(3))
     };
-    forbidden && !allow_host_paths()
+    forbidden && !pipe && !allow_host_paths()
 }
 
 fn allow_host_paths() -> bool {
@@ -1157,7 +1177,7 @@ mod tests {
     #[test]
     fn refuses_unc_device_and_nt_paths() {
         for p in [
-            r"\\server\share\f", "//server/share/f", r"\\.\pipe\x", r"\\.\PhysicalDrive0", r"\??\C:\x", r"\\?\UNC\s\sh\f",
+            r"\\server\share\f", "//server/share/f", r"\\.\PhysicalDrive0", r"\??\C:\x", r"\\?\UNC\s\sh\f",
             r"\\?\Volume{1234}\f", r"\\?\GLOBALROOT\Device\x", "//?/UNC/s/sh/f",
         ] {
             assert!(forbidden(&utf16(p)), "{p}");
@@ -1167,5 +1187,40 @@ mod tests {
             assert!(!forbidden(&utf16(p)), "{p}");
         }
         assert_eq!(from_zutf16(&blocked()), BLOCKED);
+    }
+
+    #[test]
+    fn named_pipes_are_allowed() {
+        for p in [
+            r"\\.\pipe\x",
+            r"\\.\PIPE\x",
+            r"\\.\Pipe\some name",
+            "//./pipe/x",
+            "//.\\Pipe/x",
+            r"\\.\pipe\",
+        ] {
+            assert!(!forbidden(&utf16(p)), "{p}");
+            assert!(!forbidden(p.as_bytes()), "{p}");
+        }
+    }
+
+    #[test]
+    fn other_device_and_pipe_lookalikes_stay_refused() {
+        for p in [
+            r"\\.\pipex\x",
+            r"\\.\pipe",
+            r"\\.\piped\x",
+            r"\\.\PhysicalDrive0",
+            r"\\.\pipe\..\PhysicalDrive0",
+            "//./pipe/../PhysicalDrive0",
+            r"\\.\C:\x",
+            r"\\server\pipe\x",
+            r"\\?\UNC\pipe\x",
+            r"\??\pipe\x",
+            r"\\?\GLOBALROOT\pipe\x",
+        ] {
+            assert!(forbidden(&utf16(p)), "{p}");
+            assert!(forbidden(p.as_bytes()), "{p}");
+        }
     }
 }

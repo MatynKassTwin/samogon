@@ -148,14 +148,45 @@ const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
 
 /// The flags a host-bound load gets, or `None` to refuse it. A name that
 /// reaches the host is one `HostPolicy` allows by its file name; the title's
-/// own flags and path must not widen that: a name with a directory part (a
-/// drive or UNC path, a stream) is refused, and a bare name is searched in
-/// SYSTEM32 only, whatever search flags the title passed.
+/// own flags and path must not widen that. A bare name is searched in SYSTEM32
+/// only, whatever search flags the title passed. A name with a directory part
+/// is accepted only as an absolute path into the Windows System directory
+/// (see [`host_load_flags_in`]).
 fn host_load_flags(name: &str, flags: u32) -> Option<u32> {
-    if name.contains(['\\', '/', ':']) {
+    host_load_flags_in(name, flags, &system_directory())
+}
+
+/// The Windows System directory as the host reports it, or empty if the call
+/// fails (then no absolute path is accepted).
+fn system_directory() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 300];
+    // SAFETY: `buf` is valid for `buf.len()` UTF-16 units.
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// [`host_load_flags`] with the System directory given (for tests).
+fn host_load_flags_in(name: &str, flags: u32, system_dir: &str) -> Option<u32> {
+    let flags = (flags & !SEARCH_FLAGS) | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    if !name.contains(['\\', '/', ':']) {
+        return Some(flags);
+    }
+    // A stream (`name:stream`) or a drive-relative name has no separator
+    // before its basename, or a colon in it: refused.
+    let (dir, file) = name.rsplit_once(['\\', '/'])?;
+    if file.contains(':') || !HostPolicy::default().allows(file) {
         return None;
     }
-    Some((flags & !SEARCH_FLAGS) | LOAD_LIBRARY_SEARCH_SYSTEM32)
+    let normal = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let system = normal(system_dir);
+    if system.is_empty() || normal(dir) != system {
+        return None;
+    }
+    Some(flags)
 }
 
 fn refuse_host_path() -> *mut c_void {
@@ -671,20 +702,72 @@ mod host {
 
 #[cfg(test)]
 mod host_load_tests {
-    use super::host_load_flags;
+    use super::{host_load_flags, host_load_flags_in, system_directory};
+
+    const SYS: &str = r"C:\Windows\System32";
 
     #[test]
     fn bare_names_are_searched_in_system32_only() {
-        assert_eq!(host_load_flags("winhttp.dll", 0), Some(0x800));
+        assert_eq!(host_load_flags_in("winhttp.dll", 0, SYS), Some(0x800));
         // The title's own search flags (and altered search path) are dropped.
-        assert_eq!(host_load_flags("winhttp.dll", 0x8), Some(0x800));
-        assert_eq!(host_load_flags("winhttp.dll", 0x1000 | 0x100 | 0x2), Some(0x800 | 0x2));
+        assert_eq!(host_load_flags_in("winhttp.dll", 0x8, SYS), Some(0x800));
+        assert_eq!(host_load_flags_in("winhttp.dll", 0x1000 | 0x100 | 0x2, SYS), Some(0x800 | 0x2));
     }
 
     #[test]
     fn names_with_a_directory_part_are_refused() {
-        for name in [r"C:\evil\winhttp.dll", r"\\host\share\winhttp.dll", "dir/winhttp.dll", r".\winhttp.dll", "c:winhttp.dll", "winhttp.dll:s"] {
-            assert_eq!(host_load_flags(name, 0), None, "{name}");
+        for name in [r"C:\evil\winhttp.dll", r"\\host\share\winhttp.dll", "dir/winhttp.dll", r".\winhttp.dll", "c:winhttp.dll", "winhttp.dll:s", r"\winhttp.dll"] {
+            assert_eq!(host_load_flags_in(name, 0, SYS), None, "{name}");
         }
+    }
+
+    #[test]
+    fn system32_absolute_path_is_allowed() {
+        assert_eq!(host_load_flags_in(r"C:\Windows\System32\winhttp.dll", 0x8, SYS), Some(0x800));
+        // Separators unified, case-insensitive, trailing separator ignored.
+        assert_eq!(host_load_flags_in("c:/windows/SYSTEM32/WinHTTP.dll", 0, SYS), Some(0x800));
+        assert_eq!(host_load_flags_in(r"C:\Windows\System32\\winhttp.dll", 0, r"C:\Windows\System32\"), Some(0x800));
+        assert_eq!(host_load_flags_in(r"C:\Windows\System32\kernel32.dll", 0, SYS), Some(0x800));
+    }
+
+    #[test]
+    fn other_directories_are_refused() {
+        for name in [
+            r"C:\evil\winhttp.dll",
+            r"C:\Windows\SysWOW64\winhttp.dll",
+            r"C:\Windows\System32\..\evil\winhttp.dll",
+            r"C:\Windows\System32\sub\winhttp.dll",
+            r"D:\Windows\System32\winhttp.dll",
+            r"C:\Windows\System32x\winhttp.dll",
+        ] {
+            assert_eq!(host_load_flags_in(name, 0, SYS), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn unc_paths_are_refused() {
+        for name in [r"\\host\share\winhttp.dll", r"\\host\C$\Windows\System32\winhttp.dll", r"\\?\C:\Windows\System32\winhttp.dll"] {
+            assert_eq!(host_load_flags_in(name, 0, SYS), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn system32_path_still_needs_an_allowed_basename_without_stream() {
+        assert_eq!(host_load_flags_in(r"C:\Windows\System32\evil.dll", 0, SYS), None);
+        assert_eq!(host_load_flags_in(r"C:\Windows\System32\winhttp.dll:s", 0, SYS), None);
+        assert_eq!(host_load_flags_in(r"C:\Windows\System32\", 0, SYS), None);
+    }
+
+    #[test]
+    fn empty_system_directory_allows_no_absolute_path() {
+        assert_eq!(host_load_flags_in(r"C:\Windows\System32\winhttp.dll", 0, ""), None);
+    }
+
+    #[test]
+    fn real_system_directory_is_accepted() {
+        let sys = system_directory();
+        assert!(!sys.is_empty());
+        assert_eq!(host_load_flags(&format!(r"{sys}\winhttp.dll"), 0), Some(0x800));
+        assert_eq!(host_load_flags(&format!(r"{sys}\..\winhttp.dll"), 0), None);
     }
 }
