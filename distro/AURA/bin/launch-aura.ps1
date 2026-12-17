@@ -79,15 +79,15 @@ $env:LARP_SHADER_REPLACE = Join-Path $bin 'shader-replace-softrt'
 # $env:LARP_MFG_UNLOCKER = '1'
 # $env:LARP_HDR = '1'
 
-# Heap de shaders da NVIDIA no padrao do driver (512 MiB) derruba o jogo com 0x887A0005:
-# se ainda estiver no padrao, pede administrador uma vez para subir para 1024 MiB.
+# Heap de shaders da NVIDIA no padrao do driver (512 MiB) derruba o jogo com 0x887A0005.
+# Aqui so conferimos e avisamos: o aura.exe nunca e reiniciado como administrador automaticamente.
 try {
     $heap = & (Join-Path $bin 'aura.exe') nv-profile 2>$null | Out-String
     if ($heap -match "aura\.exe: in no profile|aura\.exe: [^\r\n]*512 MiB") {
-        Write-Host 'AURA: heap de shaders da NVIDIA em 512 MiB (causa o crash 0x887A0005). Aceite o pedido de administrador para corrigir (uma vez so).'
-        Start-Process -FilePath (Join-Path $bin 'aura.exe') -ArgumentList 'nv-profile', '--mb', '1024' -Verb RunAs -Wait -WindowStyle Hidden
+        Write-Warning ("AURA: heap de shaders da NVIDIA em 512 MiB (causa o crash 0x887A0005). Rode fix-nvidia-crash-ADMIN.cmd UMA vez como administrador (botao direito > Executar como administrador); o jogo vai abrir mesmo assim. " +
+            "NVIDIA shader heap is at 512 MiB (causes the 0x887A0005 crash). Run fix-nvidia-crash-ADMIN.cmd ONCE as administrator (right click > Run as administrator); the game will launch anyway.")
     }
-} catch { Write-Warning "AURA: heap de shaders nao corrigido ($($_.Exception.Message)). Rode fix-nvidia-crash-ADMIN.cmd como administrador." }
+} catch { Write-Warning "AURA: heap de shaders nao conferido ($($_.Exception.Message)). Rode fix-nvidia-crash-ADMIN.cmd como administrador. / NVIDIA shader heap not checked: run fix-nvidia-crash-ADMIN.cmd as administrator." }
 
 # Memoria: RAM + arquivo de paginacao abaixo de 32 GB fecha o jogo ou deixa texturas sem carregar.
 try {

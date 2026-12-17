@@ -64,14 +64,14 @@ An unofficial fork of [AURA](https://github.com/nogueiraaaabb/aura), itself a fo
 | Frame pacing | 20 real fps on an exact grid with even pacing (a late frame never shortens the next). Frame generation is included but off for now (stability first) |
 | Dynamic detail distance | Object detail distance follows the real frame rate to hold 20 fps |
 | Stable FPS over long sessions | On cards under 10 GB, the memory holding the game's render targets is kept on the card, so FPS no longer collapses after 15–90 minutes |
-| NVIDIA crash fix | `aura.cmd` checks the NVIDIA shader heap and sets it to 1024 MiB (asks for administrator once; prevents `0x887A0005`) |
+| NVIDIA crash fix | `aura.cmd` checks the NVIDIA shader heap and warns if it is at 512 MiB; run `fix-nvidia-crash-ADMIN.cmd` once as administrator to set 1024 MiB (prevents `0x887A0005`; nothing is elevated automatically) |
 | Load/save crash fix | While the game holds play for streaming (load, save, cutscene) with its streaming memory full, memory is lent instead of refused (no `0x80000003` crash, no stuck screen after Save game) |
 
 ### Install
 1. Download the zip for your card from [Releases](https://github.com/nogueiraaaabb/aura/releases) and extract all of it to a folder of yours.
 2. Open **`Aura Launcher.exe`** in the main folder (requires .NET Framework 4.8).
 3. On the files page, pick your game's **`game_scarlett_master.exe`** and apply.
-4. NVIDIA cards with 6 to 10 GB: in *Settings → AURA tools*, click the NVIDIA fix once (or run `fix-nvidia-crash-1024-ADMIN.cmd` as administrator).
+4. NVIDIA cards with 6 to 10 GB: in *Settings → AURA tools*, click the NVIDIA fix once (or run `fix-nvidia-crash-ADMIN.cmd` as administrator).
 5. Start the game from the home page. The first start compiles pipelines for your card (slow, once).
 6. Coming from another version: keep your `saves` and `settings.ini` (in `data\7952987A`), delete the old folder, extract the new one and paste both back.
 
@@ -90,14 +90,14 @@ Without the launcher: `bin\configure.cmd`, then `aura.cmd`.
 | Ritmo de frames | 20 fps reais numa grade exata com ritmo uniforme (um frame atrasado não encurta o próximo). A geração de frames vem incluída mas desligada por enquanto (primeiro estabilizar) |
 | Distância de detalhe dinâmica | A distância de detalhe dos objetos acompanha o FPS real para segurar 20 fps |
 | FPS estável em sessões longas | Em placas com menos de 10 GB, a memória dos alvos de renderização do jogo fica presa na placa, e o FPS não despenca mais depois de 15–90 minutos |
-| Correção de crash NVIDIA | O `aura.cmd` confere o heap de shaders da NVIDIA e coloca em 1024 MiB (pede administrador uma vez; evita o `0x887A0005`) |
+| Correção de crash NVIDIA | O `aura.cmd` confere o heap de shaders da NVIDIA e avisa se estiver em 512 MiB; rode `fix-nvidia-crash-ADMIN.cmd` uma vez como administrador para colocar em 1024 MiB (evita o `0x887A0005`; nada é elevado automaticamente) |
 | Correção do crash ao carregar/salvar | Quando o jogo segura a partida para carregar o mundo (carregar, salvar, cutscene) com a memória de streaming cheia, a memória é emprestada em vez de recusada (sem crash `0x80000003`, sem tela travada depois de Salvar jogo) |
 
 ### Instalação
 1. Baixe o zip da sua placa em [Releases](https://github.com/nogueiraaaabb/aura/releases) e extraia tudo numa pasta sua.
 2. Abra o **`Aura Launcher.exe`** da pasta principal (requer .NET Framework 4.8).
 3. Em **Arquivos**, escolha o **`game_scarlett_master.exe`** do seu jogo e clique em **Aplicar configurações**.
-4. Placas NVIDIA de 6 a 10 GB: em **Configurações → Ferramentas do AURA**, clique em **Correção NVIDIA** uma vez (ou rode `fix-nvidia-crash-1024-ADMIN.cmd` como administrador).
+4. Placas NVIDIA de 6 a 10 GB: em **Configurações → Ferramentas do AURA**, clique em **Correção NVIDIA** uma vez (ou rode `fix-nvidia-crash-ADMIN.cmd` como administrador).
 5. Inicie o jogo na tela inicial. A primeira abertura compila as pipelines para a sua placa (demora, uma vez só).
 6. Vem de outra versão: guarde os `saves` e o `settings.ini` (em `data\7952987A`), exclua a pasta antiga, extraia a nova e cole os dois de volta.
 

@@ -23,7 +23,7 @@ set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
 
 if not exist "%LARP_GAME_EXE%" (
     echo ERROR: game_scarlett_master.exe not found at:
-    echo   %LARP_GAME_EXE%
+    echo   "%LARP_GAME_EXE%"
     echo Please re-run 1-Select-Game-Folder.bat and pick the correct folder.
     pause
     exit /b 1
@@ -46,7 +46,7 @@ set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PRELOAD_THREADS=high"
 
 echo Starting Larp (Series S, Xbox Gamepad)...
-echo Game:     %LARP_GAME_DIR%
+echo Game:     "%LARP_GAME_DIR%"
 echo Mode:     Xbox Gamepad (A/B/X/Y prompts, mouse cursor free)
 echo Data:     %LARP_DATA_DIR%
 echo Cache:    %LARP_CACHE_DIR%
@@ -64,4 +64,4 @@ if not "%RC%"=="0" (
     echo Attach the zip named above to your report. Review it for personal information first.
     pause
 )
-exit /b %RC%
+exit /b %RC%
