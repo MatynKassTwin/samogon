@@ -38,8 +38,18 @@ cbuffer Params : register(b0)
 };
 
 VKB(1) Texture2D<float4>             InColor : register(t0);
+#ifdef PACKYCC
+// Y and Cb as two halves in one uint at [p], Cr as a float at [H*W + p]
+VKB(2) RWStructuredBuffer<uint>      Ycc     : register(u0);
+#else
 VKB(2) RWStructuredBuffer<float>     Ycc     : register(u0);
+#endif
+#ifdef PACKJJ
+// gx*gx, gy*gy as two halves at [2p], gx*gy as a half at [2p+1]
+VKB(3) RWStructuredBuffer<uint>      JJ      : register(u1);
+#else
 VKB(3) RWStructuredBuffer<float>     JJ      : register(u1);
+#endif
 VKB(4) StructuredBuffer<float>       Filters : register(t1);
 VKB(5) StructuredBuffer<float>       Lut     : register(t2);
 #ifdef CS_OUT_BUFFER
@@ -49,6 +59,13 @@ VKB(6) RWStructuredBuffer<float4>    OutBuf  : register(u2);
 #else
 VKB(6) VKF RWTexture2D<float4>      Out     : register(u2);
 #define STORE_OUT(x, y, v) Out[uint2((uint)(x), (uint)(y))] = (v)
+#endif
+
+#ifndef GROUP_X
+#define GROUP_X 16
+#endif
+#ifndef GROUP_Y
+#define GROUP_Y 16
 #endif
 
 static const float PI = 3.14159265358979323846;
@@ -76,7 +93,61 @@ float LumAt(int y, int x)
     return dot(c, float3(0.299, 0.587, 0.114));
 }
 
-[numthreads(16, 16, 1)]
+
+// ---- storage accessors (float or packed half) ----
+void StoreYcc(uint p, float3 v)
+{
+#ifdef PACKYCC
+    Ycc[p] = f32tof16(v.x) | (f32tof16(v.y) << 16);
+    Ycc[OutW * OutH + p] = asuint(v.z);
+#else
+    Ycc[p * 3] = v.x; Ycc[p * 3 + 1] = v.y; Ycc[p * 3 + 2] = v.z;
+#endif
+}
+float LoadY(uint p)
+{
+#ifdef PACKYCC
+    return f16tof32(Ycc[p] & 0xFFFF);
+#else
+    return Ycc[p * 3];
+#endif
+}
+float2 LoadCbCr(uint p)
+{
+#ifdef PACKYCC
+    return float2(f16tof32(Ycc[p] >> 16), asfloat(Ycc[OutW * OutH + p]));
+#else
+    return float2(Ycc[p * 3 + 1], Ycc[p * 3 + 2]);
+#endif
+}
+void StoreJJ(uint p, float3 v)
+{
+#ifdef PACKJJ
+    JJ[p * 2] = f32tof16(v.x) | (f32tof16(v.y) << 16);
+    JJ[p * 2 + 1] = f32tof16(v.z);
+#else
+    JJ[p * 3] = v.x; JJ[p * 3 + 1] = v.y; JJ[p * 3 + 2] = v.z;
+#endif
+}
+float3 LoadJJ(uint p)
+{
+#ifdef PACKJJ
+    uint a = JJ[p * 2], b = JJ[p * 2 + 1];
+    return float3(f16tof32(a & 0xFFFF), f16tof32(a >> 16), f16tof32(b & 0xFFFF));
+#else
+    return float3(JJ[p * 3], JJ[p * 3 + 1], JJ[p * 3 + 2]);
+#endif
+}
+float YvClamped(int y, int x)
+{
+    return LoadY((uint)clamp(y, 0, (int)OutH - 1) * OutW + (uint)clamp(x, 0, (int)OutW - 1));
+}
+float3 JJClamped(int y, int x)
+{
+    return LoadJJ((uint)clamp(y, 0, (int)OutH - 1) * OutW + (uint)clamp(x, 0, (int)OutW - 1));
+}
+
+[numthreads(GROUP_X, GROUP_Y, 1)]
 void CSBase(uint3 id : SV_DispatchThreadID)
 {
     int X = (int)id.x, Y = (int)id.y;
@@ -85,6 +156,24 @@ void CSBase(uint3 id : SV_DispatchThreadID)
     float sy = ((float)Y + 0.5) * 0.5 - 0.5, sx = ((float)X + 0.5) * 0.5 - 0.5;
     int by = (int)floor(sy), bx = (int)floor(sx);
     float wy[4], wx[4];
+#ifdef PRECW
+    // scale 2: the fractional phase is 0.75 for even and 0.25 for odd output coordinates; the Keys
+    // (a=-0.5) weights sum to exactly 1, so the final division is dropped.
+    {
+        const float4 W25 = float4(-0.0703125, 0.8671875, 0.2265625, -0.0234375);
+        const float4 W75 = float4(-0.0234375, 0.2265625, 0.8671875, -0.0703125);
+        float4 vy = (Y & 1) ? W25 : W75, vx = (X & 1) ? W25 : W75;
+        wy[0] = vy.x; wy[1] = vy.y; wy[2] = vy.z; wy[3] = vy.w;
+        wx[0] = vx.x; wx[1] = vx.y; wx[2] = vx.z; wx[3] = vx.w;
+    }
+    // output (X,Y) -> by = (Y-1)/2 style base: floor(((Y+0.5)*0.5-0.5)) = (Y>>1) - 1 + (Y&1)
+    by = (Y >> 1) - 1 + (Y & 1);
+    bx = (X >> 1) - 1 + (X & 1);
+    float3 acc = 0.0;
+    [unroll] for (int j = 0; j < 4; j++)
+        [unroll] for (int i = 0; i < 4; i++)
+            acc += wy[j] * wx[i] * YccAt(clamp(by - 1 + j, 0, h - 1), clamp(bx - 1 + i, 0, w - 1));
+#else
     float ty = 0.0, tx = 0.0;
     [unroll] for (int k = 0; k < 4; k++)
     {
@@ -98,13 +187,13 @@ void CSBase(uint3 id : SV_DispatchThreadID)
         [unroll] for (int i = 0; i < 4; i++)
             acc += wy[j] * wx[i] * YccAt(clamp(by - 1 + j, 0, h - 1), clamp(bx - 1 + i, 0, w - 1));
     acc /= ty * tx;
-    uint o = ((uint)Y * OutW + (uint)X) * 3;
-    Ycc[o] = acc.x; Ycc[o + 1] = acc.y; Ycc[o + 2] = acc.z;
+#endif
+    StoreYcc((uint)Y * OutW + (uint)X, acc);
 }
 
-float YvAt(int y, int x) { return Ycc[((uint)y * OutW + (uint)x) * 3]; }
+#define YvAt(y, x) YvClamped(y, x)
 
-[numthreads(16, 16, 1)]
+[numthreads(GROUP_X, GROUP_Y, 1)]
 void CSGrad(uint3 id : SV_DispatchThreadID)
 {
     int x = (int)id.x, y = (int)id.y;
@@ -117,21 +206,36 @@ void CSGrad(uint3 id : SV_DispatchThreadID)
     float gx = (x == 0) ? YvAt(y, 1) - YvAt(y, 0)
              : (x == W - 1) ? YvAt(y, W - 1) - YvAt(y, W - 2)
              : 0.5 * (YvAt(y, x + 1) - YvAt(y, x - 1));
-    uint o = ((uint)y * OutW + (uint)x) * 3;
-    JJ[o] = gx * gx; JJ[o + 1] = gy * gy; JJ[o + 2] = gx * gy;
+    StoreJJ((uint)y * OutW + (uint)x, float3(gx * gx, gy * gy, gx * gy));
 }
 
-float YvClamped(int y, int x)
-{
-    return Ycc[((uint)clamp(y, 0, (int)OutH - 1) * OutW + (uint)clamp(x, 0, (int)OutW - 1)) * 3];
-}
+#ifdef TILE
+// Y needs a halo of 3, JJ a halo of 2 around the group; both tiles are filled with the same clamped loads.
+#define TY_W (GROUP_X + 6)
+#define TY_H (GROUP_Y + 6)
+groupshared float sY[TY_H * TY_W];
+groupshared float3 sJ[(GROUP_Y + 4) * (GROUP_X + 4)];
+#endif
 
-[numthreads(16, 16, 1)]
-void CSApply(uint3 id : SV_DispatchThreadID)
+[numthreads(GROUP_X, GROUP_Y, 1)]
+void CSApply(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
     int x = (int)id.x, y = (int)id.y;
     int W = (int)OutW, H = (int)OutH;
+#ifdef TILE
+    {
+        int ox = (int)gid.x * GROUP_X - 3, oy = (int)gid.y * GROUP_Y - 3;
+        for (uint t = gi; t < (uint)(TY_W * TY_H); t += GROUP_X * GROUP_Y)
+            sY[t] = YvClamped(oy + (int)(t / TY_W), ox + (int)(t % TY_W));
+        for (uint u = gi; u < (uint)((GROUP_X + 4) * (GROUP_Y + 4)); u += GROUP_X * GROUP_Y)
+            sJ[u] = JJClamped(oy + 1 + (int)(u / (GROUP_X + 4)), ox + 1 + (int)(u % (GROUP_X + 4)));
+        GroupMemoryBarrierWithGroupSync();
+    }
+#endif
     if (x >= W || y >= H) return;
+#ifdef TILE
+    int lx = (int)(id.x - gid.x * GROUP_X), ly = (int)(id.y - gid.y * GROUP_Y);
+#endif
 
     // 5-tap binomial blur of the gradient products (edge pixels repeat)
     static const float k5[5] = { 1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0 };
@@ -139,14 +243,41 @@ void CSApply(uint3 id : SV_DispatchThreadID)
     [unroll] for (int j = -2; j <= 2; j++)
         [unroll] for (int i = -2; i <= 2; i++)
         {
-            uint o = ((uint)clamp(y + j, 0, H - 1) * OutW + (uint)clamp(x + i, 0, W - 1)) * 3;
-            J += k5[j + 2] * k5[i + 2] * float3(JJ[o], JJ[o + 1], JJ[o + 2]);
+#ifdef TILE
+            J += k5[j + 2] * k5[i + 2] * sJ[(ly + 2 + j) * (GROUP_X + 4) + (lx + 2 + i)];
+#else
+            J += k5[j + 2] * k5[i + 2] * JJClamped(y + j, x + i);
+#endif
         }
     float tr = J.x + J.y;
     float dif = sqrt((J.x - J.y) * (J.x - J.y) + 4.0 * J.z * J.z);
     float l1 = (tr + dif) * 0.5, l2 = (tr - dif) * 0.5;
+#ifdef CMPBUCKET
+    // same bucket as floor((atan2(2Jxy, Jxx-Jyy)/2 + pi/2)/pi*16) % 16 (NA == 16), by comparisons only
+    int a;
+    {
+        float bx_ = J.x - J.y, by_ = 2.0 * J.z, ax_ = abs(bx_), ay_ = abs(by_);
+        const float T1 = 0.41421356237, T3 = 2.41421356237; // tan(22.5), tan(67.5)
+        if (by_ >= 0.0)
+        {
+            int c;
+            if (bx_ > 0.0) c = (ay_ >= T1 * bx_ ? 1 : 0) + (ay_ >= bx_ ? 1 : 0) + (ay_ >= T3 * bx_ ? 1 : 0);
+            else if (bx_ == 0.0 && ay_ == 0.0) c = 0;
+            else c = 4 + (ay_ <= T3 * ax_ ? 1 : 0) + (ay_ <= ax_ ? 1 : 0) + (ay_ <= T1 * ax_ ? 1 : 0) + (ay_ == 0.0 ? 1 : 0);
+            a = (8 + c) & 15;
+        }
+        else
+        {
+            int c;
+            if (bx_ >= 0.0) c = (ay_ > T1 * bx_ ? 1 : 0) + (ay_ > bx_ ? 1 : 0) + (ay_ > T3 * bx_ ? 1 : 0);
+            else c = 4 + (ay_ < T3 * ax_ ? 1 : 0) + (ay_ < ax_ ? 1 : 0) + (ay_ < T1 * ax_ ? 1 : 0);
+            a = 7 - c;
+        }
+    }
+#else
     float ang = 0.5 * atan2(2.0 * J.z, J.x - J.y);
     int a = (int)floor((ang + 0.5 * PI) / PI * (float)NA) % (int)NA;
+#endif
     float sq1 = sqrt(max(l1, 0.0)), sq2 = sqrt(max(l2, 0.0));
     int st = 0;
     float se[4] = { StrEdges.x, StrEdges.y, StrEdges.z, StrEdges.w };
@@ -159,11 +290,30 @@ void CSApply(uint3 id : SV_DispatchThreadID)
     uint b = (uint)((((a * (int)NS + st) * (int)NC + c) * 4) + ph);
 
     // one 7x7 filter on the cubic-upscaled luma
+#ifdef HALFDOT
+    min16float v16 = 0.0;
+    [unroll] for (int fj = 0; fj < 7; fj++)
+        [unroll] for (int fi = 0; fi < 7; fi++)
+#ifdef TILE
+            v16 += (min16float)Filters[b * 49 + (uint)(fj * 7 + fi)] * (min16float)sY[(ly + fj) * TY_W + lx + fi];
+#else
+            v16 += (min16float)Filters[b * 49 + (uint)(fj * 7 + fi)] * (min16float)YvClamped(y + fj - 3, x + fi - 3);
+#endif
+    float v = (float)v16;
+#else
     float v = 0.0;
     [unroll] for (int fj = 0; fj < 7; fj++)
         [unroll] for (int fi = 0; fi < 7; fi++)
+#ifdef TILE
+            v += Filters[b * 49 + (uint)(fj * 7 + fi)] * sY[(ly + fj) * TY_W + lx + fi];
+#else
             v += Filters[b * 49 + (uint)(fj * 7 + fi)] * YvClamped(y + fj - 3, x + fi - 3);
+#endif
+#endif
 
+#ifdef LUTBRANCH
+    [branch]
+#endif
     if (UseLut == 1)
     {
         int h = (int)InH, w = (int)InW, ly = y / 2, lx = x / 2;
@@ -180,8 +330,8 @@ void CSApply(uint3 id : SV_DispatchThreadID)
         v += Lut[key * 4 + (uint)ph];
     }
 
-    uint o = ((uint)y * OutW + (uint)x) * 3;
-    float cb = Ycc[o + 1], cr = Ycc[o + 2];
+    float2 cbcr = LoadCbCr((uint)y * OutW + (uint)x);
+    float cb = cbcr.x, cr = cbcr.y;
     float3 rgb = float3(v + 1.402 * cr,
                         v - 0.344136 * cb - 0.714136 * cr,
                         v + 1.772 * cb);

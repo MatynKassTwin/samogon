@@ -22,8 +22,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SHADER = ROOT / "shaders" / "chancescale" / "chancescale.hlsl"
 
 
-def compile_spirv(dxc: str, entry: str, out: pathlib.Path, shader: pathlib.Path = SHADER, defines: tuple = ()) -> bytes:
-    cmd = [dxc, "-spirv", "-fspv-target-env=vulkan1.1", "-DCS_OUT_BUFFER", *[f"-D{d}" for d in defines], "-T", "cs_6_6", "-E", entry, str(shader), "-Fo", str(out)]
+def compile_spirv(dxc: str, entry: str, out: pathlib.Path, shader: pathlib.Path = SHADER, defines: tuple = (), flags: tuple = ()) -> bytes:
+    cmd = [dxc, *flags, "-spirv", "-fspv-target-env=vulkan1.1", "-DCS_OUT_BUFFER", *[f"-D{d}" for d in defines], "-T", "cs_6_6", "-E", entry, str(shader), "-Fo", str(out)]
     subprocess.run(cmd, check=True, capture_output=True, text=True)
     return out.read_bytes()
 
@@ -58,6 +58,8 @@ def main() -> int:
     ap.add_argument("--shader", default=str(SHADER), help="HLSL file to test")
     ap.add_argument("--entries", default="CSBase,CSGrad,CSApply", help="entry points, run in this order (one per pass)")
     ap.add_argument("--define", action="append", default=[], help="extra dxc -D define, repeatable")
+    ap.add_argument("--group", default="16x16", help="thread group size GXxGY (passes -DGROUP_X/-DGROUP_Y and adapts dispatch)")
+    ap.add_argument("--dxcflag", action="append", default=[], help="extra raw dxc flag, repeatable")
     ap.add_argument("--bench", type=int, default=0, help="frames to time after the check (0 = skip)")
     a = ap.parse_args()
     sys.path.insert(0, a.chancelm)
@@ -75,8 +77,9 @@ def main() -> int:
     dev = adapter.request_device_sync(required_features=["timestamp-query"] if has_ts else [])
     print("GPU:", dev.adapter.info["device"])
     tmp = pathlib.Path(tempfile.mkdtemp())
+    GX, GY = (int(v) for v in a.group.split("x"))
     names = tuple(a.entries.split(","))
-    mods = {e: dev.create_shader_module(code=compile_spirv(a.dxc, e, tmp / f"{e}.spv", pathlib.Path(a.shader), tuple(a.define))) for e in names}
+    mods = {e: dev.create_shader_module(code=compile_spirv(a.dxc, e, tmp / f"{e}.spv", pathlib.Path(a.shader), tuple(a.define) + (f"GROUP_X={GX}", f"GROUP_Y={GY}"), tuple(a.dxcflag))) for e in names}
 
     se = list(m.str_edges) + [0.0] * (4 - len(m.str_edges))
     ce = list(m.coh_edges) + [0.0] * (4 - len(m.coh_edges))
@@ -124,7 +127,7 @@ def main() -> int:
             cp = enc.begin_compute_pass(timestamp_writes=ts) if ts else enc.begin_compute_pass()
             cp.set_pipeline(pipes[e])
             cp.set_bind_group(0, bg)
-            cp.dispatch_workgroups((W + 15) // 16, (H + 15) // 16, 1)
+            cp.dispatch_workgroups((W + GX - 1) // GX, (H + GY - 1) // GY, 1)
             cp.end()
 
     enc = dev.create_command_encoder()
