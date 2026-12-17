@@ -21,7 +21,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::SetLastError;
 
@@ -45,6 +45,8 @@ const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
 const SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0024;
 const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
 const WINHTTP_OPTION_PROXY: u32 = 38;
+const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -448,6 +450,9 @@ pub extern "system" fn sendto(
     if !to.is_null() && !stream(s) && !reachable("datagram blocked", to, to_len) {
         return SOCKET_ERROR;
     }
+    if !to.is_null() && !stream(s) {
+        bind_unbound_to_loopback(s, to, to_len);
+    }
     host!("ws2_32.dll", "sendto": extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32)(
         s, buf, len, flags, to, to_len,
     )
@@ -467,9 +472,43 @@ pub extern "system" fn WSASendTo(
     if !to.is_null() && !stream(s) && !reachable("datagram blocked", to, to_len) {
         return SOCKET_ERROR;
     }
+    if !to.is_null() && !stream(s) {
+        bind_unbound_to_loopback(s, to, to_len);
+    }
     host!("ws2_32.dll", "WSASendTo": extern "system" fn(Socket, *const c_void, u32, *mut u32, u32, *const u8, i32, *mut c_void, *const c_void) -> i32)(
         s, buffers, count, sent, flags, to, to_len, overlapped, completion,
     )
+}
+
+/// A `sockaddr` for loopback port 0 of the family of `to`'s own: what an
+/// unbound datagram socket is bound to before it sends.
+fn loopback_any(to: *const u8, to_len: i32) -> Option<Vec<u8>> {
+    let family = socket_addr(to, to_len).map(|a| if a.is_ipv4() { AF_INET } else { AF_INET6 })?;
+    let mut sa = vec![0u8; if family == AF_INET { 16 } else { 28 }];
+    sa[..2].copy_from_slice(&family.to_le_bytes());
+    if family == AF_INET {
+        sa[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    } else {
+        sa[23] = 1;
+    }
+    Some(sa)
+}
+
+/// An unbound datagram socket that sends is bound by Windows to every
+/// interface (any address, a free port): it would then take datagrams from
+/// the network. The destination was vetted as loopback, so it is bound to
+/// loopback first. Bound sockets (a port other than 0) are left alone.
+fn bind_unbound_to_loopback(s: Socket, to: *const u8, to_len: i32) {
+    let Some(sa) = loopback_any(to, to_len) else { return };
+    let getsockname = host!("ws2_32.dll", "getsockname": extern "system" fn(Socket, *mut u8, *mut i32) -> i32);
+    let mut current = [0u8; 128];
+    let mut len = current.len() as i32;
+    let unbound = getsockname(s, current.as_mut_ptr(), &mut len) != 0 || (len >= 4 && current[2] == 0 && current[3] == 0);
+    if unbound {
+        let bind = host!("ws2_32.dll", "bind": extern "system" fn(Socket, *const u8, i32) -> i32);
+        // Its result is the send's to report: a failure leaves the socket as it was.
+        bind(s, sa.as_ptr(), sa.len() as i32);
+    }
 }
 
 /// A connection-oriented socket, whose sends go to the peer `connect` vetted.
@@ -503,6 +542,13 @@ pub extern "system" fn WSASendMsg(
         && !reachable("datagram blocked", m.name, m.len)
     {
         return SOCKET_ERROR;
+    }
+    // SAFETY: as above.
+    if let Some(m) = unsafe { message.cast::<MessageName>().as_ref() }
+        && !m.name.is_null()
+        && !stream(s)
+    {
+        bind_unbound_to_loopback(s, m.name, m.len);
     }
     host!("ws2_32.dll", "WSASendMsg": extern "system" fn(Socket, *const c_void, u32, *mut u32, *mut c_void, *const c_void) -> i32)(
         s, message, flags, sent, overlapped, completion,
@@ -749,13 +795,32 @@ pub extern "system" fn WinHttpOpen(
     if access != WINHTTP_ACCESS_TYPE_NO_PROXY {
         once("HTTP proxy ignored", format!("access type {access}"));
     }
-    host!("winhttp.dll", "WinHttpOpen": extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle)(
+    let session = host!("winhttp.dll", "WinHttpOpen": extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle)(
         agent,
         WINHTTP_ACCESS_TYPE_NO_PROXY,
         std::ptr::null(),
         std::ptr::null(),
         flags,
-    )
+    );
+    if !session.is_null() && !redirects_allowed() {
+        // Connections and requests of the session inherit it.
+        let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32)(
+            session,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&never as *const u32).cast(),
+            4,
+        );
+    }
+    session
+}
+
+/// A loopback server's `Location` could name any host, and WinHTTP follows it
+/// past `WinHttpConnect`'s check: redirects are off, unless
+/// `LARP_ALLOW_HTTP_REDIRECTS=1`.
+fn redirects_allowed() -> bool {
+    static ALLOW: OnceLock<bool> = OnceLock::new();
+    *ALLOW.get_or_init(|| std::env::var("LARP_ALLOW_HTTP_REDIRECTS").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on")))
 }
 
 /// See [`WinHttpOpen`]: a proxy set later is accepted and not used.
@@ -768,6 +833,16 @@ pub extern "system" fn WinHttpSetOption(
     if option == WINHTTP_OPTION_PROXY {
         once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
         return 1;
+    }
+    if option == WINHTTP_OPTION_REDIRECT_POLICY && !redirects_allowed() {
+        once("HTTP redirects ignored", "WINHTTP_OPTION_REDIRECT_POLICY".into());
+        let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        return host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32)(
+            handle,
+            option,
+            (&never as *const u32).cast(),
+            4,
+        );
     }
     host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32)(
         handle, option, buffer, len,
@@ -875,5 +950,34 @@ pub(crate) fn module() -> HleModule {
             ordinal("#102", WSAAsyncGetHostByAddr as *const () as usize),
             ordinal("#103", WSAAsyncGetHostByName as *const () as usize),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unbound_datagram_sockets_get_a_loopback_address_of_the_destination_family() {
+        let mut v4 = [0u8; 16];
+        v4[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        v4[2..4].copy_from_slice(&5000u16.to_be_bytes());
+        v4[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        let sa = loopback_any(v4.as_ptr(), 16).unwrap();
+        assert_eq!(socket_addr(sa.as_ptr(), sa.len() as i32), Some("127.0.0.1:0".parse().unwrap()));
+
+        let mut v6 = [0u8; 28];
+        v6[..2].copy_from_slice(&AF_INET6.to_le_bytes());
+        v6[2..4].copy_from_slice(&5000u16.to_be_bytes());
+        v6[23] = 1;
+        let sa = loopback_any(v6.as_ptr(), 28).unwrap();
+        assert_eq!(socket_addr(sa.as_ptr(), sa.len() as i32), Some("[::1]:0".parse().unwrap()));
+        assert!(loopback_any(std::ptr::null(), 0).is_none());
+    }
+
+    #[test]
+    fn redirect_policy_never_is_zero() {
+        assert_eq!(WINHTTP_OPTION_REDIRECT_POLICY_NEVER, 0);
+        assert_eq!(WINHTTP_OPTION_REDIRECT_POLICY, 88);
     }
 }

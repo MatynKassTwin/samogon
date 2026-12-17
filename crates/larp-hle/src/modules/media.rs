@@ -42,7 +42,11 @@ const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
 /// string to hand to the host, or `Err((scheme, host))` for anything that
 /// is not a local file.
 fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
+    // Surrounding blanks and control characters go: a loader that trims them
+    // would otherwise see a scheme the checks below do not.
     let text = String::from_utf16_lossy(url);
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c.is_control()).to_owned();
+    let url: &[u16] = &text.encode_utf16().collect::<Vec<u16>>();
     let drive = |s: &str| {
         let b = s.as_bytes();
         b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
@@ -92,7 +96,15 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
         }
         path
     } else {
-        // A relative path.
+        // A relative path, if it is one: anything that is not plainly so
+        // (a colon: an unrecognised scheme or a stream; a leading separator
+        // after percent-decoding and normalising: a UNC or NT-namespace
+        // form) fails closed.
+        let normal = percent_decode(&text).replace('/', "\\");
+        let rooted = normal.starts_with("\\\\") || normal.starts_with("\\??\\");
+        if normal.contains(':') || rooted || normal.contains('\0') {
+            return Err(("unrecognised".into(), String::new()));
+        }
         return Ok(with_nul(url));
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
@@ -463,11 +475,99 @@ pub extern "system" fn MFCreateSourceResolver(out: *mut *mut Resolver) -> HRESUL
     S_OK
 }
 
+// URL-taking entry points of `mfplat.dll` and `mfreadwrite.dll` that open a
+// URL themselves: the same local-file rule as the resolver.
+
+/// The host's `name` of `dll`, resolved once per call site.
+fn host_fn(cell: &OnceLock<Option<usize>>, dll: &str, name: &str) -> Option<usize> {
+    *cell.get_or_init(|| crate::host::function(dll, name))
+}
+
+/// `MFCreateSourceReaderFromURL(url, attributes, out)`.
+pub extern "system" fn MFCreateSourceReaderFromURL(url: *const u16, attrs: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    static F: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(f) = host_fn(&F, "mfreadwrite.dll", "MFCreateSourceReaderFromURL") else { return UNSUPPORTED_SCHEME };
+    let url = match checked(url) {
+        Ok(url) => url,
+        Err(hr) => return hr,
+    };
+    // SAFETY: the host's function of this signature; `url` is NUL-terminated.
+    let f: extern "system" fn(*const u16, *mut c_void, *mut *mut c_void) -> HRESULT = unsafe { std::mem::transmute(f) };
+    f(url.as_ptr(), attrs, out)
+}
+
+/// `MFCreateSinkWriterFromURL(url, byte_stream, attributes, out)`: the URL
+/// may be null when a byte stream is given.
+pub extern "system" fn MFCreateSinkWriterFromURL(
+    url: *const u16,
+    stream: *mut c_void,
+    attrs: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    static F: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(f) = host_fn(&F, "mfreadwrite.dll", "MFCreateSinkWriterFromURL") else { return UNSUPPORTED_SCHEME };
+    // SAFETY: the host's function of this signature.
+    let f: extern "system" fn(*const u16, *mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT = unsafe { std::mem::transmute(f) };
+    if url.is_null() {
+        return f(url, stream, attrs, out);
+    }
+    match checked(url) {
+        // SAFETY: as above; `url` is NUL-terminated.
+        Ok(url) => f(url.as_ptr(), stream, attrs, out),
+        Err(hr) => hr,
+    }
+}
+
+/// `MFCreateFile(access, open, flags, url, out)`.
+pub extern "system" fn MFCreateFile(access: u32, open: u32, flags: u32, url: *const u16, out: *mut *mut c_void) -> HRESULT {
+    static F: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(f) = host_fn(&F, "mfplat.dll", "MFCreateFile") else { return UNSUPPORTED_SCHEME };
+    let url = match checked(url) {
+        Ok(url) => url,
+        Err(hr) => return hr,
+    };
+    // SAFETY: the host's function of this signature; `url` is NUL-terminated.
+    let f: extern "system" fn(u32, u32, u32, *const u16, *mut *mut c_void) -> HRESULT = unsafe { std::mem::transmute(f) };
+    f(access, open, flags, url.as_ptr(), out)
+}
+
+/// `MFBeginCreateFile(access, open, flags, url, callback, state, cookie)`.
+pub extern "system" fn MFBeginCreateFile(
+    access: u32,
+    open: u32,
+    flags: u32,
+    url: *const u16,
+    callback: *mut c_void,
+    state: *mut c_void,
+    cookie: *mut *mut c_void,
+) -> HRESULT {
+    static F: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(f) = host_fn(&F, "mfplat.dll", "MFBeginCreateFile") else { return UNSUPPORTED_SCHEME };
+    let url = match checked(url) {
+        Ok(url) => url,
+        Err(hr) => return hr,
+    };
+    // SAFETY: the host's function of this signature; `url` is NUL-terminated.
+    let f: extern "system" fn(u32, u32, u32, *const u16, *mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT =
+        unsafe { std::mem::transmute(f) };
+    f(access, open, flags, url.as_ptr(), callback, state, cookie)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "media",
         dlls: &["mfplat.dll"],
-        exports: vec![hle_export!(MFCreateSourceResolver)],
+        exports: vec![hle_export!(MFCreateSourceResolver), hle_export!(MFCreateFile), hle_export!(MFBeginCreateFile)],
+    }
+}
+
+/// `mfreadwrite.dll` passes through, except for the two functions that open
+/// a URL.
+pub(crate) fn readwrite_module() -> HleModule {
+    HleModule {
+        name: "mfreadwrite",
+        dlls: &["mfreadwrite.dll"],
+        exports: vec![hle_export!(MFCreateSourceReaderFromURL), hle_export!(MFCreateSinkWriterFromURL)],
     }
 }
 
@@ -532,5 +632,22 @@ mod tests {
                 "expected UNC file: URL to be rejected: {url}"
             );
         }
+    }
+
+    #[test]
+    fn fails_closed_on_unrecognised_forms() {
+        for url in [
+            " https://example.com/v.mp4",
+            "\thttp://example.com/v.mp4",
+            "%5C%5Cserver%5Cshare%5Cv.mp4",
+            "%2F%2Fserver%2Fshare%2Fv.mp4",
+            r"\??\UNC\server\share\v.mp4",
+            r"\??\C:\v.mp4",
+            "a b:c/v.mp4",
+            "movie.mp4:stream",
+        ] {
+            assert!(local(&wide(url)).is_err(), "expected refusal: {url:?}");
+        }
+        assert!(local(&wide("  C:\\game\\v.mp4 ")).is_ok());
     }
 }

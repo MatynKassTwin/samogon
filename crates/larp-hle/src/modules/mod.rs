@@ -58,6 +58,7 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
         xg::module(),
         apu::module(),
         media::module(),
+        media::readwrite_module(),
         dstorage::module(),
         files::module(),
         lifecycle::module(),

@@ -139,6 +139,27 @@ fn map_imports(
     Ok(())
 }
 
+/// The file name of an import's DLL: what follows the last separator or drive colon.
+fn import_basename(name: &str) -> &str {
+    name.rsplit(['\\', '/', ':']).next().unwrap_or(name)
+}
+
+/// True when the import's DLL is `wanted`: the same file name, in any case,
+/// with or without `.dll`.
+fn same_dll(import: &str, wanted: &str) -> bool {
+    let stem = |s: &str| {
+        let s = import_basename(s).to_ascii_lowercase();
+        s.strip_suffix(".dll").map_or(s.clone(), str::to_owned)
+    };
+    stem(import) == stem(wanted)
+}
+
+/// True when an import's symbol is `wanted`: exactly, or for a decorated C++
+/// name (leading `?`, given without its signature tail) by its beginning.
+fn same_symbol(import: &str, wanted: &str) -> bool {
+    import == wanted || (wanted.starts_with('?') && import.starts_with(wanted))
+}
+
 fn map_dll(
     name: &str,
     dirs: (&Path, &Path),
@@ -146,7 +167,12 @@ fn map_dll(
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
-    let name = name.to_ascii_lowercase();
+    // An import names a file, not a path: `..\x.dll` or `C:\x.dll` in the
+    // table must not take the title's folder (or the cache's) elsewhere.
+    let name = import_basename(name).to_ascii_lowercase();
+    if name.is_empty() {
+        return Ok(());
+    }
     let path = dirs.0.join(&name);
     if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
         return Ok(());
@@ -278,18 +304,17 @@ impl LoadedImage {
         Ok(report)
     }
 
-    /// The IAT slot (RVA) of the import of a DLL whose name holds `dll`
-    /// (any case) and whose symbol name holds `symbol`, and the address it
+    /// The IAT slot (RVA) of the import of the DLL named `dll` (any case,
+    /// `.dll` optional) and of the symbol `symbol` (see `same_symbol`), and the address it
     /// was bound to; None if the image has no such import.
     pub fn bound_import(&self, dll: &str, symbol: &str) -> Option<(u32, usize)> {
-        let dll = dll.to_ascii_lowercase();
         let entry = self
             .info
             .imports
             .iter()
-            .filter(|m| m.dll.to_ascii_lowercase().contains(&dll))
+            .filter(|m| same_dll(&m.dll, dll))
             .flat_map(|m| &m.entries)
-            .find(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)))?;
+            .find(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if same_symbol(name, symbol)))?;
         let slot = (self.base() + entry.iat_slot_rva as usize) as *const u64;
         // SAFETY: the parser only yields slots inside the image, which are
         // readable once mapped.
@@ -546,4 +571,31 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
     let mut ignored = 0;
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::{import_basename, same_dll, same_symbol};
+
+    #[test]
+    fn imports_are_reduced_to_a_file_name() {
+        assert_eq!(import_basename(r"..\..\evil.dll"), "evil.dll");
+        assert_eq!(import_basename("C:/x/evil.dll"), "evil.dll");
+        assert_eq!(import_basename("C:evil.dll"), "evil.dll");
+        assert_eq!(import_basename("plain.dll"), "plain.dll");
+        assert_eq!(import_basename(r"dir\"), "");
+    }
+
+    #[test]
+    fn dll_and_symbol_names_match_exactly() {
+        assert!(same_dll("XboxBvhBuilder.dll", "xboxbvhbuilder"));
+        assert!(same_dll("amd_fidelityfx_loader_xbox.dll", "amd_fidelityfx_loader_xbox.dll"));
+        assert!(!same_dll("not_xboxbvhbuilder_x.dll", "xboxbvhbuilder"));
+        assert!(!same_dll(r"..\xboxbvhbuilder2.dll", "xboxbvhbuilder"));
+        assert!(same_symbol("ffxDispatch", "ffxDispatch"));
+        assert!(!same_symbol("ffxDispatchEx", "ffxDispatch"));
+        assert!(!same_symbol("xffxDispatch", "ffxDispatch"));
+        assert!(same_symbol("?Build@XboxBvhBuilder@@QEAAXXZ", "?Build@XboxBvhBuilder@@"));
+        assert!(!same_symbol("x?Build@XboxBvhBuilder@@QEAAXXZ", "?Build@XboxBvhBuilder@@"));
+    }
 }

@@ -112,7 +112,13 @@ pub extern "system" fn LoadLibraryExA(
     {
         return handle;
     }
-    host::load_library_ex_a(name, file, flags)
+    if name.is_null() {
+        return host::load_library_ex_a(name, file, flags);
+    }
+    match host_load_flags(&narrow(name), flags) {
+        Some(flags) => host::load_library_ex_a(name, file, flags),
+        None => refuse_host_path(),
+    }
 }
 
 /// See [`LoadLibraryExA`].
@@ -126,7 +132,36 @@ pub extern "system" fn LoadLibraryExW(
     {
         return handle;
     }
-    host::load_library_ex_w(name, file, flags)
+    if name.is_null() {
+        return host::load_library_ex_w(name, file, flags);
+    }
+    match host_load_flags(&wide(name), flags) {
+        Some(flags) => host::load_library_ex_w(name, file, flags),
+        None => refuse_host_path(),
+    }
+}
+
+/// `LOAD_WITH_ALTERED_SEARCH_PATH` and the `LOAD_LIBRARY_SEARCH_*` flags
+/// (`DLL_LOAD_DIR`, `APPLICATION_DIR`, `USER_DIRS`, `SYSTEM32`, `DEFAULT_DIRS`).
+const SEARCH_FLAGS: u32 = 0x8 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+
+/// The flags a host-bound load gets, or `None` to refuse it. A name that
+/// reaches the host is one `HostPolicy` allows by its file name; the title's
+/// own flags and path must not widen that: a name with a directory part (a
+/// drive or UNC path, a stream) is refused, and a bare name is searched in
+/// SYSTEM32 only, whatever search flags the title passed.
+fn host_load_flags(name: &str, flags: u32) -> Option<u32> {
+    if name.contains(['\\', '/', ':']) {
+        return None;
+    }
+    Some((flags & !SEARCH_FLAGS) | LOAD_LIBRARY_SEARCH_SYSTEM32)
+}
+
+fn refuse_host_path() -> *mut c_void {
+    tracing::warn!("host DLL: a load with a directory part is refused");
+    host::set_last_error(ERROR_MOD_NOT_FOUND);
+    std::ptr::null_mut()
 }
 
 /// False for loads as data or resources (`DONT_RESOLVE_DLL_REFERENCES`,
@@ -631,5 +666,25 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod host_load_tests {
+    use super::host_load_flags;
+
+    #[test]
+    fn bare_names_are_searched_in_system32_only() {
+        assert_eq!(host_load_flags("winhttp.dll", 0), Some(0x800));
+        // The title's own search flags (and altered search path) are dropped.
+        assert_eq!(host_load_flags("winhttp.dll", 0x8), Some(0x800));
+        assert_eq!(host_load_flags("winhttp.dll", 0x1000 | 0x100 | 0x2), Some(0x800 | 0x2));
+    }
+
+    #[test]
+    fn names_with_a_directory_part_are_refused() {
+        for name in [r"C:\evil\winhttp.dll", r"\\host\share\winhttp.dll", "dir/winhttp.dll", r".\winhttp.dll", "c:winhttp.dll", "winhttp.dll:s"] {
+            assert_eq!(host_load_flags(name, 0), None, "{name}");
+        }
     }
 }

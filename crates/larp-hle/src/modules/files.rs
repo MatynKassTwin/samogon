@@ -164,9 +164,49 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     out
 }
 
+/// True for a segment the host reads as the parent directory: two or more
+/// dots, trailing blanks ignored (`..`, `.. `, `...`).
+fn is_parent(part: &[u16]) -> bool {
+    let end = part.iter().rposition(|&c| c != u16::from(b' ')).map_or(0, |i| i + 1);
+    let part = &part[..end];
+    part.len() >= 2 && part.iter().all(|&c| c == u16::from(b'.'))
+}
+
+fn has_parent_segment(tail: &[u16]) -> bool {
+    tail.split(|c| SEPARATORS.contains(c)).any(is_parent)
+}
+
+/// `tail` with `.` and `..` resolved, as `\a\b` (empty for the root).
+fn resolve_tail(tail: &[u16]) -> Vec<u16> {
+    let mut parts: Vec<&[u16]> = Vec::new();
+    for part in tail.split(|c| SEPARATORS.contains(c)) {
+        match part {
+            [] => {}
+            [d] if *d == u16::from(b'.') => {}
+            p if is_parent(p) => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    let mut out = Vec::new();
+    for part in parts {
+        out.push(u16::from(b'\\'));
+        out.extend_from_slice(part);
+    }
+    out
+}
+
 /// Rewrites `path` against the given host `root`, returning a NUL-terminated
 /// UTF-16 host path.
 fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
+    // The short form leaves `..` to the host, which would walk out of the
+    // root: resolve it here first (it stops at the root, as `verbatim` does).
+    let resolved;
+    let tail = if !is_verbatim && has_parent_segment(tail) {
+        resolved = resolve_tail(tail);
+        &resolved[..]
+    } else {
+        tail
+    };
     let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
     if is_verbatim || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
@@ -207,6 +247,36 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     Some(rewrite_with_root(root, is_verbatim, tail))
 }
 
+/// A path that names nothing on the host (no such object in the NT
+/// namespace), what a refused path becomes: the host's call then fails with
+/// its own "not found", without touching a network or a device.
+const BLOCKED: &str = r"\\?\LARP_BLOCKED_PATH\x";
+
+/// True for a path that leaves the title's files: UNC (`\\server\share`),
+/// device (`\\.\`), NT-namespace (`\??\`) and `\\?\` non-drive
+/// (`\\?\UNC\`, `\\?\Volume{..}`) forms, with either separator.
+/// `\\?\C:\..` is a drive path and stays. `LARP_ALLOW_HOST_PATHS=1` lifts it.
+fn forbidden<T: Copy + Into<u32>>(path: &[T]) -> bool {
+    let at = |i: usize| path.get(i).map_or(0, |&c| c.into());
+    let sep = |c: u32| c == u32::from(b'\\') || c == u32::from(b'/');
+    let q = u32::from(b'?');
+    let forbidden = if sep(at(0)) && sep(at(1)) {
+        !(matches!(at(2), c if c == q) && sep(at(3)) && char::from_u32(at(4)).is_some_and(|c| c.is_ascii_alphabetic()) && at(5) == u32::from(b':'))
+    } else {
+        sep(at(0)) && at(1) == q && at(2) == q && sep(at(3))
+    };
+    forbidden && !allow_host_paths()
+}
+
+fn allow_host_paths() -> bool {
+    static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOW.get_or_init(|| std::env::var("LARP_ALLOW_HOST_PATHS").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on")))
+}
+
+fn blocked() -> Vec<u16> {
+    BLOCKED.encode_utf16().chain([0]).collect()
+}
+
 /// A title's wide path: the host path when it is on a virtual drive, else
 /// the title's own pointer.
 struct Wide(*const u16, Option<Vec<u16>>);
@@ -226,6 +296,10 @@ fn wide(path: *const u16) -> Wide {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
+    if forbidden(path_slice) {
+        tracing::warn!(path = %String::from_utf16_lossy(path_slice), "title path: UNC, device or NT-namespace path refused");
+        return Wide(path, Some(blocked()));
+    }
     let host = translate(path_slice);
     trace(path_slice, host.as_deref());
     Wide(path, host)
@@ -248,6 +322,10 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     }
     // SAFETY: the title passes a NUL-terminated path.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    if forbidden(bytes) {
+        tracing::warn!(path = %String::from_utf8_lossy(bytes), "title path: UNC, device or NT-namespace path refused");
+        return Some(blocked());
+    }
     // The drive part is ASCII in every code page; skip Win32 conversion and
     // allocation unless the drive letter is actually mounted.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
@@ -1059,5 +1137,35 @@ mod tests {
             new_unmounted_a.as_secs_f64() * 1e3,
             old_unmounted_a.as_secs_f64() / new_unmounted_a.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn short_rewrite_resolves_parent_segments_inside_the_root() {
+        let root = utf16(r"C:\Games\Title");
+        for (tail, want) in [
+            (r"\..\..\windows\win.ini", r"C:\Games\Title\windows\win.ini"),
+            (r"\data\..\..\x", r"C:\Games\Title\x"),
+            (r"..\x", r"C:\Games\Title\x"),
+            (r"\a\.\b\..\c", r"C:\Games\Title\a\c"),
+            (r"\.. \x", r"C:\Games\Title\x"),
+            (r"\data\file.bin", r"C:\Games\Title\data\file.bin"),
+        ] {
+            assert_eq!(from_zutf16(&rewrite_with_root(&root, false, &utf16(tail))), want, "{tail}");
+        }
+    }
+
+    #[test]
+    fn refuses_unc_device_and_nt_paths() {
+        for p in [
+            r"\\server\share\f", "//server/share/f", r"\\.\pipe\x", r"\\.\PhysicalDrive0", r"\??\C:\x", r"\\?\UNC\s\sh\f",
+            r"\\?\Volume{1234}\f", r"\\?\GLOBALROOT\Device\x", "//?/UNC/s/sh/f",
+        ] {
+            assert!(forbidden(&utf16(p)), "{p}");
+            assert!(forbidden(p.as_bytes()), "{p}");
+        }
+        for p in [r"C:\x", r"\\?\C:\x", "//?/C:/x", r"data\x", r"\data\x", ""] {
+            assert!(!forbidden(&utf16(p)), "{p}");
+        }
+        assert_eq!(from_zutf16(&blocked()), BLOCKED);
     }
 }
