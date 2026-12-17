@@ -1098,6 +1098,125 @@ fn stretched(why: &str) {
 /// Dispatches that got the plain stretch ([`stretched`]).
 static STRETCHED: AtomicU64 = AtomicU64::new(0);
 
+/// The production dispatch of [`record`], also run headless by the test below: binds the views, the constants and the
+/// tables of `model` on `l` and dispatches its passes over the `upscale`-sized output (`full`: the model's passes, else
+/// the stretch blit). `cread` is the view format of `color`, `write` the format the output is stored in, `mode` the
+/// input mode ([`input_mode`]), `work` the HIGH working buffers when they are used.
+#[allow(clippy::too_many_arguments)]
+fn bind_and_dispatch(
+    device: &ID3D12Device,
+    l: &ID3D12GraphicsCommandList,
+    gpu: &Gpu,
+    model: &Loaded,
+    color: &ID3D12Resource,
+    cread: DXGI_FORMAT,
+    output: &ID3D12Resource,
+    write: DXGI_FORMAT,
+    render: [u32; 2],
+    upscale: [u32; 2],
+    mode: u32,
+    full: bool,
+    work: Option<&Work>,
+) {
+    let constants = params(&model.shape(), render, upscale, mode);
+    let shared = &gpu.shared;
+    let slot = shared.next.fetch_add(1, Relaxed) % SLOTS * SLOT;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+    let structured = |n: usize| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: n as u32,
+                StructureByteStride: 4,
+                Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+            },
+        },
+    };
+    let floats = |n: u32| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: n,
+                StructureByteStride: 4,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+            },
+        },
+    };
+    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: crate::mvfg::read_format(cread),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let store = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: write,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    let elements = upscale[0] * upscale[1] * 3;
+    let all_uav = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    };
+    // SAFETY: an open list; slots of our heap; our buffers, kept by the list until it has run; the title's input and
+    // output, live through the call and in the layouts the title hands its upscaler (`crate::dlss` `input`, `output`);
+    // our heap, root signature and pipelines, live as long as the process; constants of the root signature's count.
+    unsafe {
+        device.CreateShaderResourceView(color, Some(&read), cpu(0));
+        // The table of views: t0 the input, t1 the HIGH filters, t2 the pattern table, u0 and u1 the HIGH working
+        // buffers, u2 the output. What a pass does not read gets a null view.
+        let null = None::<&ID3D12Resource>;
+        let filters = gpu.tables.filters.as_ref().filter(|_| full);
+        let lut = gpu.tables.lut.as_ref().filter(|_| full);
+        match filters {
+            Some(f) => device.CreateShaderResourceView(f, Some(&structured(model.filters_len())), cpu(1)),
+            None => device.CreateShaderResourceView(null, Some(&structured(1)), cpu(1)),
+        }
+        match lut {
+            Some(l) => device.CreateShaderResourceView(l, Some(&structured(model.lut_len())), cpu(2)),
+            None => device.CreateShaderResourceView(null, Some(&structured(1)), cpu(2)),
+        }
+        match work {
+            Some(work) => {
+                device.CreateUnorderedAccessView(&work.base, None::<&ID3D12Resource>, Some(&floats(elements)), cpu(3));
+                device.CreateUnorderedAccessView(&work.products, None::<&ID3D12Resource>, Some(&floats(elements)), cpu(4));
+            }
+            None => {
+                device.CreateUnorderedAccessView(null, None::<&ID3D12Resource>, Some(&floats(1)), cpu(3));
+                device.CreateUnorderedAccessView(null, None::<&ID3D12Resource>, Some(&floats(1)), cpu(4));
+            }
+        }
+        device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&store), cpu(5));
+        l.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+        l.SetComputeRootSignature(&shared.root);
+        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+        if let Some(tab) = gpu.tables.tab.as_ref().filter(|_| full) {
+            l.SetComputeRootConstantBufferView(1, tab.GetGPUVirtualAddress());
+        }
+        l.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+        // (The last frame's reads of the working buffers are done before this frame writes them.)
+        l.ResourceBarrier(std::slice::from_ref(&all_uav));
+        let passes = if full { &shared.pipelines[..shared.blit] } else { &shared.pipelines[shared.blit..] };
+        for pipeline in passes {
+            l.SetPipelineState(pipeline);
+            l.Dispatch(upscale[0].div_ceil(GROUP), upscale[1].div_ceil(GROUP), 1);
+            l.ResourceBarrier(std::slice::from_ref(&all_uav));
+        }
+    }
+}
+
+
 /// Records the model's passes (one for FAST, three for HIGH) into `list`: `color` (the title's input, `render` of it in use) upscaled to the `upscale`-sized
 /// `output`, which stands in the layout of unordered access ([`crate::dlss::output_resource`]). Err: why nothing was
 /// recorded (the output keeps what it had); what cannot mend itself has given the pass up ([`give_up`]) as well.
@@ -1190,104 +1309,23 @@ pub(crate) fn record(
         }
     }
 
-    let constants = params(&model.shape(), render, upscale, mode);
-    let shared = &gpu.shared;
-    let slot = shared.next.fetch_add(1, Relaxed) % SLOTS * SLOT;
-    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
-    let structured = |n: usize| D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_UNKNOWN,
-        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Buffer: D3D12_BUFFER_SRV {
-                FirstElement: 0,
-                NumElements: n as u32,
-                StructureByteStride: 4,
-                Flags: D3D12_BUFFER_SRV_FLAG_NONE,
-            },
-        },
-    };
-    let floats = |n: u32| D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_UNKNOWN,
-        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-            Buffer: D3D12_BUFFER_UAV {
-                FirstElement: 0,
-                NumElements: n,
-                StructureByteStride: 4,
-                CounterOffsetInBytes: 0,
-                Flags: D3D12_BUFFER_UAV_FLAG_NONE,
-            },
-        },
-    };
-    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: crate::mvfg::read_format(cdesc.Format),
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
-    };
-    let store = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: write,
-        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
-    };
-    let elements = upscale[0] * upscale[1] * 3;
     let full = stretch.is_none();
-    let all_uav = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-        },
-    };
     let l = &list.list;
-    // SAFETY: an open list; slots of our heap; our buffers, kept by the list until it has run; the title's input and
-    // output, live through the call and in the layouts the title hands its upscaler (`crate::dlss` `input`, `output`);
-    // our heap, root signature and pipelines, live as long as the process; constants of the root signature's count.
-    unsafe {
-        device.CreateShaderResourceView(color, Some(&read), cpu(0));
-        // The table of views: t0 the input, t1 the HIGH filters, t2 the pattern table, u0 and u1 the HIGH working
-        // buffers, u2 the output. What a pass does not read gets a null view.
-        let null = None::<&ID3D12Resource>;
-        let filters = gpu.tables.filters.as_ref().filter(|_| full);
-        let lut = gpu.tables.lut.as_ref().filter(|_| full);
-        match filters {
-            Some(f) => device.CreateShaderResourceView(f, Some(&structured(model.filters_len())), cpu(1)),
-            None => device.CreateShaderResourceView(null, Some(&structured(1)), cpu(1)),
-        }
-        match lut {
-            Some(l) => device.CreateShaderResourceView(l, Some(&structured(model.lut_len())), cpu(2)),
-            None => device.CreateShaderResourceView(null, Some(&structured(1)), cpu(2)),
-        }
-        match &work {
-            Some(work) => {
-                device.CreateUnorderedAccessView(&work.base, None::<&ID3D12Resource>, Some(&floats(elements)), cpu(3));
-                device.CreateUnorderedAccessView(&work.products, None::<&ID3D12Resource>, Some(&floats(elements)), cpu(4));
-            }
-            None => {
-                device.CreateUnorderedAccessView(null, None::<&ID3D12Resource>, Some(&floats(1)), cpu(3));
-                device.CreateUnorderedAccessView(null, None::<&ID3D12Resource>, Some(&floats(1)), cpu(4));
-            }
-        }
-        device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&store), cpu(5));
-        l.SetDescriptorHeaps(&[Some(shared.views.clone())]);
-        l.SetComputeRootSignature(&shared.root);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
-        if let Some(tab) = gpu.tables.tab.as_ref().filter(|_| full) {
-            l.SetComputeRootConstantBufferView(1, tab.GetGPUVirtualAddress());
-        }
-        l.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
-        // (The last frame's reads of the working buffers are done before this frame writes them.)
-        l.ResourceBarrier(std::slice::from_ref(&all_uav));
-        let passes = if full { &shared.pipelines[..shared.blit] } else { &shared.pipelines[shared.blit..] };
-        for pipeline in passes {
-            l.SetPipelineState(pipeline);
-            l.Dispatch(upscale[0].div_ceil(GROUP), upscale[1].div_ceil(GROUP), 1);
-            l.ResourceBarrier(std::slice::from_ref(&all_uav));
-        }
-    }
+    bind_and_dispatch(
+        device,
+        l,
+        gpu,
+        model,
+        color,
+        crate::mvfg::read_format(cdesc.Format),
+        output,
+        write,
+        render,
+        upscale,
+        mode,
+        full,
+        work.as_deref(),
+    );
     if full {
         if let Some(work) = &work {
             list.keep(&work.base);
@@ -1903,5 +1941,308 @@ mod tests {
             m.lut_len(),
             m.verified()
         );
+    }
+}
+
+/// The FAST pass on a real D3D12 device, headless: the model's tables uploaded as the engine uploads them, the input
+/// picture (UNORM8 RGBA) copied to a texture, `bind_and_dispatch` (the production dispatch) over an output of float
+/// RGBA, the output read back and compared with the numpy reference written by
+/// `tools/chancescale/make_engine_reference.py`. Runs when `LARP_TEST_DATA` (that script's folder) and
+/// `LARP_CHANCESCALE_PATH` (the FAST model file) are set and a D3D12 adapter exists; otherwise it says why and passes.
+/// `cargo test -p larp-gpu chancescale_fast_matches_reference -- --nocapture`
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::time::Duration;
+    use windows::core::Interface;
+
+    const CASES: [&str; 3] = ["x2", "inexact", "ratio_1_95"];
+
+    /// A buffer of `bytes` in `heap` (no host bookkeeping).
+    fn raw_buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes.max(4),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a committed buffer.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.expect("a buffer");
+        made.expect("a buffer")
+    }
+
+    /// A 2D texture (default heap).
+    fn texture(device: &ID3D12Device, w: u32, h: u32, format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a committed texture.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.expect("a texture");
+        made.expect("a texture")
+    }
+
+    /// Row pitch of a copy: a multiple of 256 bytes.
+    fn pitch(width: u32, bytes_per_pixel: u32) -> u32 {
+        (width * bytes_per_pixel).div_ceil(256) * 256
+    }
+
+    /// One list of ours, its allocator, the queue and the fence the lists are waited on with.
+    struct Lists {
+        queue: ID3D12CommandQueue,
+        alloc: ID3D12CommandAllocator,
+        list: ID3D12GraphicsCommandList,
+        fence: ID3D12Fence,
+        value: u64,
+    }
+
+    impl Lists {
+        fn new(device: &ID3D12Device) -> Lists {
+            // SAFETY: plain creation of the queue, allocator, list and fence of a fresh device.
+            unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                    .expect("a queue");
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .expect("a list");
+                // A new list is open: closed, so the allocator can be reset before the first run.
+                list.Close().expect("close the new list");
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+                Lists { queue, alloc, list, fence, value: 0 }
+            }
+        }
+
+        /// Records with `record`, sends the list and waits until the GPU has run it.
+        fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+            // SAFETY: the allocator and list are idle (the last run was waited on); the list is closed before it is sent.
+            unsafe {
+                self.alloc.Reset().expect("reset the allocator");
+                self.list.Reset(&self.alloc, None).expect("reset the list");
+                record(&self.list);
+                self.list.Close().expect("close the list");
+                let lists = [Some(self.list.cast::<ID3D12CommandList>().expect("a command list"))];
+                self.queue.ExecuteCommandLists(&lists);
+                self.value += 1;
+                self.queue.Signal(&self.fence, self.value).expect("signal the fence");
+            }
+            while unsafe { self.fence.GetCompletedValue() } < self.value {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// An upload buffer holding `data` (mapped only while it is copied).
+    fn upload(device: &ID3D12Device, data: &[u8]) -> ID3D12Resource {
+        let buffer = raw_buffer(device, D3D12_HEAP_TYPE_UPLOAD, data.len() as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        // SAFETY: an upload buffer of `data.len()` bytes, mapped whole and written in bounds, then unmapped.
+        unsafe {
+            buffer.Map(0, None, Some(&mut mapped)).expect("map the upload buffer");
+            std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.cast::<u8>(), data.len());
+            buffer.Unmap(0, None);
+        }
+        buffer
+    }
+
+    /// The engine's FAST tables on the card, as `Gpu::tables_ready` leaves them once the copy has passed.
+    fn gpu_with_tables(device: &ID3D12Device, lists: &mut Lists, model: &Loaded) -> Gpu {
+        let Loaded::Fast(m) = model else { panic!("the FAST test needs a FAST model") };
+        let shared = Shared::new(device, &FAST_PASSES).unwrap_or_else(|e| panic!("{e}"));
+        let mut words = m.table.clone();
+        words.resize(TAB_WORDS, 0);
+        let tab = raw_buffer(device, D3D12_HEAP_TYPE_DEFAULT, TAB_BYTES, D3D12_RESOURCE_STATE_COPY_DEST);
+        let tab_up = upload(device, bytes_of(&words));
+        let lut = (!m.lut.is_empty()).then(|| raw_buffer(device, D3D12_HEAP_TYPE_DEFAULT, m.lut.len() as u64 * 4, D3D12_RESOURCE_STATE_COPY_DEST));
+        let lut_up = upload(device, bytes_of(&m.lut));
+        lists.run(|l| {
+            // SAFETY: an open list; the buffers are live until the run has been waited on (they are returned with the Gpu).
+            unsafe {
+                l.CopyBufferRegion(&tab, 0, &tab_up, 0, TAB_BYTES);
+                let mut moved = vec![transition(&tab, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)];
+                if let Some(lut) = &lut {
+                    l.CopyBufferRegion(lut, 0, &lut_up, 0, m.lut.len() as u64 * 4);
+                    moved.push(transition(lut, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                }
+                l.ResourceBarrier(&moved);
+            }
+        });
+        Gpu {
+            shared,
+            tables: Tables { filters: None, tab: Some(tab), lut, upload: Mutex::new(Staging { state: Upload::Done, sent: None }) },
+            work: Mutex::new(None),
+        }
+    }
+
+    /// Mean, max and the share over 0.5 of |got - want| over the RGB values, in 0..255.
+    fn compare(got: &[f32], want: &[f32]) -> (f64, f64, f64) {
+        let mut sum = 0.0f64;
+        let mut max = 0.0f64;
+        let mut over = 0usize;
+        for (g, w) in got.iter().zip(want) {
+            let d = (f64::from(*g) - f64::from(*w)).abs();
+            sum += d;
+            max = max.max(d);
+            over += usize::from(d > 0.5);
+        }
+        let n = got.len() as f64;
+        (sum / n, max, over as f64 / n)
+    }
+
+    #[test]
+    fn chancescale_fast_matches_reference() {
+        let Ok(dir) = std::env::var("LARP_TEST_DATA") else {
+            eprintln!("LARP_TEST_DATA not set (the folder of make_engine_reference.py): skipped");
+            return;
+        };
+        let Ok(model_path) = std::env::var("LARP_CHANCESCALE_PATH") else {
+            eprintln!("LARP_CHANCESCALE_PATH not set (the FAST model file): skipped");
+            return;
+        };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None::<&windows::core::IUnknown>, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("a device");
+        let model = load(Path::new(&model_path)).unwrap_or_else(|e| panic!("{e}"));
+        let mut lists = Lists::new(&device);
+        let gpu = gpu_with_tables(&device, &mut lists, &model);
+        let read = crate::mvfg::read_format(DXGI_FORMAT_R8G8B8A8_UNORM);
+        let write = crate::mvfg::write_format(DXGI_FORMAT_R32G32B32A32_FLOAT);
+        let mode = input_mode_by_format(read, false).0;
+        for name in CASES {
+            let dims = std::fs::read_to_string(format!("{dir}/{name}.txt")).expect("the case's dims");
+            let d: Vec<u32> = dims.split_whitespace().map(|v| v.parse().expect("a number")).collect();
+            let (render, upscale) = ([d[0], d[1]], [d[2], d[3]]);
+            let input = std::fs::read(format!("{dir}/{name}.in")).expect("the input");
+            let want: Vec<f32> = std::fs::read(format!("{dir}/{name}.exp"))
+                .expect("the expected output")
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            assert_eq!(input.len(), (render[0] * render[1] * 4) as usize);
+            assert_eq!(want.len(), (upscale[0] * upscale[1] * 3) as usize);
+
+            // The picture: rows padded to the copy's pitch.
+            let in_pitch = pitch(render[0], 4);
+            let mut padded = vec![0u8; (in_pitch * render[1]) as usize];
+            for y in 0..render[1] as usize {
+                let row = &input[y * render[0] as usize * 4..][..render[0] as usize * 4];
+                padded[y * in_pitch as usize..][..row.len()].copy_from_slice(row);
+            }
+            let color = texture(&device, render[0], render[1], DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let picture = upload(&device, &padded);
+            lists.run(|l| {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(color.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(picture.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: render[0],
+                                Height: render[1],
+                                Depth: 1,
+                                RowPitch: in_pitch,
+                            },
+                        },
+                    },
+                };
+                // SAFETY: an open list; both resources live until the run is waited on.
+                unsafe {
+                    l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    l.ResourceBarrier(&[transition(&color, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                }
+            });
+            let output = texture(
+                &device,
+                upscale[0],
+                upscale[1],
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let out_pitch = pitch(upscale[0], 16);
+            let readback = raw_buffer(&device, D3D12_HEAP_TYPE_READBACK, u64::from(out_pitch * upscale[1]), D3D12_RESOURCE_STATE_COPY_DEST);
+            lists.run(|l| {
+                bind_and_dispatch(&device, l, &gpu, &model, &color, read, &output, write, render, upscale, mode, true, None);
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(readback.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                Width: upscale[0],
+                                Height: upscale[1],
+                                Depth: 1,
+                                RowPitch: out_pitch,
+                            },
+                        },
+                    },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(output.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                // SAFETY: an open list; the output is in the state the dispatch leaves it in (unordered access).
+                unsafe {
+                    l.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                }
+            });
+            // Read the output back: RGBA floats in 0..1 (the shader stores rgb * OutScale), so 255 * value.
+            let mut got = Vec::with_capacity(want.len());
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            // SAFETY: the readback buffer is mapped whole, read in bounds for its rows, and unmapped.
+            unsafe {
+                readback.Map(0, None, Some(&mut mapped)).expect("map the readback");
+                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), (out_pitch * upscale[1]) as usize);
+                for y in 0..upscale[1] as usize {
+                    let row = &bytes[y * out_pitch as usize..];
+                    for x in 0..upscale[0] as usize {
+                        for c in 0..3 {
+                            let at = (x * 4 + c) * 4;
+                            got.push(255.0 * f32::from_le_bytes([row[at], row[at + 1], row[at + 2], row[at + 3]]));
+                        }
+                    }
+                }
+                readback.Unmap(0, None);
+            }
+            let (mean, max, over) = compare(&got, &want);
+            eprintln!(
+                "ChanceScale FAST {name}: {}x{} -> {}x{}: mean abs diff {mean:.5} (of 255), max {max:.4}, share over 0.5 {:.6}",
+                render[0], render[1], upscale[0], upscale[1], over
+            );
+            assert!(mean < 0.05, "{name}: mean abs diff {mean} over the 0.05 gate (max {max}, share over 0.5 {over})");
+        }
     }
 }
