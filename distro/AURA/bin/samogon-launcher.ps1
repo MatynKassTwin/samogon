@@ -15,7 +15,7 @@ Add-Type -AssemblyName System.Drawing
 # ============================================================================
 $S = @{
     Title        = 'Самогон'
-    Subtitle     = 'Запуск AURA в одно нажатие: укажите файл игры, выберите режим и нажмите «Запустить».'
+    Subtitle     = 'Запуск AURA в одно нажатие: выберите файл игры и режим.'
     Step1        = '1. Файл игры'
     PickFile     = 'Выбрать...'
     FilePick     = 'Выберите exe-файл игры'
@@ -73,15 +73,23 @@ $S = @{
     ProblemTitle = 'Самогон'
 }
 
-# Цвета / colours
-$cBg     = [Drawing.Color]::FromArgb(34, 21, 12)
-$cPanel  = [Drawing.Color]::FromArgb(50, 32, 18)
-$cAmber  = [Drawing.Color]::FromArgb(232, 160, 48)
-$cCream  = [Drawing.Color]::FromArgb(246, 230, 200)
-$cMuted  = [Drawing.Color]::FromArgb(200, 170, 130)
-$cWarn   = [Drawing.Color]::FromArgb(255, 170, 90)
-$cErr    = [Drawing.Color]::FromArgb(255, 110, 90)
-$cOk     = [Drawing.Color]::FromArgb(160, 215, 130)
+# Цвета / colours (тёплый коричневый фон, янтарные акценты)
+$cBg       = [Drawing.Color]::FromArgb(34, 21, 12)
+$cBgTop    = [Drawing.Color]::FromArgb(40, 24, 13)
+$cPanel    = [Drawing.Color]::FromArgb(54, 34, 19)
+$cPanelHi  = [Drawing.Color]::FromArgb(76, 48, 27)
+$cPanelDn  = [Drawing.Color]::FromArgb(40, 25, 14)
+$cBorder   = [Drawing.Color]::FromArgb(112, 74, 40)
+$cTrack    = [Drawing.Color]::FromArgb(64, 41, 23)
+$cAmber    = [Drawing.Color]::FromArgb(232, 160, 48)
+$cAmberHi  = [Drawing.Color]::FromArgb(246, 182, 84)
+$cAmberLo  = [Drawing.Color]::FromArgb(196, 126, 30)
+$cDim      = [Drawing.Color]::FromArgb(92, 62, 34)
+$cCream    = [Drawing.Color]::FromArgb(246, 230, 200)
+$cMuted    = [Drawing.Color]::FromArgb(200, 170, 130)
+$cWarn     = [Drawing.Color]::FromArgb(255, 170, 90)
+$cErr      = [Drawing.Color]::FromArgb(255, 110, 90)
+$cOk       = [Drawing.Color]::FromArgb(160, 215, 130)
 
 # Пути пакета / package paths (папка пакета = на уровень выше bin)
 $bin        = $PSScriptRoot
@@ -116,6 +124,8 @@ $script:DiagProc = $null
 $script:Busy = $false
 $script:AdvOpen = $false
 $script:Phase = 0.0
+$script:ProgVal = 0
+$script:ProgMarq = $false
 $script:PackageOk = (Test-Path -LiteralPath $auraExe)
 $script:Expected = $null
 $ui = @{}
@@ -298,8 +308,32 @@ function Get-KnownProblem([string]$text, [int]$code) {
 }
 
 # ============================================================================
-# Рисунок: самогонный аппарат / the still (GDI+), units in a 100 x 100 box
+# Рисунки: всё рисуется GDI+ в Bitmap во время работы, внешних картинок нет
 # ============================================================================
+function New-GradientBitmap([int]$w, [int]$h, $top, $bottom) {
+    $bmp = New-Object Drawing.Bitmap($w, $h)
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    $rect = [Drawing.Rectangle]::new(0, 0, $w, $h)
+    $br = New-Object Drawing.Drawing2D.LinearGradientBrush($rect, $top, $bottom, [Drawing.Drawing2D.LinearGradientMode]::Vertical)
+    $g.FillRectangle($br, $rect)
+    $br.Dispose()
+    $g.Dispose()
+    return $bmp
+}
+
+function Add-Glow($g, $cx, $cy, $rx, $ry, $color) {
+    # мягкое свечение: эллипс от цвета к прозрачному
+    $path = New-Object Drawing.Drawing2D.GraphicsPath
+    $path.AddEllipse([single]($cx - $rx), [single]($cy - $ry), [single](2 * $rx), [single](2 * $ry))
+    $pg = New-Object Drawing.Drawing2D.PathGradientBrush($path)
+    $pg.CenterColor = $color
+    $pg.SurroundColors = [Drawing.Color[]]@([Drawing.Color]::FromArgb(0, $color.R, $color.G, $color.B))
+    $g.FillPath($pg, $path)
+    $pg.Dispose()
+    $path.Dispose()
+}
+
+# Рисунок: самогонный аппарат / the still (GDI+), units in a 100 x 100 box
 function Draw-Still($g, [double]$x0, [double]$y0, [double]$w, [double]$h, [double]$phase, [bool]$busy) {
     $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $sx = $w / 100.0
@@ -359,32 +393,191 @@ function Draw-Still($g, [double]$x0, [double]$y0, [double]$w, [double]$h, [doubl
     foreach ($o in @($brFire, $brFire2, $brCopper, $brHi, $brGlass, $brAmber, $brLiquid, $penDark, $penTube) + $dropBrushes) { $o.Dispose() }
 }
 
-# ============================================================================
-# Прогресс из журнала / progress from the log
-# ============================================================================
-function Read-LogPercent {
-    if (-not (Test-Path -LiteralPath $playLog)) { return $null }
-    $lines = @()
-    try { $lines = @(Get-Content -LiteralPath $playLog -Tail 80 -ErrorAction Stop) } catch { return $null }
-    $pct = $null
-    foreach ($ln in $lines) {
-        $clean = $ln -replace '\x1b\[[0-9;]*m', ''
-        foreach ($mm in [regex]::Matches($clean, '(\d{1,3}(?:[.,]\d)?)\s?%')) {
-            $v = [double]($mm.Groups[1].Value -replace ',', '.')
-            if ($v -ge 0 -and $v -le 100) { $pct = $v }
-        }
+function New-BannerArt([int]$w, [int]$h) {
+    $bmp = New-GradientBitmap $w $h ([Drawing.Color]::FromArgb(98, 56, 25)) $cBg
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    Add-Glow $g ($w * 0.82) ($h * 0.45) ($w * 0.42) ($h * 1.1) ([Drawing.Color]::FromArgb(90, 232, 160, 48))
+    Draw-Still $g ($w - 136) 6 ($h - 14) ($h - 14) 0.0 $false
+    $pen = New-Object Drawing.Pen($cAmber, 2)
+    $g.DrawLine($pen, 0, ($h - 1), $w, ($h - 1))
+    $pen.Dispose()
+    $g.Dispose()
+    return $bmp
+}
+
+function New-BackdropBitmap([int]$w, [int]$h) {
+    $bmp = New-GradientBitmap $w $h $cBgTop $cBg
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    Add-Glow $g ($w * 0.15) ($h * 0.10) ($w * 0.55) ($h * 0.35) ([Drawing.Color]::FromArgb(60, 150, 80, 30))
+    $g.Dispose()
+    return $bmp
+}
+
+function New-StillFrame([int]$size) {
+    $bmp = New-GradientBitmap $size $size ([Drawing.Color]::FromArgb(74, 44, 22)) $cPanel
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    Draw-Still $g 4 4 ($size - 8) ($size - 8) $script:Phase $script:Busy
+    $g.Dispose()
+    return $bmp
+}
+
+function Update-Still {
+    $bmp = New-StillFrame 96
+    $old = $ui.Corner.Image
+    $ui.Corner.Image = $bmp
+    if ($old) { $old.Dispose() }
+}
+
+function Draw-ProgressBar($g, [int]$w, [int]$h) {
+    $track = New-Object Drawing.SolidBrush $cTrack
+    $g.FillRectangle($track, 0, 0, $w, $h)
+    $track.Dispose()
+    $fill = New-Object Drawing.SolidBrush $cAmber
+    if ($script:ProgMarq) {
+        $bw = [int]($w * 0.22)
+        $x = [int]((($script:Phase * 0.5) % 1.0) * ($w + $bw)) - $bw
+        $g.FillRectangle($fill, $x, 0, $bw, $h)
+    } else {
+        $fw = [int][Math]::Round($w * $script:ProgVal / 1000.0)
+        if ($fw -gt 0) { $g.FillRectangle($fill, 0, 0, $fw, $h) }
     }
-    return $pct
+    $fill.Dispose()
+}
+
+function Set-Round([Windows.Forms.Control]$ctl, [int]$r) {
+    $w = $ctl.Width
+    $h = $ctl.Height
+    $d = $r * 2
+    $p = New-Object Drawing.Drawing2D.GraphicsPath
+    $p.AddArc(0, 0, $d, $d, 180, 90)
+    $p.AddArc($w - $d - 1, 0, $d, $d, 270, 90)
+    $p.AddArc($w - $d - 1, $h - $d - 1, $d, $d, 0, 90)
+    $p.AddArc(0, $h - $d - 1, $d, $d, 90, 90)
+    $p.CloseFigure()
+    $ctl.Region = New-Object Drawing.Region($p)
+    $p.Dispose()
+}
+
+# ============================================================================
+# Элементы интерфейса / styled controls
+# ============================================================================
+function New-Lbl([string]$text, [int]$x, [int]$y, [int]$w, [int]$h, $font, $color) {
+    $l = New-Object Windows.Forms.Label
+    $l.Text = $text
+    $l.Location = [Drawing.Point]::new($x, $y)
+    $l.Size = [Drawing.Size]::new($w, $h)
+    $l.Font = $font
+    $l.ForeColor = $color
+    $l.BackColor = [Drawing.Color]::Transparent
+    return $l
+}
+
+function New-Btn([string]$text, [int]$x, [int]$y, [int]$w, [int]$h, [double]$size) {
+    $b = New-Object Windows.Forms.Button
+    $b.Text = $text
+    $b.Location = [Drawing.Point]::new($x, $y)
+    $b.Size = [Drawing.Size]::new($w, $h)
+    $b.FlatStyle = 'Flat'
+    $b.FlatAppearance.BorderSize = 1
+    $b.FlatAppearance.BorderColor = $cBorder
+    $b.FlatAppearance.MouseOverBackColor = $cPanelHi
+    $b.FlatAppearance.MouseDownBackColor = $cPanelDn
+    $b.BackColor = $cPanel
+    $b.ForeColor = $cCream
+    $b.Font = [Drawing.Font]::new('Segoe UI', $size)
+    $b.Cursor = [Windows.Forms.Cursors]::Hand
+    Set-Round $b 10
+    return $b
+}
+
+function New-Card([string]$text, [int]$x, [int]$y) {
+    # режим: переключатель в виде карточки, янтарный когда выбран (вместо белых радио)
+    $r = New-Object Windows.Forms.RadioButton
+    $r.Text = $text
+    $r.Appearance = 'Button'
+    $r.TextAlign = 'MiddleCenter'
+    $r.Location = [Drawing.Point]::new($x, $y)
+    $r.Size = [Drawing.Size]::new(270, 46)
+    $r.FlatStyle = 'Flat'
+    $r.FlatAppearance.BorderSize = 1
+    $r.FlatAppearance.BorderColor = $cBorder
+    $r.FlatAppearance.CheckedBackColor = $cAmber
+    $r.FlatAppearance.MouseOverBackColor = $cPanelHi
+    $r.FlatAppearance.MouseDownBackColor = $cPanelDn
+    $r.BackColor = $cPanel
+    $r.ForeColor = $cCream
+    $r.Font = [Drawing.Font]::new('Segoe UI', 12.5, [Drawing.FontStyle]::Bold)
+    $r.Cursor = [Windows.Forms.Cursors]::Hand
+    $r.Add_CheckedChanged({
+        param($snd, $ea)
+        if ($snd.Checked) { $snd.ForeColor = $cBg } else { $snd.ForeColor = $cCream }
+    })
+    Set-Round $r 10
+    return $r
+}
+
+function New-Combo([string[]]$items, [int]$x, [int]$y, [int]$w) {
+    $cb = New-Object Windows.Forms.ComboBox
+    $cb.DropDownStyle = 'DropDownList'
+    $cb.DrawMode = 'OwnerDrawFixed'
+    $cb.ItemHeight = 22
+    $cb.FlatStyle = 'Flat'
+    $cb.BackColor = $cPanel
+    $cb.ForeColor = $cCream
+    $cb.Font = [Drawing.Font]::new('Segoe UI', 10)
+    $cb.Location = [Drawing.Point]::new($x, $y)
+    $cb.Size = [Drawing.Size]::new($w, 28)
+    $cb.Items.AddRange([object[]]$items)
+    $cb.Add_DrawItem({
+        param($snd, $ea)
+        $g = $ea.Graphics
+        $sel = [bool]($ea.State -band [Windows.Forms.DrawItemState]::Selected)
+        $bgc = $cPanel
+        if ($sel) { $bgc = $cAmberLo }
+        $bb = New-Object Drawing.SolidBrush $bgc
+        $g.FillRectangle($bb, $ea.Bounds)
+        $bb.Dispose()
+        if ($ea.Index -ge 0) {
+            $fc = $cCream
+            if ($sel) { $fc = $cBg }
+            $tb = New-Object Drawing.SolidBrush $fc
+            $g.DrawString([string]$snd.Items[$ea.Index], $snd.Font, $tb, [single]($ea.Bounds.X + 8), [single]($ea.Bounds.Y + 3))
+            $tb.Dispose()
+        }
+    })
+    return $cb
+}
+
+function Add-Lower($parent, $ctl, [int]$offset) {
+    # нижняя часть сдвигается, когда расширенные настройки скрыты
+    $ctl.Tag = $offset
+    $parent.Controls.Add($ctl)
+    $ui.Lower += $ctl
+}
+
+function Set-RunEnabled([bool]$on) {
+    $ui.Run.Enabled = $on
+    if ($on) { $ui.Run.BackColor = $cAmber } else { $ui.Run.BackColor = $cDim }
+}
+
+function Set-Progress([int]$Value = 0, [switch]$Marquee) {
+    $script:ProgMarq = [bool]$Marquee
+    if (-not $Marquee) { $script:ProgVal = [Math]::Max(0, [Math]::Min(1000, $Value)) }
+    $ui.Progress.Invalidate()
+}
+
+# ============================================================================
+# Выбор режима и сборка / presets and state
+# ============================================================================
+function Get-ExePath {
+    return $ui.File.Text.Trim().Trim('"')
 }
 
 function Set-BusyState([bool]$on) {
     $script:Busy = $on
-    $ui.Run.Enabled = ((-not $on) -and $script:PackageOk -and (Test-ExeFile (Get-ExePath)))
+    Set-RunEnabled ((-not $on) -and $script:PackageOk -and (Test-ExeFile (Get-ExePath)))
     $ui.Pick.Enabled = (-not $on)
-}
-
-function Get-ExePath {
-    return $ui.File.Text.Trim().Trim('"')
 }
 
 function Update-Warnings {
@@ -401,7 +594,7 @@ function Update-Warnings {
     if ($c.Upscaler -eq 'chancescale' -and $c.Scale -eq 'native') { $msgs += $S.WarnChance }
     $ui.Warn.Text = ($msgs -join ' ')
     $ui.Warn.ForeColor = $cWarn
-    $ui.Run.Enabled = ($okFile -and (-not $script:Busy) -and $script:PackageOk)
+    Set-RunEnabled ($okFile -and (-not $script:Busy) -and $script:PackageOk)
 }
 
 function Set-Preset([string]$name) {
@@ -412,14 +605,16 @@ function Set-Preset([string]$name) {
 }
 
 function Update-Layout {
+    # высота окна подстраивается под видимые строки; ничего не обрезается
     $expanded = $script:AdvOpen
-    $shift = 0
-    if (-not $expanded) { $shift = -210 }
-    foreach ($ctl in $ui.Lower) { $ctl.Top = [int]$ctl.Tag + $shift }
+    if ($expanded) { $base = $ui.AdvPanel.Bottom + 14 } else { $base = $ui.Adv.Bottom + 14 }
+    $maxB = 0
+    foreach ($ctl in $ui.Lower) {
+        $ctl.Top = $base + [int]$ctl.Tag
+        if ($ctl.Bottom -gt $maxB) { $maxB = $ctl.Bottom }
+    }
     if ($expanded) { $ui.Adv.Text = $S.AdvHide } else { $ui.Adv.Text = $S.AdvShow }
-    $h = 800
-    if (-not $expanded) { $h = 590 }
-    $ui.Form.ClientSize = [Drawing.Size]::new(900, $h)
+    $ui.Form.ClientSize = [Drawing.Size]::new(900, ($maxB + 18))
 }
 
 # ============================================================================
@@ -452,7 +647,7 @@ function Start-Game {
     if ($mem) { $warn += $mem }
     $ui.Warn.Text = ($warn -join ' ')
     $ui.Warn.ForeColor = $cWarn
-    $ui.Progress.Style = [Windows.Forms.ProgressBarStyle]::Marquee
+    Set-Progress -Marquee
     Set-Status $S.Starting 'info'
     Set-BusyState $true
 }
@@ -472,8 +667,7 @@ function Finish-Game {
     } catch { Write-LauncherLog ('log copy: ' + $_.Exception.Message) }
     Write-LauncherLog ('exit ' + $code + ', log ' + $kept)
     $problem = Get-KnownProblem $text $code
-    $ui.Progress.Style = [Windows.Forms.ProgressBarStyle]::Continuous
-    $ui.Progress.Value = 0
+    Set-Progress 0
     Set-BusyState $false
     if ($problem) {
         Set-Status $S.ErrShort 'err'
@@ -484,6 +678,21 @@ function Finish-Game {
     } else {
         Set-Status $S.Done 'ok'
     }
+}
+
+function Read-LogPercent {
+    if (-not (Test-Path -LiteralPath $playLog)) { return $null }
+    $lines = @()
+    try { $lines = @(Get-Content -LiteralPath $playLog -Tail 80 -ErrorAction Stop) } catch { return $null }
+    $pct = $null
+    foreach ($ln in $lines) {
+        $clean = $ln -replace '\x1b\[[0-9;]*m', ''
+        foreach ($mm in [regex]::Matches($clean, '(\d{1,3}(?:[.,]\d)?)\s?%')) {
+            $v = [double]($mm.Groups[1].Value -replace ',', '.')
+            if ($v -ge 0 -and $v -le 100) { $pct = $v }
+        }
+    }
+    return $pct
 }
 
 function Update-Progress {
@@ -502,15 +711,13 @@ function Update-Progress {
             }
             $pct = Read-LogPercent
             if ($null -ne $pct -and $pct -lt 100) {
-                $ui.Progress.Style = [Windows.Forms.ProgressBarStyle]::Continuous
-                $ui.Progress.Value = [int]([Math]::Round($pct * 10))
+                Set-Progress ([int][Math]::Round($pct * 10))
                 Set-Status ($S.Compiling -f ([Math]::Round($pct, 1))) 'info'
             } elseif ($script:GamePid -ne 0) {
-                $ui.Progress.Style = [Windows.Forms.ProgressBarStyle]::Continuous
-                $ui.Progress.Value = 1000
+                Set-Progress 1000
                 Set-Status $S.Running 'ok'
             } else {
-                $ui.Progress.Style = [Windows.Forms.ProgressBarStyle]::Marquee
+                Set-Progress -Marquee
                 Set-Status $S.Starting 'info'
             }
         }
@@ -551,6 +758,7 @@ function Invoke-Fix {
 }
 
 function Set-FormValues([hashtable]$cfg) {
+    # режим по умолчанию: Сбалансировано
     $name = 'balanced'
     if ($cfg.ContainsKey('Preset')) { $name = [string]$cfg.Preset }
     switch ($name) {
@@ -567,68 +775,60 @@ function Set-FormValues([hashtable]$cfg) {
 # Окно / the window
 # ============================================================================
 function New-MainForm {
+    $ui.Lower = @()
+
     $form = New-Object Windows.Forms.Form
     $form.Text = $S.Title + ' — AURA'
     $form.StartPosition = 'CenterScreen'
     $form.FormBorderStyle = 'FixedSingle'
     $form.MaximizeBox = $false
+    $form.AutoScaleMode = 'None'
     $form.BackColor = $cBg
     $form.ForeColor = $cCream
     $form.Font = [Drawing.Font]::new('Segoe UI', 10)
-    $form.ClientSize = [Drawing.Size]::new(900, 800)
+    $form.BackgroundImage = (New-BackdropBitmap 900 700)
+    $form.BackgroundImageLayout = 'Stretch'
+    $form.ClientSize = [Drawing.Size]::new(900, 600)
     $form.AcceptButton = $null
     $ui.Form = $form
 
-    # шапка / header
+    $fTitle  = [Drawing.Font]::new('Segoe UI Semibold', 26)
+    $fStep   = [Drawing.Font]::new('Segoe UI', 12, [Drawing.FontStyle]::Bold)
+    $fSub    = [Drawing.Font]::new('Segoe UI', 10.5)
+    $fBody   = [Drawing.Font]::new('Segoe UI', 10)
+    $fSmall  = [Drawing.Font]::new('Segoe UI', 9.5)
+    $fStatus = [Drawing.Font]::new('Segoe UI', 10.5)
+
+    # шапка: картинка с аппаратом и заголовок / header banner (generated bitmap)
     $hdr = New-Object Windows.Forms.Panel
     $hdr.Location = [Drawing.Point]::new(0, 0)
-    $hdr.Size = [Drawing.Size]::new(900, 120)
-    $hdr.Add_Paint({
-        param($snd, $ea)
-        $g = $ea.Graphics
-        $rect = [Drawing.Rectangle]::new(0, 0, 900, 120)
-        $br = New-Object Drawing.Drawing2D.LinearGradientBrush($rect, [Drawing.Color]::FromArgb(78, 46, 22), $cBg, [Drawing.Drawing2D.LinearGradientMode]::Vertical)
-        $g.FillRectangle($br, $rect)
-        $br.Dispose()
-        $g.TextRenderingHint = [Drawing.Text.TextRenderingHint]::AntiAlias
-        $fTitle = [Drawing.Font]::new('Segoe UI', 28, [Drawing.FontStyle]::Bold)
-        $fSub = [Drawing.Font]::new('Segoe UI', 10.5)
-        $bAmber = [Drawing.SolidBrush]::new($cAmber)
-        $bCream = [Drawing.SolidBrush]::new($cCream)
-        $g.DrawString($S.Title, $fTitle, $bAmber, [single]26, [single]18)
-        $g.DrawString($S.Subtitle, $fSub, $bCream, [Drawing.RectangleF]::new([single]30, [single]74, [single]680, [single]36))
-        $fTitle.Dispose(); $fSub.Dispose(); $bAmber.Dispose(); $bCream.Dispose()
-        Draw-Still $g 770 5 110 110 $script:Phase $false
-    })
+    $hdr.Size = [Drawing.Size]::new(900, 104)
+    $hdr.BackgroundImage = (New-BannerArt 900 104)
+    $hdr.BackgroundImageLayout = 'None'
     $form.Controls.Add($hdr)
+    $hdr.Controls.Add((New-Lbl $S.Title 28 10 480 46 $fTitle $cAmber))
+    $hdr.Controls.Add((New-Lbl $S.Subtitle 30 60 640 24 $fSub $cCream))
 
     # шаг 1: файл игры / step 1
-    $lbl1 = New-Object Windows.Forms.Label
-    $lbl1.Text = $S.Step1
-    $lbl1.Location = [Drawing.Point]::new(30, 134)
-    $lbl1.Size = [Drawing.Size]::new(400, 24)
-    $lbl1.Font = [Drawing.Font]::new('Segoe UI', 12, [Drawing.FontStyle]::Bold)
-    $lbl1.ForeColor = $cAmber
-    $form.Controls.Add($lbl1)
+    $form.Controls.Add((New-Lbl $S.Step1 30 116 400 24 $fStep $cAmber))
 
+    $fileBox = New-Object Windows.Forms.Panel
+    $fileBox.Location = [Drawing.Point]::new(30, 144)
+    $fileBox.Size = [Drawing.Size]::new(640, 36)
+    $fileBox.BackColor = $cPanel
+    Set-Round $fileBox 10
     $ui.File = New-Object Windows.Forms.TextBox
-    $ui.File.Location = [Drawing.Point]::new(30, 162)
-    $ui.File.Size = [Drawing.Size]::new(640, 28)
+    $ui.File.BorderStyle = 'None'
+    $ui.File.Location = [Drawing.Point]::new(14, 8)
+    $ui.File.Size = [Drawing.Size]::new(612, 22)
     $ui.File.Font = [Drawing.Font]::new('Segoe UI', 11)
     $ui.File.BackColor = $cPanel
     $ui.File.ForeColor = $cCream
-    $ui.File.BorderStyle = 'FixedSingle'
     $ui.File.Add_TextChanged({ Update-Warnings })
-    $form.Controls.Add($ui.File)
+    $fileBox.Controls.Add($ui.File)
+    $form.Controls.Add($fileBox)
 
-    $ui.Pick = New-Object Windows.Forms.Button
-    $ui.Pick.Text = $S.PickFile
-    $ui.Pick.Location = [Drawing.Point]::new(685, 160)
-    $ui.Pick.Size = [Drawing.Size]::new(185, 32)
-    $ui.Pick.FlatStyle = 'Flat'
-    $ui.Pick.FlatAppearance.BorderColor = $cAmber
-    $ui.Pick.BackColor = $cPanel
-    $ui.Pick.ForeColor = $cCream
+    $ui.Pick = New-Btn $S.PickFile 685 144 185 36 10.5
     $ui.Pick.Add_Click({
         $dlg = New-Object Windows.Forms.OpenFileDialog
         $dlg.Title = $S.FilePick
@@ -643,67 +843,40 @@ function New-MainForm {
     })
     $form.Controls.Add($ui.Pick)
 
-    $ui.Warn = New-Object Windows.Forms.Label
-    $ui.Warn.Location = [Drawing.Point]::new(30, 196)
-    $ui.Warn.Size = [Drawing.Size]::new(840, 26)
-    $ui.Warn.ForeColor = $cWarn
-    $ui.Warn.Font = [Drawing.Font]::new('Segoe UI', 9.5)
+    # предупреждения и ошибки: перенос строк, место под три строки
+    $ui.Warn = New-Lbl '' 30 188 840 54 $fSmall $cWarn
     $form.Controls.Add($ui.Warn)
 
     # шаг 2: режим / step 2
-    $lbl2 = New-Object Windows.Forms.Label
-    $lbl2.Text = $S.Step2
-    $lbl2.Location = [Drawing.Point]::new(30, 228)
-    $lbl2.Size = [Drawing.Size]::new(400, 24)
-    $lbl2.Font = [Drawing.Font]::new('Segoe UI', 12, [Drawing.FontStyle]::Bold)
-    $lbl2.ForeColor = $cAmber
-    $form.Controls.Add($lbl2)
+    $form.Controls.Add((New-Lbl $S.Step2 30 248 400 24 $fStep $cAmber))
 
-    $radioFont = [Drawing.Font]::new('Segoe UI', 13, [Drawing.FontStyle]::Bold)
-    $descFont = [Drawing.Font]::new('Segoe UI', 9.5)
-    $ui.RBal = New-Object Windows.Forms.RadioButton
-    $ui.RBal.Text = $S.ModeBal
-    $ui.RBal.Location = [Drawing.Point]::new(30, 258)
-    $ui.RBal.Size = [Drawing.Size]::new(270, 30)
-    $ui.RBal.Font = $radioFont
-    $ui.RBal.ForeColor = $cCream
-    $ui.RBal.Checked = $true
+    $ui.RBal = New-Card $S.ModeBal 30 274
+    $ui.RQual = New-Card $S.ModeQual 315 274
+    $ui.RMax = New-Card $S.ModeMax 600 274
     $ui.RBal.Add_CheckedChanged({ if ($ui.RBal.Checked) { Set-Preset 'balanced' } })
-    $ui.RQual = New-Object Windows.Forms.RadioButton
-    $ui.RQual.Text = $S.ModeQual
-    $ui.RQual.Location = [Drawing.Point]::new(315, 258)
-    $ui.RQual.Size = [Drawing.Size]::new(270, 30)
-    $ui.RQual.Font = $radioFont
-    $ui.RQual.ForeColor = $cCream
     $ui.RQual.Add_CheckedChanged({ if ($ui.RQual.Checked) { Set-Preset 'quality' } })
-    $ui.RMax = New-Object Windows.Forms.RadioButton
-    $ui.RMax.Text = $S.ModeMax
-    $ui.RMax.Location = [Drawing.Point]::new(600, 258)
-    $ui.RMax.Size = [Drawing.Size]::new(270, 30)
-    $ui.RMax.Font = $radioFont
-    $ui.RMax.ForeColor = $cCream
     $ui.RMax.Add_CheckedChanged({ if ($ui.RMax.Checked) { Set-Preset 'max' } })
     foreach ($r in @($ui.RBal, $ui.RQual, $ui.RMax)) { $form.Controls.Add($r) }
 
     $descs = @(@($S.ModeBalDesc, 30), @($S.ModeQualDesc, 315), @($S.ModeMaxDesc, 600))
     foreach ($d in $descs) {
-        $dl = New-Object Windows.Forms.Label
-        $dl.Text = $d[0]
-        $dl.Location = [Drawing.Point]::new($d[1], 292)
-        $dl.Size = [Drawing.Size]::new(270, 36)
-        $dl.Font = $descFont
-        $dl.ForeColor = $cMuted
-        $form.Controls.Add($dl)
+        $form.Controls.Add((New-Lbl $d[0] $d[1] 324 270 36 $fSmall $cMuted))
     }
 
+    # расширенные настройки: переключатель / advanced toggle
     $ui.Adv = New-Object Windows.Forms.Button
     $ui.Adv.Text = $S.AdvShow
-    $ui.Adv.Location = [Drawing.Point]::new(30, 340)
-    $ui.Adv.Size = [Drawing.Size]::new(300, 32)
+    $ui.Adv.Location = [Drawing.Point]::new(30, 366)
+    $ui.Adv.Size = [Drawing.Size]::new(300, 28)
     $ui.Adv.FlatStyle = 'Flat'
     $ui.Adv.FlatAppearance.BorderSize = 0
+    $ui.Adv.FlatAppearance.MouseOverBackColor = $cBg
+    $ui.Adv.FlatAppearance.MouseDownBackColor = $cBg
+    $ui.Adv.BackColor = $cBg
     $ui.Adv.ForeColor = $cAmber
+    $ui.Adv.Font = $fBody
     $ui.Adv.TextAlign = 'MiddleLeft'
+    $ui.Adv.Cursor = [Windows.Forms.Cursors]::Hand
     $ui.Adv.Add_Click({
         $script:AdvOpen = -not $script:AdvOpen
         $ui.AdvPanel.Visible = $script:AdvOpen
@@ -711,154 +884,110 @@ function New-MainForm {
     })
     $form.Controls.Add($ui.Adv)
 
-    # расширенные настройки / advanced panel
+    # панель расширенных настроек / advanced panel
     $ui.AdvPanel = New-Object Windows.Forms.Panel
-    $ui.AdvPanel.Location = [Drawing.Point]::new(30, 380)
-    $ui.AdvPanel.Size = [Drawing.Size]::new(840, 200)
+    $ui.AdvPanel.Location = [Drawing.Point]::new(30, 402)
+    $ui.AdvPanel.Size = [Drawing.Size]::new(840, 190)
     $ui.AdvPanel.BackColor = $cPanel
     $ui.AdvPanel.Visible = $false
+    Set-Round $ui.AdvPanel 14
     $form.Controls.Add($ui.AdvPanel)
 
-    $rowY = @(14, 54, 94, 134)
+    $rowY = @(12, 48, 84, 120)
     $rowLbl = @($S.LblFps, $S.LblScale, $S.LblUp, $S.LblFg)
     for ($i = 0; $i -lt 4; $i++) {
-        $l = New-Object Windows.Forms.Label
-        $l.Text = $rowLbl[$i]
-        $l.Location = [Drawing.Point]::new(16, ($rowY[$i] + 4))
-        $l.Size = [Drawing.Size]::new(170, 24)
-        $l.ForeColor = $cCream
-        $ui.AdvPanel.Controls.Add($l)
+        $ui.AdvPanel.Controls.Add((New-Lbl $rowLbl[$i] 18 ($rowY[$i] + 4) 170 24 $fBody $cCream))
     }
-    $ui.Fps = New-Object Windows.Forms.ComboBox
-    $ui.Fps.DropDownStyle = 'DropDownList'
-    $ui.Fps.Location = [Drawing.Point]::new(200, 12)
-    $ui.Fps.Size = [Drawing.Size]::new(180, 28)
-    $ui.Fps.Items.AddRange(@('30 FPS', '40 FPS', '60 FPS'))
-    $ui.Scale = New-Object Windows.Forms.ComboBox
-    $ui.Scale.DropDownStyle = 'DropDownList'
-    $ui.Scale.Location = [Drawing.Point]::new(200, 52)
-    $ui.Scale.Size = [Drawing.Size]::new(380, 28)
-    $ui.Scale.Items.AddRange([object[]]$S.ScaleLabels)
-    $ui.Up = New-Object Windows.Forms.ComboBox
-    $ui.Up.DropDownStyle = 'DropDownList'
-    $ui.Up.Location = [Drawing.Point]::new(200, 92)
-    $ui.Up.Size = [Drawing.Size]::new(380, 28)
-    $ui.Up.Items.AddRange([object[]]$S.UpLabels)
-    $ui.Fg = New-Object Windows.Forms.ComboBox
-    $ui.Fg.DropDownStyle = 'DropDownList'
-    $ui.Fg.Location = [Drawing.Point]::new(200, 132)
-    $ui.Fg.Size = [Drawing.Size]::new(380, 28)
-    $ui.Fg.Items.AddRange([object[]]$S.FgLabels)
+    $ui.Fps = New-Combo @('30 FPS', '40 FPS', '60 FPS') 200 $rowY[0] 180
+    $ui.Scale = New-Combo ([string[]]$S.ScaleLabels) 200 $rowY[1] 380
+    $ui.Up = New-Combo ([string[]]$S.UpLabels) 200 $rowY[2] 380
+    $ui.Fg = New-Combo ([string[]]$S.FgLabels) 200 $rowY[3] 380
     foreach ($cb in @($ui.Fps, $ui.Scale, $ui.Up, $ui.Fg)) {
-        $cb.BackColor = $cBg
-        $cb.ForeColor = $cCream
         $cb.Add_SelectedIndexChanged({ Update-Warnings })
         $ui.AdvPanel.Controls.Add($cb)
     }
-    $fgNote = New-Object Windows.Forms.Label
-    $fgNote.Text = $S.FgNote
-    $fgNote.Location = [Drawing.Point]::new(600, 136)
-    $fgNote.Size = [Drawing.Size]::new(230, 40)
-    $fgNote.ForeColor = $cMuted
-    $fgNote.Font = $descFont
-    $ui.AdvPanel.Controls.Add($fgNote)
+    $ui.AdvPanel.Controls.Add((New-Lbl $S.FgNote 600 ($rowY[3] + 2) 226 40 $fSmall $cMuted))
+
     $ui.Rt = New-Object Windows.Forms.CheckBox
     $ui.Rt.Text = $S.LblRt
-    $ui.Rt.Location = [Drawing.Point]::new(16, 170)
-    $ui.Rt.Size = [Drawing.Size]::new(810, 24)
+    $ui.Rt.Appearance = 'Button'
+    $ui.Rt.TextAlign = 'MiddleCenter'
+    $ui.Rt.Location = [Drawing.Point]::new(16, 156)
+    $ui.Rt.Size = [Drawing.Size]::new(808, 26)
+    $ui.Rt.FlatStyle = 'Flat'
+    $ui.Rt.FlatAppearance.BorderSize = 1
+    $ui.Rt.FlatAppearance.BorderColor = $cBorder
+    $ui.Rt.FlatAppearance.CheckedBackColor = $cAmber
+    $ui.Rt.FlatAppearance.MouseOverBackColor = $cPanelHi
+    $ui.Rt.FlatAppearance.MouseDownBackColor = $cPanelDn
+    $ui.Rt.BackColor = $cPanel
     $ui.Rt.ForeColor = $cCream
+    $ui.Rt.Font = $fSmall
+    $ui.Rt.Cursor = [Windows.Forms.Cursors]::Hand
     $ui.Rt.Checked = $false
+    $ui.Rt.Add_CheckedChanged({
+        param($snd, $ea)
+        if ($snd.Checked) { $snd.ForeColor = $cBg } else { $snd.ForeColor = $cCream }
+        Update-Warnings
+    })
     $ui.AdvPanel.Controls.Add($ui.Rt)
 
-    # нижняя часть (сдвигается, когда расширенные скрыты) / lower part
-    $ui.Lower = @()
+    # нижняя часть / lower part (смещается по высоте, когда расширенные скрыты)
     $ui.Run = New-Object Windows.Forms.Button
     $ui.Run.Text = $S.RunBtn
-    $ui.Run.Location = [Drawing.Point]::new(30, 600)
-    $ui.Run.Size = [Drawing.Size]::new(840, 66)
-    $ui.Run.Font = [Drawing.Font]::new('Segoe UI', 20, [Drawing.FontStyle]::Bold)
+    $ui.Run.Size = [Drawing.Size]::new(840, 54)
+    $ui.Run.Font = [Drawing.Font]::new('Segoe UI', 17, [Drawing.FontStyle]::Bold)
     $ui.Run.FlatStyle = 'Flat'
     $ui.Run.FlatAppearance.BorderSize = 0
+    $ui.Run.FlatAppearance.MouseOverBackColor = $cAmberHi
+    $ui.Run.FlatAppearance.MouseDownBackColor = $cAmberLo
     $ui.Run.BackColor = $cAmber
-    $ui.Run.ForeColor = [Drawing.Color]::FromArgb(34, 21, 12)
+    $ui.Run.ForeColor = $cBg
+    $ui.Run.Cursor = [Windows.Forms.Cursors]::Hand
+    Set-Round $ui.Run 14
     $ui.Run.Add_Click({ Start-Game })
-    $form.Controls.Add($ui.Run)
+    Add-Lower $form $ui.Run 0
     $form.AcceptButton = $ui.Run
-    $ui.Lower += $ui.Run
 
-    $ui.Status = New-Object Windows.Forms.Label
-    $ui.Status.Location = [Drawing.Point]::new(30, 674)
-    $ui.Status.Size = [Drawing.Size]::new(725, 44)
-    $ui.Status.Font = [Drawing.Font]::new('Segoe UI', 11)
-    $ui.Status.ForeColor = $cCream
-    $form.Controls.Add($ui.Status)
-    $ui.Lower += $ui.Status
+    $ui.Status = New-Lbl '' 30 0 725 36 $fStatus $cCream
+    $ui.Status.AutoSize = $false
+    Add-Lower $form $ui.Status 66
 
-    $ui.Progress = New-Object Windows.Forms.ProgressBar
-    $ui.Progress.Location = [Drawing.Point]::new(30, 722)
-    $ui.Progress.Size = [Drawing.Size]::new(725, 14)
-    $ui.Progress.Minimum = 0
-    $ui.Progress.Maximum = 1000
-    $ui.Progress.Style = 'Continuous'
-    $form.Controls.Add($ui.Progress)
-    $ui.Lower += $ui.Progress
+    $ui.Progress = New-Object Windows.Forms.Panel
+    $ui.Progress.Location = [Drawing.Point]::new(30, 0)
+    $ui.Progress.Size = [Drawing.Size]::new(725, 10)
+    $ui.Progress.BackColor = $cTrack
+    $ui.Progress.Add_Paint({
+        param($snd, $ea)
+        $ea.Graphics.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        Draw-ProgressBar $ea.Graphics $snd.ClientSize.Width $snd.ClientSize.Height
+    })
+    Add-Lower $form $ui.Progress 108
 
-    $btnFont = [Drawing.Font]::new('Segoe UI', 10)
-    $ui.Diag = New-Object Windows.Forms.Button
-    $ui.Diag.Text = $S.DiagBtn
-    $ui.Diag.Location = [Drawing.Point]::new(30, 748)
-    $ui.Diag.Size = [Drawing.Size]::new(150, 34)
+    $ui.Diag = New-Btn $S.DiagBtn 30 0 160 34 10
     $ui.Diag.Add_Click({ Invoke-Diag })
-    $ui.Logs = New-Object Windows.Forms.Button
-    $ui.Logs.Text = $S.LogsBtn
-    $ui.Logs.Location = [Drawing.Point]::new(190, 748)
-    $ui.Logs.Size = [Drawing.Size]::new(150, 34)
+    $ui.Logs = New-Btn $S.LogsBtn 200 0 150 34 10
     $ui.Logs.Add_Click({
         if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null }
         Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $logsDir + '"')
     })
-    $ui.Help = New-Object Windows.Forms.Button
-    $ui.Help.Text = $S.HelpBtn
-    $ui.Help.Location = [Drawing.Point]::new(350, 748)
-    $ui.Help.Size = [Drawing.Size]::new(110, 34)
+    $ui.Help = New-Btn $S.HelpBtn 360 0 110 34 10
     $ui.Help.Add_Click({
         if (Test-Path -LiteralPath $readmeFile) { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $readmeFile + '"') }
         else { Set-Status $S.HelpMissing 'warn' }
     })
-    $ui.Fix = New-Object Windows.Forms.Button
-    $ui.Fix.Text = $S.FixBtn
-    $ui.Fix.Location = [Drawing.Point]::new(470, 748)
-    $ui.Fix.Size = [Drawing.Size]::new(280, 34)
+    $ui.Fix = New-Btn $S.FixBtn 480 0 290 34 10
     $ui.Fix.Add_Click({ Invoke-Fix })
-    foreach ($b in @($ui.Diag, $ui.Logs, $ui.Help, $ui.Fix)) {
-        $b.FlatStyle = 'Flat'
-        $b.FlatAppearance.BorderColor = $cMuted
-        $b.BackColor = $cPanel
-        $b.ForeColor = $cCream
-        $b.Font = $btnFont
-        $form.Controls.Add($b)
-        $ui.Lower += $b
-    }
+    foreach ($b in @($ui.Diag, $ui.Logs, $ui.Help, $ui.Fix)) { Add-Lower $form $b 128 }
 
-    # уголок: анимированный самогон во время прогрева / corner still
-    $ui.Corner = New-Object Windows.Forms.Panel
-    $ui.Corner.Location = [Drawing.Point]::new(770, 674)
-    $ui.Corner.Size = [Drawing.Size]::new(110, 110)
-    $ui.Corner.BackColor = $cPanel
-    $ui.Corner.Add_Paint({
-        param($snd, $ea)
-        Draw-Still $ea.Graphics 4 4 102 102 $script:Phase $script:Busy
-    })
-    $form.Controls.Add($ui.Corner)
-    $ui.Lower += $ui.Corner
-
-    foreach ($ctl in $ui.Lower) { $ctl.Tag = $ctl.Top }
-
-    # двойная буферизация, чтобы анимация не мигала
-    foreach ($p in @($hdr, $ui.Corner)) {
-        $prop = $p.GetType().GetProperty('DoubleBuffered', [Reflection.BindingFlags]'NonPublic,Instance')
-        if ($prop) { $prop.SetValue($p, $true, $null) }
-    }
+    # картинка-самогон в углу: кадры рисуются в Bitmap во время прогрева / corner still
+    $ui.Corner = New-Object Windows.Forms.PictureBox
+    $ui.Corner.Location = [Drawing.Point]::new(774, 0)
+    $ui.Corner.Size = [Drawing.Size]::new(96, 96)
+    $ui.Corner.SizeMode = 'StretchImage'
+    Set-Round $ui.Corner 14
+    Add-Lower $form $ui.Corner 66
+    Update-Still
 
     # таймеры / timers
     $ui.AnimTimer = New-Object Windows.Forms.Timer
@@ -866,7 +995,8 @@ function New-MainForm {
     $ui.AnimTimer.Add_Tick({
         $script:Phase += 0.06
         if ($script:Phase -gt 1000) { $script:Phase = 0.0 }
-        $ui.Corner.Invalidate()
+        Update-Still
+        $ui.Progress.Invalidate()
     })
     $ui.AnimTimer.Start()
 
@@ -893,7 +1023,7 @@ try {
 
     if (-not $script:PackageOk) {
         Set-Status $S.MissingAura 'err'
-        $ui.Run.Enabled = $false
+        Set-RunEnabled $false
     }
 
     $saved = Read-SavedGame
@@ -904,14 +1034,15 @@ try {
 
     if ($SelfTest) {
         # Проверка без интерфейса: фейковая конфигурация, снимок окна, команда и env
-        Set-FormValues @{ Game = 'C:\Fake\test.exe'; Preset = 'quality' }
+        Set-FormValues @{ Game = 'C:\Fake\test.exe'; Preset = 'balanced' }
         $form.Show()
         $form.Refresh()
         [Windows.Forms.Application]::DoEvents()
         $shot = $ScreenshotPath
         if (-not $shot) { $shot = Join-Path $logsDir 'selftest.png' }
-        $w = $form.ClientSize.Width
-        $h = $form.ClientSize.Height
+        # снимок всего окна (с рамкой), иначе DrawToBitmap обрезает нижний край
+        $w = $form.Width
+        $h = $form.Height
         $bmp = New-Object Drawing.Bitmap($w, $h)
         $form.DrawToBitmap($bmp, [Drawing.Rectangle]::new(0, 0, $w, $h))
         $bmp.Save($shot, [Drawing.Imaging.ImageFormat]::Png)
