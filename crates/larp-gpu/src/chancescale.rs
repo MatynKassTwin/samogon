@@ -466,8 +466,9 @@ fn buffer(bytes: u64, state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURCE_FLAGS,
     Ok(made)
 }
 
-impl Gpu {
-    fn new(device: &ID3D12Device, model: &Model) -> Result<Gpu, String> {
+impl Shared {
+    /// The root signature, the heap and the pipelines of the three passes on `device`.
+    fn new(device: &ID3D12Device) -> Result<Shared, String> {
         let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: 3,
@@ -535,12 +536,8 @@ impl Gpu {
             pipelines.push(pso);
         }
         tracing::info!(ms = started.elapsed().as_millis() as u64, "ChanceScale: {} passes compiled (cs_5_1)", ENTRIES.len());
-        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
-        let none = D3D12_RESOURCE_FLAG_NONE;
-        let filters = buffer(model.filters.len() as u64 * 4, copy_dest, none, "the filters")?;
-        let lut = if model.lut.is_empty() { None } else { Some(buffer(model.lut.len() as u64 * 4, copy_dest, none, "the pattern table")?) };
         // SAFETY: plain queries of a live heap and device.
-        let shared = unsafe {
+        Ok(unsafe {
             Shared {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
@@ -550,7 +547,17 @@ impl Gpu {
                 pipelines,
                 next: AtomicU32::new(0),
             }
-        };
+        })
+    }
+}
+
+impl Gpu {
+    fn new(device: &ID3D12Device, model: &Model) -> Result<Gpu, String> {
+        let shared = Shared::new(device)?;
+        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
+        let none = D3D12_RESOURCE_FLAG_NONE;
+        let filters = buffer(model.filters.len() as u64 * 4, copy_dest, none, "the filters")?;
+        let lut = if model.lut.is_empty() { None } else { Some(buffer(model.lut.len() as u64 * 4, copy_dest, none, "the pattern table")?) };
         Ok(Gpu { shared, tables: Tables { filters, lut, uploaded: AtomicBool::new(false) }, work: Mutex::new(None) })
     }
 
@@ -1028,6 +1035,31 @@ mod tests {
         for entry in ["CSBase", "CSGrad", "CSApply"] {
             assert!(SOURCE.contains(&format!("void {entry}(")), "{entry}");
         }
+    }
+
+    /// The compiler the pass uses at run time (`crate::host::compile`, `D3DCompile`), on the shader as embedded.
+    #[test]
+    fn the_shader_compiles_for_all_three_entries_at_cs_5_1() {
+        for entry in ENTRIES {
+            let code = crate::host::compile(SOURCE, entry, windows::core::s!("cs_5_1"));
+            let name = unsafe { entry.to_string() }.unwrap();
+            let code = code.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(code.len() > 1000 && &code[..4] == b"DXBC", "{name}: {} bytes", code.len());
+        }
+    }
+
+    /// The root signature and the three pipelines on a real device (the machine's adapter; skipped with none): the
+    /// shader's registers fit the root signature's table.
+    #[test]
+    fn the_root_signature_and_the_three_pipelines_are_made_on_a_device() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None::<&windows::core::IUnknown>, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let shared = Shared::new(&device.unwrap()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(shared.pipelines.len(), 3);
     }
 
     #[test]
