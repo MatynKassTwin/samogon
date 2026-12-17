@@ -28,7 +28,7 @@ Track A: 160x90 -> 320x180 (x2, truth = 2x supersampled render). Track B: 1280x7
 RCAS sharpness sweep on track A (stops; smaller = sharper): 0.0 -> 28.11 / 0.8201, 0.2 -> 28.81 / 0.8346, 0.5 -> 29.09 / **0.8368**,
 1.0 -> **29.17** / 0.8334, 2.0 -> 29.13 / 0.8277, off -> 29.06 / 0.8225. Even the best FSR setting stays below ChanceScale
 (29.17 vs 29.74 dB, 0.837 vs 0.850 SSIM). Per frame, ChanceScale beat every baseline on every one of the 12 frames in both
-PSNR and SSIM (SSIM: FSR 1 at 0.2 is the strongest baseline on frame 45 of track A at 0.874 vs 0.892, still lower).
+PSNR and SSIM.
 
 Picture: `compare.png` (zoomed crop where bicubic is worst; top row track A, bottom row track B).
 
@@ -43,7 +43,7 @@ Picture: `compare.png` (zoomed crop where bicubic is worst; top row track A, bot
 ChanceScale has no x1.5 mode. The route used in Track B (x2 on 1280x720 -> 2560x1440, then downscale) costs
 CSBase 0.72-0.78 + CSGrad 0.52-0.59 + CSApply 4.7-5.0 = about 6.2 ms (median of 3: 6.18) plus an unmeasured downscale pass.
 FSR 1 EASU has 4 gathers and is the cheapest; the gather emulation here (4 Loads, rgba32float input) is a little slower than a
-real hardware gather would be, so real FSR timings are not worse than these.
+real hardware gather would be, so real FSR timings may be somewhat lower (not measured).
 
 ## Where ChanceScale wins and loses against FSR 1
 
