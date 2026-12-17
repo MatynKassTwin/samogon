@@ -41,6 +41,7 @@ def main(src: str, dst: str) -> None:
 
 if __name__ == "__main__":
     if "--format" in sys.argv and sys.argv[sys.argv.index("--format") + 1] == "fast_ratio":
+        sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
         from export_fast_ratio import export  # small mixed-ratio model, see export_fast_ratio.py
 
         export(sys.argv[1], sys.argv[2])
