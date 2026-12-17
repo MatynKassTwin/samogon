@@ -58,6 +58,7 @@ def main() -> int:
     ap.add_argument("--shader", default=str(SHADER), help="HLSL file to test")
     ap.add_argument("--entries", default="CSBase,CSGrad,CSApply", help="entry points, run in this order (one per pass)")
     ap.add_argument("--define", action="append", default=[], help="extra dxc -D define, repeatable")
+    ap.add_argument("--group", type=int, default=16, help="output pixels per workgroup side (match the shader's GS)")
     ap.add_argument("--bench", type=int, default=0, help="frames to time after the check (0 = skip)")
     a = ap.parse_args()
     sys.path.insert(0, a.chancelm)
@@ -124,7 +125,7 @@ def main() -> int:
             cp = enc.begin_compute_pass(timestamp_writes=ts) if ts else enc.begin_compute_pass()
             cp.set_pipeline(pipes[e])
             cp.set_bind_group(0, bg)
-            cp.dispatch_workgroups((W + 15) // 16, (H + 15) // 16, 1)
+            cp.dispatch_workgroups((W + a.group - 1) // a.group, (H + a.group - 1) // a.group, 1)
             cp.end()
 
     enc = dev.create_command_encoder()

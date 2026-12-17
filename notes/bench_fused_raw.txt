@@ -1,0 +1,99 @@
+== 180x320 run1
+base3    0.00006 /255, max 0.240, pixels > 0.5: 0.000 % GPU time per pass (ms): CSBase 0.063, CSGrad 0.035, CSApply 0.401; total 0.500 
+A16      0.00005 /255, max 0.209, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 0.951; total 0.951 
+B16      0.00005 /255, max 0.209, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 0.415; total 0.415 
+A8       0.00005 /255, max 0.209, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 0.526; total 0.526 
+B8       0.00005 /255, max 0.209, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 0.362; total 0.362 
+== 180x320 run2
+base3    0.00006 /255, max 0.240, pixels > 0.5: 0.000 % GPU time per pass (ms): CSBase 0.061, CSGrad 0.035, CSApply 0.387; total 0.483 
+A16      0.00005 /255, max 0.209, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 0.270; total 0.270 
+B16      0.00005 /255, max 0.209, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 0.328; total 0.328 
+A8       0.00005 /255, max 0.209, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 0.462; total 0.462 
+B8      
+== 180x320 run3
+base3   Traceback (most recent call last):
+  File "C:\Users\matve\AppData\Roaming\Python\Python314\site-packages\numpy\_core\__init__.py", line 24, in <module>
+    from . import multiarray
+  File "C:\Users\matve\AppData\Roaming\Python\Python314\site-packages\numpy\_core\multiarray.py", line 11, in <module>
+    from . import _multiarray_umath, overrides
+ImportError: DLL load failed while importing _multiarray_umath: Недостаточно системных ресурсов для завершения операции.
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "C:\Users\matve\AppData\Local\Temp\claude\s\202407324452\scratchpad\wave1\fuse\tools\chancescale\test_gpu.py", line 18, in <module>
+    import numpy as np
+  File "C:\Users\matve\AppData\Roaming\Python\Python314\site-packages\numpy\__init__.py", line 122, in <module>
+    from numpy.__config__ import show_config
+  File "C:\Users\matve\AppData\Roaming\Python\Python314\site-packages\numpy\__config__.py", line 4, in <module>
+    from numpy._core._multiarray_umath import (
+    ...<3 lines>...
+    )
+  File "C:\Users\matve\AppData\Roaming\Python\Python314\site-packages\numpy\_core\__init__.py", line 85, in <module>
+    raise ImportError(msg) from exc
+ImportError: 
+
+IMPORTANT: PLEASE READ THIS FOR ADVICE ON HOW TO SOLVE THIS ISSUE!
+
+Importing the numpy C-extensions failed. This error can happen for
+many reasons, often due to issues with your setup or how NumPy was
+installed.
+
+We have compiled some common reasons and troubleshooting tips at:
+
+    https://numpy.org/devdocs/user/troubleshooting-importerror.html
+
+Please note and check the following:
+
+  * The Python version is: Python 3.14 from "C:\Python314\python.exe"
+  * The NumPy version is: "2.5.3"
+
+and make sure that they are the versions you expect.
+
+Please carefully study the information and documentation linked above.
+This is unlikely to be a NumPy issue but will be caused by a bad install
+or environment on your machine.
+
+Original error was: DLL load failed while importing _multiarray_umath: Недостаточно системных ресурсов для завершения операции.
+
+
+A16      0.00005 /255, max 0.209, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 0.350; total 0.350 
+B16      0.00005 /255, max 0.209, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 0.328; total 0.328 
+A8       0.00005 /255, max 0.209, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 0.877; total 0.877 
+B8       0.00005 /255, max 0.209, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 0.360; total 0.360 
+== 360x640 run1
+base3    0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSBase 0.177, CSGrad 0.132, CSApply 1.138; total 1.447 
+A16      0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 1.116; total 1.116 
+B16      0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 1.123; total 1.123 
+A8       0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 1.212; total 1.212 
+B8       0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 1.162; total 1.162 
+== 360x640 run2
+base3    0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSBase 0.181, CSGrad 0.165, CSApply 1.101; total 1.447 
+A16      0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 1.004; total 1.004 
+B16      0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 1.012; total 1.012 
+A8       0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 2.045; total 2.045 
+B8       0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 1.163; total 1.163 
+== 360x640 run3
+base3    0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSBase 0.176, CSGrad 0.130, CSApply 1.230; total 1.536 
+A16      0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 1.109; total 1.109 
+B16      0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 0.954; total 0.954 
+A8       0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 1.178; total 1.178 
+B8       0.00005 /255, max 0.973, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 1.253; total 1.253 
+== 540x960 run1
+base3    0.00006 /255, max 2.132, pixels > 0.5: 0.000 % GPU time per pass (ms): CSBase 0.448, CSGrad 0.294, CSApply 2.483; total 3.225 
+A16      0.00005 /255, max 0.643, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 5.285; total 5.285 
+B16      0.00005 /255, max 0.643, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 2.332; total 2.332 
+A8       0.00005 /255, max 0.643, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 2.935; total 2.935 
+B8       0.00005 /255, max 0.643, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 2.554; total 2.554 
+== 540x960 run2
+base3    0.00006 /255, max 2.132, pixels > 0.5: 0.000 % GPU time per pass (ms): CSBase 0.392, CSGrad 0.312, CSApply 2.694; total 3.399 
+A16      0.00005 /255, max 0.643, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 2.818; total 2.818 
+B16      0.00005 /255, max 0.643, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 2.416; total 2.416 
+A8       0.00005 /255, max 0.643, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 2.906; total 2.906 
+B8       0.00005 /255, max 0.643, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 2.549; total 2.549 
+== 540x960 run3
+base3    0.00006 /255, max 2.132, pixels > 0.5: 0.000 % GPU time per pass (ms): CSBase 0.428, CSGrad 0.318, CSApply 2.896; total 3.642 
+A16      0.00005 /255, max 0.643, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 2.432; total 2.432 
+B16      0.00005 /255, max 0.643, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 2.302; total 2.302 
+A8       0.00005 /255, max 0.643, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 2.839; total 2.839 
+B8       0.00005 /255, max 0.643, pixels > 0.5: 0.000 % GPU time per pass (ms): CSMain 2.630; total 2.630 
