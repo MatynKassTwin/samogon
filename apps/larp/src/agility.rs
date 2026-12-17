@@ -44,7 +44,7 @@ pub struct DelayLoadInfo {
 }
 
 /// `dliNotePreLoadLibrary`.
-const PRE_LOAD_LIBRARY: u32 = 1;
+const PRE_LOAD_LIBRARY: u32 = 2;
 
 unsafe extern "system" fn delay_load_hook(event: u32, info: *const DelayLoadInfo) -> isize {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA};
