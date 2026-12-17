@@ -27,13 +27,15 @@ $S = @{
     Step1        = '1. Файл игры'
     PickFile     = 'Выбрать...'
     FilePick     = 'Выберите exe-файл игры'
-    FileFilter   = 'Исполняемый файл игры (*.exe)|*.exe|Все файлы (*.*)|*.*'
+    FileFilter   = 'Исполняемый файл игры (*.exe)|*.exe'
     NoFile       = 'Укажите файл игры: нажмите «Выбрать...» и найдите exe-файл игры.'
     NotExe       = 'Файл не найден или это не .exe. Выберите exe-файл игры.'
-    NameWarn     = 'Имя файла не похоже на exe игры из пакета. Проверьте, что выбран нужный файл. Запуск всё равно возможен.'
+    NameWarn     = 'Имя файла не совпадает с exe из пакета. Игра запустится, но aura.cmd будет использовать прежний файл.'
+    PathEnc      = 'Путь к игре содержит символы, которые aura.cmd не читает. Перенесите игру в папку с латинскими именами.'
+    UiError      = 'Ошибка в окне: {0}. Подробности записаны в logs\launcher.log.'
     Step2        = '2. Режим'
     ModeBal      = 'Сбалансировано'
-    ModeBalDesc  = 'Хорошая картинка и плавность. Рекомендуется.'
+    ModeBalDesc  = 'Рекомендуется: картинка и плавность.'
     ModeQual     = 'Качество'
     ModeQualDesc = 'Самая красивая картинка, FPS ниже.'
     ModeMax      = 'Максимум FPS'
@@ -46,7 +48,7 @@ $S = @{
     LblFg        = 'Генерация кадров'
     LblRt        = 'Трассировка лучей программно (медленно; для GTX 16xx; по умолчанию выключена)'
     FgNote       = 'Генератор AURA и FSR-генерация работают с апскейлером FSR.'
-    ScaleLabels  = @('Нативный (1.0, самый тяжёлый)', '0.77 (ультра качество)', '0.67 (качество)', '0.58 (баланс)', '0.5 (производительность, по умолчанию)')
+    ScaleLabels  = @('Нативный (1.0, самый тяжёлый)', '0.77 (ультра качество)', '0.67 (качество)', '0.58 (баланс)', '0.5 (производительность)')
     UpLabels     = @('Выключен', 'FSR', 'ChanceScale (нужна модель)')
     FgLabels     = @('Выключена', 'Генератор AURA (MVFG)', 'XeSS (нужны файлы в bin\xess)')
     FpsLabels    = @('30 FPS', '40 FPS', '60 FPS')
@@ -71,7 +73,7 @@ $S = @{
     DiagWait     = 'Собираю отчёт в отдельном окне...'
     DiagDone     = 'Отчёт готов: открыта папка с архивом.'
     DiagNoZip    = 'Отчёт собран, но архив не найден. Откройте папку logs.'
-    MissingAura  = 'Не найден aura.exe в папке bin. Распакуйте пакет целиком и запустите Samogon.cmd снова.'
+    MissingAura  = 'Не найден aura.exe в папке bin. Распакуйте пакет целиком.'
     HeapWarn     = 'Драйвер NVIDIA: память для шейдеров 512 МБ, из-за этого возможен вылет 0x887A0005. Нажмите «Исправить NVIDIA (администратор)» один раз.'
     MemWarn      = 'Память: ОЗУ + файл подкачки = {0} ГБ, а нужно 32 ГБ или больше (40 рекомендуется). Увеличьте файл подкачки: Система > Дополнительные параметры > Память.'
     WarnFgFsr    = 'Генерация кадров работает вместе с апскейлером FSR: выберите FSR.'
@@ -142,6 +144,11 @@ $script:ProgVal = 0
 $script:ProgMarq = $false
 $script:PackageOk = (Test-Path -LiteralPath $auraExe)
 $script:Expected = $null
+$script:RunWarns = @()
+$script:HeapProc = $null
+$script:HeapOut = ''
+$script:HeapErr = ''
+$script:HeapStart = [datetime]::MinValue
 $ui = @{}
 
 # ============================================================================
@@ -160,6 +167,38 @@ function Show-Message([string]$text, [string]$caption, [string]$icon) {
     if ($icon -eq 'warn') { $ic = [Windows.Forms.MessageBoxIcon]::Warning }
     if ($icon -eq 'err') { $ic = [Windows.Forms.MessageBoxIcon]::Error }
     [void][Windows.Forms.MessageBox]::Show($text, $caption, [Windows.Forms.MessageBoxButtons]::OK, $ic)
+}
+
+# Обёртка обработчика: исключение не уходит в окно WinForms, а пишется в журнал и показывается по-русски
+function Invoke-Safe([scriptblock]$action) {
+    try { & $action }
+    catch {
+        Write-LauncherLog ('ui error: ' + $_.Exception.ToString())
+        try { Set-Status ($S.UiError -f $_.Exception.Message) 'err' } catch { }
+        try { Show-Message ($S.UiError -f $_.Exception.Message) $S.ProblemTitle 'err' } catch { }
+    }
+}
+
+# Тёмная полоса заголовка окна (DWM): Windows 10 1809+ и Windows 11; на старых системах просто не меняется
+function Set-DarkTitle([IntPtr]$h) {
+    try {
+        if (-not ('SamogonDwm' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SamogonDwm {
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+}
+'@
+        }
+        $dark = 1
+        [void][SamogonDwm]::DwmSetWindowAttribute($h, 20, [ref]$dark, 4)
+        $cap = [int]($cBg.R + $cBg.G * 256 + $cBg.B * 65536)
+        [void][SamogonDwm]::DwmSetWindowAttribute($h, 35, [ref]$cap, 4)
+        $txt = [int]($cCream.R + $cCream.G * 256 + $cCream.B * 65536)
+        [void][SamogonDwm]::DwmSetWindowAttribute($h, 36, [ref]$txt, 4)
+    } catch { Write-LauncherLog ('dark title: ' + $_.Exception.Message) }
 }
 
 function Set-Status([string]$text, [string]$kind) {
@@ -189,8 +228,8 @@ function Get-ExpectedExeName {
 function Read-SavedGame {
     $res = @{ Folder = ''; Exe = '' }
     if (Test-Path -LiteralPath $gameFile) {
-        # файл пишется в UTF-8 без BOM, читаем тем же кодированием (иначе кириллица ломается)
-        $lines = @([IO.File]::ReadAllLines($gameFile, [Text.Encoding]::UTF8) | Where-Object { $_.Trim() -ne '' })
+        # файл в ANSI (системная кодировка): так его читает aura.cmd через Get-Content без кодировки
+        $lines = @([IO.File]::ReadAllLines($gameFile, [Text.Encoding]::Default) | Where-Object { $_.Trim() -ne '' })
         if ($lines.Count -ge 1) { $res.Folder = $lines[0].Trim() }
         if ($lines.Count -ge 2) { $res.Exe = $lines[1].Trim() }
     }
@@ -198,9 +237,21 @@ function Read-SavedGame {
 }
 
 function Save-SavedGame([string]$exePath) {
-    # Строка 1 — папка игры (её читает старый запуск), строка 2 — полный путь к exe.
+    # Строка 1 — папка игры (её читает aura.cmd), строка 2 — полный путь к exe. Кодировка ANSI, как у чтения в aura.cmd.
     $folder = Split-Path -Parent $exePath
-    [IO.File]::WriteAllText($gameFile, ($folder + "`r`n" + $exePath + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+    $text = $folder + "`r`n" + $exePath + "`r`n"
+    $enc = [Text.Encoding]::Default
+    if ($enc.GetString($enc.GetBytes($text)) -ne $text) { return $false }
+    [IO.File]::WriteAllText($gameFile, $text, $enc)
+    return $true
+}
+
+function Save-ForPackage([string]$exePath) {
+    # aura.cmd запускает файл с именем из пакета: game-dir.txt меняем только для него.
+    # Возвращает текст предупреждения или $null.
+    if ($script:Expected -and ([IO.Path]::GetFileName($exePath) -ine $script:Expected)) { return $null }
+    if (-not (Save-SavedGame $exePath)) { return $S.PathEnc }
+    return $null
 }
 
 function Get-StreamBudget {
@@ -215,17 +266,33 @@ function Get-StreamBudget {
     return $val
 }
 
-function Test-ShaderHeap {
-    # проверка не должна зависнуть окно: ждём не больше 5 секунд
-    $tmp = [IO.Path]::GetTempFileName()
+function Start-HeapProbe {
+    # Проверка памяти шейдеров идёт в фоне: окно не ждёт процесс aura.exe nv-profile
+    $script:HeapOut = Join-Path $logsDir 'heap-probe.txt'
+    $script:HeapErr = Join-Path $logsDir 'heap-probe.err.txt'
     try {
-        $p = Start-Process -FilePath $auraExe -ArgumentList 'nv-profile' -NoNewWindow -PassThru -RedirectStandardOutput $tmp
-        if (-not $p.WaitForExit(5000)) { try { $p.Kill() } catch { }; return $null }
-        $out = [IO.File]::ReadAllText($tmp)
-        if ($out -match 'aura\.exe: in no profile|aura\.exe: [^\r\n]*512 MiB') { return $S.HeapWarn }
-    } catch { Write-LauncherLog ('heap check: ' + $_.Exception.Message) }
-    finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-    return $null
+        if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null }
+        $script:HeapProc = Start-Process -FilePath $auraExe -ArgumentList 'nv-profile' -WorkingDirectory $bin -WindowStyle Hidden -RedirectStandardOutput $script:HeapOut -RedirectStandardError $script:HeapErr -PassThru
+        $script:HeapStart = Get-Date
+    } catch { Write-LauncherLog ('heap check: ' + $_.Exception.Message); $script:HeapProc = $null }
+}
+
+function Read-HeapProbe {
+    # Вызывается из таймера: когда проверка закончилась (или висит больше 15 с), читаем вывод
+    if (-not $script:HeapProc) { return }
+    $done = $script:HeapProc.HasExited
+    if (-not $done -and ((Get-Date) - $script:HeapStart).TotalSeconds -lt 15) { return }
+    if (-not $done) { try { $script:HeapProc.Kill() } catch { } }
+    $out = ''
+    foreach ($f in @($script:HeapOut, $script:HeapErr)) {
+        if (Test-Path -LiteralPath $f) { $out += [IO.File]::ReadAllText($f) }
+    }
+    $script:HeapProc = $null
+    Remove-Item -LiteralPath $script:HeapOut, $script:HeapErr -Force -ErrorAction SilentlyContinue
+    if ($out -match 'aura\.exe: in no profile|aura\.exe: [^\r\n]*512 MiB') {
+        $script:RunWarns += $S.HeapWarn
+        Update-Warnings
+    }
 }
 
 function Test-Memory {
@@ -380,6 +447,7 @@ function Draw-Still($g, [double]$x0, [double]$y0, [double]$w, [double]$h, [doubl
     $penDark = [Drawing.Pen]::new([Drawing.Color]::FromArgb(90, 50, 25), [single](1.6 * $k))
     $penTube = [Drawing.Pen]::new([Drawing.Color]::FromArgb(215, 225, 205), [single](2.6 * $k))
     $dropBrushes = @()
+    try {
 
     # огонь под аппаратом
     $g.FillEllipse($brFire, (Rc 30 88 40 (9 * $flick)))
@@ -416,7 +484,10 @@ function Draw-Still($g, [double]$x0, [double]$y0, [double]$w, [double]$h, [doubl
         $g.FillEllipse($brAmber, (Rc 79.5 72 3 4.5))
     }
 
-    foreach ($o in @($brFire, $brFire2, $brCopper, $brHi, $brGlass, $brAmber, $brLiquid, $penDark, $penTube) + $dropBrushes) { $o.Dispose() }
+    } finally {
+        # ресурсы GDI+ освобождаем даже при исключении посреди рисования
+        foreach ($o in @($brFire, $brFire2, $brCopper, $brHi, $brGlass, $brAmber, $brLiquid, $penDark, $penTube) + $dropBrushes) { $o.Dispose() }
+    }
 }
 
 function New-BannerArt([int]$w, [int]$h) {
@@ -424,7 +495,6 @@ function New-BannerArt([int]$w, [int]$h) {
     $g = [Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
     Add-Glow $g ($w * 0.82) ($h * 0.45) ($w * 0.42) ($h * 1.1) ([Drawing.Color]::FromArgb(90, 232, 160, 48))
-    Draw-Still $g ($w - 136) 6 ($h - 14) ($h - 14) 0.0 $false
     $pen = New-Object Drawing.Pen($cAmber, 2)
     $g.DrawLine($pen, 0, ($h - 1), $w, ($h - 1))
     $pen.Dispose()
@@ -537,7 +607,9 @@ function New-Card([string]$text, [int]$x, [int]$y) {
     $r.Cursor = [Windows.Forms.Cursors]::Hand
     $r.Add_CheckedChanged({
         param($snd, $ea)
-        if ($snd.Checked) { $snd.ForeColor = $cBg } else { $snd.ForeColor = $cCream }
+        Invoke-Safe {
+            if ($snd.Checked) { $snd.ForeColor = $cBg } else { $snd.ForeColor = $cCream }
+        }
     })
     Set-Round $r 10
     return $r
@@ -557,19 +629,21 @@ function New-Combo([string[]]$items, [int]$x, [int]$y, [int]$w) {
     $cb.Items.AddRange([object[]]$items)
     $cb.Add_DrawItem({
         param($snd, $ea)
-        $g = $ea.Graphics
-        $sel = [bool]($ea.State -band [Windows.Forms.DrawItemState]::Selected)
-        $bgc = $cPanel
-        if ($sel) { $bgc = $cAmberLo }
-        $bb = New-Object Drawing.SolidBrush $bgc
-        $g.FillRectangle($bb, $ea.Bounds)
-        $bb.Dispose()
-        if ($ea.Index -ge 0) {
-            $fc = $cCream
-            if ($sel) { $fc = $cBg }
-            $tb = New-Object Drawing.SolidBrush $fc
-            $g.DrawString([string]$snd.Items[$ea.Index], $snd.Font, $tb, [single]($ea.Bounds.X + 8), [single]($ea.Bounds.Y + 3))
-            $tb.Dispose()
+        Invoke-Safe {
+            $g = $ea.Graphics
+            $sel = [bool]($ea.State -band [Windows.Forms.DrawItemState]::Selected)
+            $bgc = $cPanel
+            if ($sel) { $bgc = $cAmberLo }
+            $bb = New-Object Drawing.SolidBrush $bgc
+            $g.FillRectangle($bb, $ea.Bounds)
+            $bb.Dispose()
+            if ($ea.Index -ge 0) {
+                $fc = $cCream
+                if ($sel) { $fc = $cBg }
+                $tb = New-Object Drawing.SolidBrush $fc
+                $g.DrawString([string]$snd.Items[$ea.Index], $snd.Font, $tb, [single]($ea.Bounds.X + 8), [single]($ea.Bounds.Y + 3))
+                $tb.Dispose()
+            }
         }
     })
     return $cb
@@ -583,8 +657,22 @@ function Add-Lower($parent, $ctl, [int]$offset) {
 }
 
 function Set-RunEnabled([bool]$on) {
-    $ui.Run.Enabled = $on
-    if ($on) { $ui.Run.BackColor = $cAmber } else { $ui.Run.BackColor = $cDim }
+    # Кнопка не отключается: у отключённой кнопки Windows рисует текст серым, на тёмном фоне он не читается.
+    # Готовность показываем цветом; Start-Game сам проверяет файл, пакет и занятость.
+    $script:RunReady = $on
+    if ($on) {
+        $ui.Run.BackColor = $cAmber
+        $ui.Run.ForeColor = $cBg
+        $ui.Run.FlatAppearance.MouseOverBackColor = $cAmberHi
+        $ui.Run.FlatAppearance.MouseDownBackColor = $cAmberLo
+        $ui.Run.Cursor = [Windows.Forms.Cursors]::Hand
+    } else {
+        $ui.Run.BackColor = $cDim
+        $ui.Run.ForeColor = $cMuted
+        $ui.Run.FlatAppearance.MouseOverBackColor = $cDim
+        $ui.Run.FlatAppearance.MouseDownBackColor = $cDim
+        $ui.Run.Cursor = [Windows.Forms.Cursors]::Default
+    }
 }
 
 function Set-Progress([int]$Value = 0, [switch]$Marquee) {
@@ -604,6 +692,7 @@ function Set-BusyState([bool]$on) {
     $script:Busy = $on
     Set-RunEnabled ((-not $on) -and $script:PackageOk -and (Test-ExeFile (Get-ExePath)))
     $ui.Pick.Enabled = (-not $on)
+    $ui.Progress.Visible = $on
     # во время работы игры настройки не меняем: игра уже получила свои значения
     $ui.File.ReadOnly = $on
     foreach ($ctl in @($ui.RBal, $ui.RQual, $ui.RMax, $ui.Adv, $ui.Fps, $ui.Scale, $ui.Up, $ui.Fg, $ui.Rt)) { $ctl.Enabled = (-not $on) }
@@ -635,6 +724,7 @@ function Update-Warnings {
     } elseif ($script:Expected -and ([IO.Path]::GetFileName($exe) -ine $script:Expected)) {
         $msgs += $S.NameWarn
     }
+    foreach ($w in $script:RunWarns) { $msgs += $w }
     $c = Get-Choices
     if ($c.FrameGen -ne 'off' -and $c.Upscaler -ne 'fsr' -and $c.FrameGen -ne 'xess') { $msgs += $S.WarnFgFsr }
     if ($c.Upscaler -eq 'chancescale' -and $c.Scale -eq 'native') { $msgs += $S.WarnChance }
@@ -669,19 +759,25 @@ function Update-Layout {
 # Запуск и завершение / start and finish
 # ============================================================================
 function Start-Game {
+    if ($script:Busy) { return }
     $exe = Get-ExePath
     if (-not (Test-ExeFile $exe)) { Set-Status $S.NotExe 'err'; return }
     if (-not $script:PackageOk) { Set-Status $S.MissingAura 'err'; return }
-    Save-SavedGame $exe
-    $heap = Test-ShaderHeap
+    $script:RunWarns = @()
+    $pw = Save-ForPackage $exe
+    if ($pw) { $script:RunWarns += $pw }
     $mem = Test-Memory
+    if ($mem) { $script:RunWarns += $mem }
     $c = Get-Choices
     $plan = New-LaunchPlan $exe $c
     if (-not (Test-Path -LiteralPath $oldDir)) { New-Item -ItemType Directory -Force -Path $oldDir | Out-Null }
     Set-GameEnv $plan.Env
     Write-LauncherLog ('start: ' + $plan.Line)
+    Start-HeapProbe
     try {
-        $script:Proc = Start-Process -FilePath $env:ComSpec -ArgumentList ('/d /s /c "' + $plan.Line + '"') -NoNewWindow -PassThru
+        # Окно cmd скрыто, а не «без нового окна»: тогда закрытие окна лаунчера не гасит игру.
+        # Рабочая папка = папка пакета, как у launch-aura.ps1 (Set-Location $here).
+        $script:Proc = Start-Process -FilePath $env:ComSpec -ArgumentList ('/d /s /c "' + $plan.Line + '"') -WorkingDirectory $here -WindowStyle Hidden -PassThru
         # Без обращения к Handle код выхода потом не читается (PowerShell 5.1)
         $null = $script:Proc.Handle
     } catch {
@@ -690,18 +786,15 @@ function Start-Game {
         return
     }
     $script:GamePid = 0
-    $warn = @()
-    if ($heap) { $warn += $heap }
-    if ($mem) { $warn += $mem }
-    $ui.Warn.Text = ($warn -join ' ')
-    $ui.Warn.ForeColor = $cWarn
     Set-Progress -Marquee
     Set-Status $S.Starting 'info'
     Set-BusyState $true
+    Update-Warnings
 }
 
 function Finish-Game {
-    $code = $script:Proc.ExitCode
+    $code = -1
+    try { $code = $script:Proc.ExitCode } catch { Write-LauncherLog ('exit code: ' + $_.Exception.Message) }
     $script:Proc = $null
     $script:GamePid = 0
     $kept = Join-Path $oldDir ('play-samogon-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
@@ -717,6 +810,7 @@ function Finish-Game {
     $problem = Get-KnownProblem $text $code
     Set-Progress 0
     Set-BusyState $false
+    Update-Warnings
     if ($problem) {
         Set-Status $S.ErrShort 'err'
         Show-Message $problem $S.KnownTitle 'err'
@@ -744,6 +838,7 @@ function Read-LogPercent {
 }
 
 function Update-Progress {
+    Read-HeapProbe
     if ($script:Proc) {
         if ($script:Proc.HasExited) {
             Finish-Game
@@ -818,6 +913,9 @@ function Set-FormValues([hashtable]$cfg) {
     }
     Set-Preset $name
     if ($cfg.ContainsKey('Game')) { $ui.File.Text = [string]$cfg.Game }
+    # курсор в конец без выделения: иначе путь подсвечивается синим при открытии
+    $ui.File.SelectionStart = $ui.File.TextLength
+    $ui.File.SelectionLength = 0
     Update-Warnings
 }
 
@@ -841,6 +939,9 @@ function New-MainForm {
     $form.ClientSize = [Drawing.Size]::new(900, 600)
     $form.AcceptButton = $null
     $ui.Form = $form
+    $form.Add_HandleCreated({ Invoke-Safe { Set-DarkTitle $ui.Form.Handle } })
+    # фокус не на поле пути: иначе текст в поле выделяется синим при открытии
+    $form.Add_Shown({ Invoke-Safe { $ui.Pick.Focus() | Out-Null } })
 
     $fTitle  = [Drawing.Font]::new('Segoe UI Semibold', 26)
     $fStep   = [Drawing.Font]::new('Segoe UI', 12, [Drawing.FontStyle]::Bold)
@@ -874,22 +975,31 @@ function New-MainForm {
     $ui.File.Font = [Drawing.Font]::new('Segoe UI', 11)
     $ui.File.BackColor = $cPanel
     $ui.File.ForeColor = $cCream
-    $ui.File.Add_TextChanged({ Update-Warnings })
+    $ui.File.Add_TextChanged({ Invoke-Safe { Update-Warnings } })
     $fileBox.Controls.Add($ui.File)
     $form.Controls.Add($fileBox)
 
     $ui.Pick = New-Btn $S.PickFile 685 144 185 36 10.5
     $ui.Pick.Add_Click({
-        $dlg = New-Object Windows.Forms.OpenFileDialog
-        $dlg.Title = $S.FilePick
-        $dlg.Filter = $S.FileFilter
-        $cur = Get-ExePath
-        if ($cur -and (Test-Path -LiteralPath (Split-Path -Parent $cur))) { $dlg.InitialDirectory = (Split-Path -Parent $cur) }
-        if ($dlg.ShowDialog($ui.Form) -eq [Windows.Forms.DialogResult]::OK) {
-            $ui.File.Text = $dlg.FileName
-            if (Test-ExeFile $dlg.FileName) { Save-SavedGame $dlg.FileName }
+        Invoke-Safe {
+            $dlg = New-Object Windows.Forms.OpenFileDialog
+            try {
+                $dlg.Title = $S.FilePick
+                $dlg.Filter = $S.FileFilter
+                $dlg.CheckFileExists = $true
+                $cur = Get-ExePath
+                if ($cur -and (Test-Path -LiteralPath (Split-Path -Parent $cur))) { $dlg.InitialDirectory = (Split-Path -Parent $cur) }
+                if ($dlg.ShowDialog($ui.Form) -eq [Windows.Forms.DialogResult]::OK) {
+                    # только .exe: даже если имя введено вручную в диалоге, файл другого типа не принимаем
+                    if (Test-ExeFile $dlg.FileName) {
+                        $ui.File.Text = $dlg.FileName
+                        [void](Save-ForPackage $dlg.FileName)
+                    } else {
+                        Set-Status $S.NotExe 'err'
+                    }
+                }
+            } finally { $dlg.Dispose() }
         }
-        $dlg.Dispose()
     })
     $form.Controls.Add($ui.Pick)
 
@@ -903,9 +1013,9 @@ function New-MainForm {
     $ui.RBal = New-Card $S.ModeBal 30 274
     $ui.RQual = New-Card $S.ModeQual 315 274
     $ui.RMax = New-Card $S.ModeMax 600 274
-    $ui.RBal.Add_CheckedChanged({ if ($ui.RBal.Checked) { Set-Preset 'balanced' } })
-    $ui.RQual.Add_CheckedChanged({ if ($ui.RQual.Checked) { Set-Preset 'quality' } })
-    $ui.RMax.Add_CheckedChanged({ if ($ui.RMax.Checked) { Set-Preset 'max' } })
+    $ui.RBal.Add_CheckedChanged({ Invoke-Safe { if ($ui.RBal.Checked) { Set-Preset 'balanced' } } })
+    $ui.RQual.Add_CheckedChanged({ Invoke-Safe { if ($ui.RQual.Checked) { Set-Preset 'quality' } } })
+    $ui.RMax.Add_CheckedChanged({ Invoke-Safe { if ($ui.RMax.Checked) { Set-Preset 'max' } } })
     foreach ($r in @($ui.RBal, $ui.RQual, $ui.RMax)) { $form.Controls.Add($r) }
 
     $descs = @(@($S.ModeBalDesc, 30), @($S.ModeQualDesc, 315), @($S.ModeMaxDesc, 600))
@@ -923,14 +1033,16 @@ function New-MainForm {
     $ui.Adv.FlatAppearance.MouseOverBackColor = $cBg
     $ui.Adv.FlatAppearance.MouseDownBackColor = $cBg
     $ui.Adv.BackColor = $cBg
-    $ui.Adv.ForeColor = $cAmber
-    $ui.Adv.Font = $fBody
+    $ui.Adv.ForeColor = $cAmberHi
+    $ui.Adv.Font = [Drawing.Font]::new('Segoe UI', 11, [Drawing.FontStyle]::Bold)
     $ui.Adv.TextAlign = 'MiddleLeft'
     $ui.Adv.Cursor = [Windows.Forms.Cursors]::Hand
     $ui.Adv.Add_Click({
-        $script:AdvOpen = -not $script:AdvOpen
-        $ui.AdvPanel.Visible = $script:AdvOpen
-        Update-Layout
+        Invoke-Safe {
+            $script:AdvOpen = -not $script:AdvOpen
+            $ui.AdvPanel.Visible = $script:AdvOpen
+            Update-Layout
+        }
     })
     $form.Controls.Add($ui.Adv)
 
@@ -953,7 +1065,7 @@ function New-MainForm {
     $ui.Up = New-Combo ([string[]]$S.UpLabels) 200 $rowY[2] 380
     $ui.Fg = New-Combo ([string[]]$S.FgLabels) 200 $rowY[3] 380
     foreach ($cb in @($ui.Fps, $ui.Scale, $ui.Up, $ui.Fg)) {
-        $cb.Add_SelectedIndexChanged({ Update-Warnings })
+        $cb.Add_SelectedIndexChanged({ Invoke-Safe { Update-Warnings } })
         $ui.AdvPanel.Controls.Add($cb)
     }
     $ui.AdvPanel.Controls.Add((New-Lbl $S.FgNote 600 ($rowY[3] + 2) 226 40 $fSmall $cMuted))
@@ -977,14 +1089,17 @@ function New-MainForm {
     $ui.Rt.Checked = $false
     $ui.Rt.Add_CheckedChanged({
         param($snd, $ea)
-        if ($snd.Checked) { $snd.ForeColor = $cBg } else { $snd.ForeColor = $cCream }
-        Update-Warnings
+        Invoke-Safe {
+            if ($snd.Checked) { $snd.ForeColor = $cBg } else { $snd.ForeColor = $cCream }
+            Update-Warnings
+        }
     })
     $ui.AdvPanel.Controls.Add($ui.Rt)
 
     # нижняя часть / lower part (смещается по высоте, когда расширенные скрыты)
     $ui.Run = New-Object Windows.Forms.Button
     $ui.Run.Text = $S.RunBtn
+    $ui.Run.Location = [Drawing.Point]::new(30, 0)
     $ui.Run.Size = [Drawing.Size]::new(840, 54)
     $ui.Run.Font = [Drawing.Font]::new('Segoe UI', 17, [Drawing.FontStyle]::Bold)
     $ui.Run.FlatStyle = 'Flat'
@@ -995,70 +1110,82 @@ function New-MainForm {
     $ui.Run.ForeColor = $cBg
     $ui.Run.Cursor = [Windows.Forms.Cursors]::Hand
     Set-Round $ui.Run 14
-    $ui.Run.Add_Click({ Start-Game })
+    $ui.Run.Add_Click({ Invoke-Safe { Start-Game } })
     Add-Lower $form $ui.Run 0
     $form.AcceptButton = $ui.Run
 
-    $ui.Status = New-Lbl '' 30 0 725 36 $fStatus $cCream
+    $ui.Status = New-Lbl '' 30 0 840 36 $fStatus $cCream
     $ui.Status.AutoSize = $false
     Add-Lower $form $ui.Status 66
 
     $ui.Progress = New-Object Windows.Forms.Panel
     $ui.Progress.Location = [Drawing.Point]::new(30, 0)
-    $ui.Progress.Size = [Drawing.Size]::new(725, 10)
+    $ui.Progress.Size = [Drawing.Size]::new(840, 10)
     $ui.Progress.BackColor = $cTrack
+    # полоса видна только во время запуска и работы игры (см. Set-BusyState)
+    $ui.Progress.Visible = $false
     $ui.Progress.Add_Paint({
         param($snd, $ea)
-        $ea.Graphics.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
-        Draw-ProgressBar $ea.Graphics $snd.ClientSize.Width $snd.ClientSize.Height
+        Invoke-Safe {
+            $ea.Graphics.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            Draw-ProgressBar $ea.Graphics $snd.ClientSize.Width $snd.ClientSize.Height
+        }
     })
     Add-Lower $form $ui.Progress 108
 
-    $ui.Diag = New-Btn $S.DiagBtn 30 0 160 34 10
-    $ui.Diag.Add_Click({ Invoke-Diag })
-    $ui.Logs = New-Btn $S.LogsBtn 200 0 150 34 10
+    # ряд кнопок на сетке: 170 + 150 + 120 + 364 и зазоры 12 = ровно 840, правый край как у блоков
+    $ui.Diag = New-Btn $S.DiagBtn 30 0 170 34 10
+    $ui.Diag.Add_Click({ Invoke-Safe { Invoke-Diag } })
+    $ui.Logs = New-Btn $S.LogsBtn 212 0 150 34 10
     $ui.Logs.Add_Click({
-        if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null }
-        Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $logsDir + '"')
+        Invoke-Safe {
+            if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null }
+            Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $logsDir + '"')
+        }
     })
-    $ui.Help = New-Btn $S.HelpBtn 360 0 110 34 10
-    $ui.Help.Add_Click({ Show-Message $S.HelpText $S.HelpTitle 'info' })
-    $ui.Fix = New-Btn $S.FixBtn 480 0 290 34 10
-    $ui.Fix.Add_Click({ Invoke-Fix })
+    $ui.Help = New-Btn $S.HelpBtn 374 0 120 34 10
+    $ui.Help.Add_Click({ Invoke-Safe { Show-Message $S.HelpText $S.HelpTitle 'info' } })
+    $ui.Fix = New-Btn $S.FixBtn 506 0 364 34 10
+    $ui.Fix.Add_Click({ Invoke-Safe { Invoke-Fix } })
     foreach ($b in @($ui.Diag, $ui.Logs, $ui.Help, $ui.Fix)) { Add-Lower $form $b 128 }
 
-    # картинка-самогон в углу: кадры рисуются в Bitmap во время прогрева / corner still
+    # картинка-самогон в правом верхнем углу шапки, анимируется во время работы (одна картинка, без дубля)
     $ui.Corner = New-Object Windows.Forms.PictureBox
-    $ui.Corner.Location = [Drawing.Point]::new(774, 0)
+    $ui.Corner.Location = [Drawing.Point]::new(774, 4)
     $ui.Corner.Size = [Drawing.Size]::new(96, 96)
     $ui.Corner.SizeMode = 'StretchImage'
+    $ui.Corner.BackColor = [Drawing.Color]::Transparent
     Set-Round $ui.Corner 14
-    Add-Lower $form $ui.Corner 66
+    $hdr.Controls.Add($ui.Corner)
     Update-Still
 
     # таймеры / timers
     $ui.AnimTimer = New-Object Windows.Forms.Timer
     $ui.AnimTimer.Interval = 60
     $ui.AnimTimer.Add_Tick({
-        $script:Phase += 0.06
-        if ($script:Phase -gt 1000) { $script:Phase = 0.0 }
-        # анимация только во время работы: в покое не перерисовываем и не занимаем процессор
-        if ($script:Busy) {
-            Update-Still
-            $ui.Progress.Invalidate()
+        Invoke-Safe {
+            $script:Phase += 0.06
+            if ($script:Phase -gt 1000) { $script:Phase = 0.0 }
+            # анимация только во время работы: в покое не перерисовываем и не занимаем процессор
+            if ($script:Busy) {
+                Update-Still
+                $ui.Progress.Invalidate()
+            }
         }
     })
     $ui.AnimTimer.Start()
 
     $ui.PollTimer = New-Object Windows.Forms.Timer
     $ui.PollTimer.Interval = 1000
-    $ui.PollTimer.Add_Tick({ Update-Progress })
+    $ui.PollTimer.Add_Tick({ Invoke-Safe { Update-Progress } })
     $ui.PollTimer.Start()
 
     $form.Add_FormClosing({
-        $ui.AnimTimer.Stop()
-        $ui.PollTimer.Stop()
-        if ($script:Proc) { Write-LauncherLog 'launcher closed while the game runs; the game keeps running' }
+        Invoke-Safe {
+            $ui.AnimTimer.Stop()
+            $ui.PollTimer.Stop()
+            if ($script:Proc) { Write-LauncherLog 'launcher closed while the game runs; the game keeps running' }
+        }
     })
     return $form
 }
@@ -1067,6 +1194,16 @@ function New-MainForm {
 # Главный поток / main
 # ============================================================================
 try {
+    # стили Windows до создания окна, иначе часть элементов рисуется по старой теме
+    [void][Windows.Forms.Application]::EnableVisualStyles()
+    # необработанное исключение в обработчике не закрывает программу молча: пишем в журнал и показываем текст
+    [Windows.Forms.Application]::SetUnhandledExceptionMode([Windows.Forms.UnhandledExceptionMode]::CatchException)
+    [Windows.Forms.Application]::add_ThreadException([System.Threading.ThreadExceptionEventHandler]{
+        param($snd, $ea)
+        try { Write-LauncherLog ('thread error: ' + $ea.Exception.ToString()) } catch { }
+        try { Set-Status ($S.UiError -f $ea.Exception.Message) 'err' } catch { }
+        try { Show-Message ($S.UiError -f $ea.Exception.Message) $S.ProblemTitle 'err' } catch { }
+    })
     $script:Expected = Get-ExpectedExeName
     $form = New-MainForm
     Update-Layout
@@ -1087,11 +1224,12 @@ try {
     $pre = ''
     if ($saved.Exe -and (Test-ExeFile $saved.Exe)) { $pre = $saved.Exe }
     elseif ($saved.Folder -and $script:Expected -and (Test-ExeFile (Join-Path $saved.Folder $script:Expected))) { $pre = Join-Path $saved.Folder $script:Expected }
-    elseif ($saved.Folder) { $pre = $saved.Folder }
+    # папка без подходящего exe в поле не ставится: там должен быть файл, а не путь к папке
 
     if ($SelfTest) {
         # Проверка без интерфейса: фейковая конфигурация, снимок окна, команда и env
-        Set-FormValues @{ Game = 'C:\Fake\test.exe'; Preset = 'balanced' }
+        # поле пути пустое: тестовый путь не выводится в снимок (запуск в самотесте всё равно не делается)
+        Set-FormValues @{ Game = ''; Preset = 'balanced' }
         $form.Show()
         $form.Refresh()
         [Windows.Forms.Application]::DoEvents()
@@ -1114,7 +1252,6 @@ try {
     }
 
     Set-FormValues @{ Game = $pre; Preset = 'balanced' }
-    [void][Windows.Forms.Application]::EnableVisualStyles()
     [void]$form.ShowDialog()
     exit 0
 } catch {
