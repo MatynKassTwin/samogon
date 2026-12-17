@@ -3,8 +3,12 @@
 //! README), the model a flat file ([`Model`]) made by `tools/chancescale/export_model.py` from a ChanceLM model trained
 //! on mixed ratios.
 //!
-//! This part is the model's file: where it is looked for ([`locate`]), and its reading ([`parse`]), which trusts nothing
-//! in the file: the header is checked against what the shader can index before any count is used to size anything.
+//! The model's file: where it is looked for ([`locate`]), and its reading ([`parse`]), which trusts nothing in the
+//! file: the header is checked against what the shader can index before any count is used to size anything.
+//!
+//! The pass ([`record`]) is recorded where the title's upscaler dispatch stands, into the title's output, with a root
+//! signature, pipelines and a heap of our own (as [`crate::sharpen`] and [`crate::mvfg`] do); the shader is compiled by
+//! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1). It is spatial: no jitter, no history, one phase.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -249,7 +253,556 @@ fn read_model() -> Result<(Model, PathBuf), String> {
 
 /// The model of this run (read at the first call), or why there is none.
 pub(crate) fn model() -> Result<&'static Model, &'static str> {
-    MODEL.get_or_init(|| read_model()).as_ref().map(|(m, _)| m).map_err(String::as_str)
+    MODEL.get_or_init(read_model).as_ref().map(|(m, _)| m).map_err(String::as_str)
+}
+
+// The pass. `shaders/chancescale/chancescale_ratio.hlsl`: CSBase (cubic upscale of the input in YCbCr), CSGrad (gradient
+// products of its luma), CSApply (structure-tensor hash, the 7x7 filter, the pattern table's correction), each over the
+// whole output with 16x16 groups. The working buffers are as large as the output (3 floats a pixel each); the model's
+// two tables are uploaded once, on the first list that records the pass.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+use crate::host::{HostList, transition};
+
+const SOURCE: &str = include_str!("../../../shaders/chancescale/chancescale_ratio.hlsl");
+const ENTRIES: [windows::core::PCSTR; 3] =
+    [windows::core::s!("CSBase"), windows::core::s!("CSGrad"), windows::core::s!("CSApply")];
+/// `numthreads` of all three entries.
+const GROUP: u32 = 16;
+
+/// What the card's time in the pass goes under (`crate::cardzones`).
+pub(crate) const CARD_UPSCALING: &str = "layer: ChanceScale upscaling";
+
+/// The ratios (output over input, each axis) the model was trained for: mixed ratios from 1.3 to 2.7. Outside them the
+/// x2-trained structure of the filters does not hold and the picture is worse than plain Lanczos (see
+/// `tools/chancescale/ratio/NOTES.md`), so [`crate::dlss`] answers with another upscaler there.
+pub const MIN_RATIO: f64 = 1.3;
+pub const MAX_RATIO: f64 = 2.7;
+/// What a dispatch may be outside them: the render size is rounded to the title's 16-pixel grid, so a ratio at the edge
+/// of the range is a little off it.
+const RATIO_MARGIN: f64 = 0.1;
+
+/// Why a render scale (a part of the output's size, as [`crate::dlss::ask_scale`] says) is not one ChanceScale runs at.
+pub(crate) fn scale_refused(scale: f64) -> Option<String> {
+    let ratio = 1.0 / scale;
+    (!ratio.is_finite() || !(MIN_RATIO..=MAX_RATIO).contains(&ratio))
+        .then(|| format!("render scale {scale:.3} is a ratio of {ratio:.2}, outside {MIN_RATIO} to {MAX_RATIO}"))
+}
+
+/// The ratios of a dispatch: output over input, each axis.
+fn ratios(render: [u32; 2], upscale: [u32; 2]) -> [f32; 2] {
+    [upscale[0] as f32 / render[0] as f32, upscale[1] as f32 / render[1] as f32]
+}
+
+fn ratio_fits(ratios: [f32; 2]) -> bool {
+    ratios.iter().all(|&r| (MIN_RATIO - RATIO_MARGIN..=MAX_RATIO + RATIO_MARGIN).contains(&f64::from(r)))
+}
+
+/// The shader's `InMode`: 0 the input is display-referred (what the model was trained on), 1 linear. `LARP_CHANCESCALE_INPUT`.
+fn input_mode_for(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("linear") || v == "1" => 1,
+        _ => 0,
+    }
+}
+
+fn input_mode() -> u32 {
+    static MODE: OnceLock<u32> = OnceLock::new();
+    *MODE.get_or_init(|| input_mode_for(std::env::var("LARP_CHANCESCALE_INPUT").ok().as_deref()))
+}
+
+/// The shader's `Params` (a `cbuffer`, 96 bytes), as root constants.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Params {
+    out_size: [u32; 2],
+    in_size: [u32; 2],
+    angles: u32,
+    strengths: u32,
+    coherences: u32,
+    use_lut: u32,
+    strength_edges: [f32; 4],
+    coherence_edges: [f32; 4],
+    strength_edge_count: u32,
+    coherence_edge_count: u32,
+    in_scale: f32,
+    out_scale: f32,
+    ratio: [f32; 2],
+    in_mode: u32,
+    pad: u32,
+}
+
+const CONSTANTS: u32 = (size_of::<Params>() / 4) as u32;
+const _: () = assert!(size_of::<Params>() == 96);
+
+fn params(model: &Model, render: [u32; 2], upscale: [u32; 2], in_mode: u32) -> Params {
+    Params {
+        out_size: upscale,
+        in_size: render,
+        angles: model.angles,
+        strengths: model.strengths,
+        coherences: model.coherences,
+        use_lut: u32::from(!model.lut.is_empty()),
+        strength_edges: model.strength_edges,
+        coherence_edges: model.coherence_edges,
+        strength_edge_count: model.strength_edge_count,
+        coherence_edge_count: model.coherence_edge_count,
+        // The model works on 0..255 pictures; the input is 0..1.
+        in_scale: 255.0,
+        out_scale: 1.0 / 255.0,
+        ratio: ratios(render, upscale),
+        in_mode,
+        pad: 0,
+    }
+}
+
+/// Why the pass was given up for the run (the compiler, the host's objects, the tables): [`crate::dlss`] then answers
+/// with another upscaler from the next frame reset.
+static GIVEN_UP: OnceLock<String> = OnceLock::new();
+
+fn give_up(why: String) {
+    if GIVEN_UP.set(why.clone()).is_ok() {
+        tracing::warn!("ChanceScale: given up for the run, another upscaler answers from the next frame reset: {why}");
+    }
+}
+
+/// Why the pass was given up, if it was.
+pub(crate) fn given_up() -> Option<&'static str> {
+    GIVEN_UP.get().map(String::as_str)
+}
+
+/// The model is read and the pass is not given up: the upscaler can answer in this run (its ratio apart,
+/// [`scale_refused`]).
+pub(crate) fn ready() -> bool {
+    MODEL.get().is_some_and(Result::is_ok) && GIVEN_UP.get().is_none()
+}
+
+/// Reads the model (the line to print: what and where) or says why there is none.
+pub fn prepare() -> Result<String, String> {
+    let (m, path) = MODEL.get_or_init(read_model).as_ref().map_err(Clone::clone)?;
+    Ok(format!(
+        "ChanceScale: {} ({}x{}x{} buckets, {} filter floats, {} table floats, {}); runs at ratios {MIN_RATIO} to {MAX_RATIO}",
+        path.display(),
+        m.angles,
+        m.strengths,
+        m.coherences,
+        m.filters.len(),
+        m.lut.len(),
+        if m.verified { "BLAKE3 verified" } else { "no hash in the file" },
+    ))
+}
+
+/// Views of one pass in our heap, in the root signature's table: t0 the input, t1 the filters, t2 the pattern table,
+/// u0 the base, u1 the gradient products, u2 the output.
+const SRVS: u32 = 3;
+const SLOT: u32 = 6;
+/// Passes' tables in the heap, used as a ring; one pass a frame, a few frames in flight.
+const SLOTS: u32 = 64;
+
+/// The root signature, pipelines and heap, made once for the run.
+struct Shared {
+    root: ID3D12RootSignature,
+    pipelines: Vec<ID3D12PipelineState>,
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+}
+
+/// The model's two tables on the card: StructuredBuffer<float>.
+struct Tables {
+    filters: ID3D12Resource,
+    lut: Option<ID3D12Resource>,
+    uploaded: AtomicBool,
+}
+
+/// The base and the gradient products: `3 * width * height` floats each, for the output's size.
+struct Work {
+    base: ID3D12Resource,
+    products: ID3D12Resource,
+    size: [u32; 2],
+}
+
+struct Gpu {
+    shared: Shared,
+    tables: Tables,
+    work: Mutex<Option<Arc<Work>>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Gpu {}
+// SAFETY: as above.
+unsafe impl Sync for Gpu {}
+
+fn buffer(bytes: u64, state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURCE_FLAGS, what: &str) -> Result<ID3D12Resource, String> {
+    let host = crate::host::host().ok_or("no host device")?;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes.max(4),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a buffer.
+    unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }
+        .map_err(|e| format!("{what} ({bytes} bytes) could not be made ({e})"))?;
+    let made = made.ok_or_else(|| format!("{what} could not be made"))?;
+    // (The sharpening pass's pool: the passes after an upscaler's output, counted together.)
+    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
+    crate::residency::set_resource(&host.device, &made, crate::residency::Priority::Critical);
+    Ok(made)
+}
+
+impl Gpu {
+    fn new(device: &ID3D12Device, model: &Model) -> Result<Gpu, String> {
+        let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
+            RangeType: kind,
+            NumDescriptors: 3,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: at,
+        };
+        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, SRVS)];
+        let params = [
+            crate::host::root_param_constants(0, CONSTANTS),
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: the description points at the live parameters and ranges; the blob's bytes are used before it is
+        // dropped; plain heap creation.
+        let (root, views) = unsafe {
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+                .map_err(|e| format!("its root signature ({e})"))?;
+            let blob = blob.ok_or("its root signature (no blob)")?;
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, bytes).map_err(|e| format!("its root signature ({e})"))?;
+            let views: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: SLOT * SLOTS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| format!("its heap ({e})"))?;
+            (root, views)
+        };
+        let started = std::time::Instant::now();
+        let mut pipelines = Vec::with_capacity(ENTRIES.len());
+        for entry in ENTRIES {
+            let name = unsafe { entry.to_string() }.unwrap_or_default();
+            let code = crate::host::compile(SOURCE, entry, windows::core::s!("cs_5_1"))
+                .map_err(|e| format!("its pass {name} did not compile ({e})"))?;
+            // SAFETY: the description points at the live code and root signature through the call.
+            let pso = unsafe {
+                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+            }
+            .map_err(|e| format!("its pass {name}'s pipeline ({e})"))?;
+            pipelines.push(pso);
+        }
+        tracing::info!(ms = started.elapsed().as_millis() as u64, "ChanceScale: {} passes compiled (cs_5_1)", ENTRIES.len());
+        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
+        let none = D3D12_RESOURCE_FLAG_NONE;
+        let filters = buffer(model.filters.len() as u64 * 4, copy_dest, none, "the filters")?;
+        let lut = if model.lut.is_empty() { None } else { Some(buffer(model.lut.len() as u64 * 4, copy_dest, none, "the pattern table")?) };
+        // SAFETY: plain queries of a live heap and device.
+        let shared = unsafe {
+            Shared {
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                root,
+                pipelines,
+                next: AtomicU32::new(0),
+            }
+        };
+        Ok(Gpu { shared, tables: Tables { filters, lut, uploaded: AtomicBool::new(false) }, work: Mutex::new(None) })
+    }
+
+    /// Records the copies of the tables into `list`, the first time (they rest in the state a shader's read in a compute
+    /// pass wants from then on).
+    fn upload(&self, list: &HostList, model: &Model) -> Result<(), String> {
+        if self.tables.uploaded.swap(true, Relaxed) {
+            return Ok(());
+        }
+        let host = crate::host::host().ok_or("no host device")?;
+        let mut moved = Vec::new();
+        let tables = [(Some(&self.tables.filters), &model.filters), (self.tables.lut.as_ref(), &model.lut)];
+        for (to, data) in tables {
+            let Some(to) = to else { continue };
+            let bytes = data.len() * 4;
+            let (from, at) = list.upload(host, bytes as u64).ok_or("no upload memory for the tables")?;
+            // SAFETY: an upload buffer of `bytes` bytes, mapped; the floats are plain data.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), at, bytes) };
+            // SAFETY: an open list, our buffer and the list's upload buffer, which it holds until it is reset.
+            unsafe { list.list.CopyBufferRegion(to, 0, &from, 0, bytes as u64) };
+            moved.push(transition(to, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            list.keep(to);
+        }
+        // SAFETY: an open list; the barriers name our buffers.
+        unsafe { list.list.ResourceBarrier(&moved) };
+        tracing::info!(
+            filters = model.filters.len(),
+            table = model.lut.len(),
+            "ChanceScale: the model's tables copied to the card on this list (once)"
+        );
+        Ok(())
+    }
+
+    /// The working buffers for an output of `size`: the ones there are, else new (the old go when the lists that use
+    /// them have run).
+    fn work(&self, size: [u32; 2]) -> Result<Arc<Work>, String> {
+        let mut slot = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = slot.as_ref().filter(|w| w.size == size) {
+            return Ok(w.clone());
+        }
+        let bytes = u64::from(size[0]) * u64::from(size[1]) * 3 * 4;
+        let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let made = Arc::new(Work {
+            base: buffer(bytes, state, uav, "the base picture")?,
+            products: buffer(bytes, state, uav, "the gradient products")?,
+            size,
+        });
+        tracing::info!(
+            output = format_args!("{}x{}", size[0], size[1]),
+            mib = (2 * bytes) >> 20,
+            "ChanceScale: working buffers made for the output's size"
+        );
+        *slot = Some(made.clone());
+        Ok(made)
+    }
+}
+
+fn gpu(device: &ID3D12Device, model: &Model) -> Result<&'static Gpu, String> {
+    static GPU: OnceLock<Result<Gpu, String>> = OnceLock::new();
+    GPU.get_or_init(|| Gpu::new(device, model).inspect_err(|why| give_up(why.clone()))).as_ref().map_err(Clone::clone)
+}
+
+/// Passes recorded since the last report; the sizes and format of the last (for the log line at a change).
+static PASSES: AtomicU64 = AtomicU64::new(0);
+static LAST: Mutex<Option<([u32; 2], [u32; 2], i32)>> = Mutex::new(None);
+
+/// A pass recorded nothing: said when the reason is not the last said (the title asks every frame).
+pub(crate) fn failed(why: &str) {
+    static SAID: Mutex<Option<String>> = Mutex::new(None);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.as_deref() != Some(why) {
+        tracing::warn!("ChanceScale: a dispatch recorded nothing, the output keeps what it had: {why}");
+        *said = Some(why.to_owned());
+    }
+}
+
+/// Records the three passes into `list`: `color` (the title's input, `render` of it in use) upscaled to the `upscale`-sized
+/// `output`, which stands in the layout of unordered access ([`crate::dlss::output_resource`]). Err: why nothing was
+/// recorded (the output keeps what it had); what cannot mend itself has given the pass up ([`give_up`]) as well.
+pub(crate) fn record(
+    list: &HostList,
+    color: &ID3D12Resource,
+    output: &ID3D12Resource,
+    render: [u32; 2],
+    upscale: [u32; 2],
+    hdr: bool,
+) -> Result<(), String> {
+    let _zone = larp_tracy::zone!("upscaler: ChanceScale");
+    if let Some(why) = given_up() {
+        return Err(why.to_owned());
+    }
+    let model = model().map_err(str::to_owned)?;
+    if render.contains(&0) || upscale.contains(&0) {
+        return Err(format!("a size of 0 (render {}x{}, output {}x{})", render[0], render[1], upscale[0], upscale[1]));
+    }
+    let ratios = ratios(render, upscale);
+    if !ratio_fits(ratios) {
+        return Err(format!(
+            "ratio {:.3} x {:.3} (render {}x{} to {}x{}) is outside {MIN_RATIO} to {MAX_RATIO}",
+            ratios[0], ratios[1], render[0], render[1], upscale[0], upscale[1]
+        ));
+    }
+    // SAFETY: live resources.
+    let (cdesc, odesc) = unsafe { (color.GetDesc(), output.GetDesc()) };
+    if cdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || odesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || cdesc.Width < u64::from(render[0])
+        || cdesc.Height < render[1]
+        || odesc.Width < u64::from(upscale[0])
+        || odesc.Height < upscale[1]
+    {
+        return Err(format!(
+            "the textures do not hold the sizes asked (input {}x{} for {}x{}, output {}x{} for {}x{})",
+            cdesc.Width, cdesc.Height, render[0], render[1], odesc.Width, odesc.Height, upscale[0], upscale[1]
+        ));
+    }
+    if odesc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+        return Err("the output allows no unordered access".to_owned());
+    }
+    let host = crate::host::host().ok_or("no host device")?;
+    let device = &host.device;
+    let write = crate::mvfg::write_format(odesc.Format);
+    if !crate::sharpen::usable(device, write) {
+        let why = format!("the output's format {} cannot be stored by shaders on this host", odesc.Format.0);
+        give_up(why.clone());
+        return Err(why);
+    }
+    let gpu = gpu(device, model)?;
+    let work = gpu.work(upscale).inspect_err(|why| give_up(why.clone()))?;
+    gpu.upload(list, model).inspect_err(|why| give_up(why.clone()))?;
+
+    let first = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((render, upscale, odesc.Format.0));
+    if first != Some((render, upscale, odesc.Format.0)) {
+        tracing::info!(
+            render = format_args!("{}x{}", render[0], render[1]),
+            output = format_args!("{}x{}", upscale[0], upscale[1]),
+            ratio = format_args!("{:.3} x {:.3}", ratios[0], ratios[1]),
+            input_format = cdesc.Format.0,
+            output_format = odesc.Format.0,
+            input_mode = if input_mode() == 1 { "linear" } else { "display-referred" },
+            "ChanceScale: pass recorded for these sizes"
+        );
+        if hdr {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    "ChanceScale: the title's context is HDR (scene-referred linear input); the model was trained on \
+                     display-referred pictures, so highlights above 1.0 are clipped and the quality is not verified"
+                );
+            }
+        }
+    }
+
+    let constants = params(model, render, upscale, input_mode());
+    let shared = &gpu.shared;
+    let slot = shared.next.fetch_add(1, Relaxed) % SLOTS * SLOT;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+    let structured = |n: usize| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: n as u32,
+                StructureByteStride: 4,
+                Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+            },
+        },
+    };
+    let floats = |n: u32| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: n,
+                StructureByteStride: 4,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+            },
+        },
+    };
+    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: crate::mvfg::read_format(cdesc.Format),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let store = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: write,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    let elements = upscale[0] * upscale[1] * 3;
+    // Without a pattern table the shader reads none; the slot still holds a valid view.
+    let lut = gpu.tables.lut.as_ref().unwrap_or(&gpu.tables.filters);
+    let lut_len = if model.lut.is_empty() { model.filters.len() } else { model.lut.len() };
+    let all_uav = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    };
+    let l = &list.list;
+    // SAFETY: an open list; slots of our heap; our buffers, kept by the list until it has run; the title's input and
+    // output, live through the call and in the layouts the title hands its upscaler (`crate::dlss` `input`, `output`);
+    // our heap, root signature and pipelines, live as long as the process; constants of the root signature's count.
+    unsafe {
+        device.CreateShaderResourceView(color, Some(&read), cpu(0));
+        device.CreateShaderResourceView(&gpu.tables.filters, Some(&structured(model.filters.len())), cpu(1));
+        device.CreateShaderResourceView(lut, Some(&structured(lut_len)), cpu(2));
+        device.CreateUnorderedAccessView(&work.base, None::<&ID3D12Resource>, Some(&floats(elements)), cpu(3));
+        device.CreateUnorderedAccessView(&work.products, None::<&ID3D12Resource>, Some(&floats(elements)), cpu(4));
+        device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&store), cpu(5));
+        l.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+        l.SetComputeRootSignature(&shared.root);
+        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+        // (The last frame's reads of the working buffers are done before this frame writes them.)
+        l.ResourceBarrier(std::slice::from_ref(&all_uav));
+        for pipeline in &shared.pipelines {
+            l.SetPipelineState(pipeline);
+            l.Dispatch(upscale[0].div_ceil(GROUP), upscale[1].div_ceil(GROUP), 1);
+            l.ResourceBarrier(std::slice::from_ref(&all_uav));
+        }
+    }
+    list.keep(&work.base);
+    list.keep(&work.products);
+    list.keep(&gpu.tables.filters);
+    if let Some(lut) = &gpu.tables.lut {
+        list.keep(lut);
+    }
+    PASSES.fetch_add(1, Relaxed);
+    Ok(())
+}
+
+/// The report's line (diagnostics builds).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report(frames: f64) {
+    if !ready() && given_up().is_none() {
+        return;
+    }
+    tracing::debug!(
+        "  ChanceScale per frame: {:.2} passes (GPU time: the card zone \"{CARD_UPSCALING}\"){}",
+        PASSES.swap(0, Relaxed) as f64 / frames,
+        given_up().map_or(String::new(), |why| format!("; given up: {why}")),
+    );
 }
 
 #[cfg(test)]
@@ -436,6 +989,83 @@ mod tests {
         let m = loaded.unwrap();
         assert_eq!((m.angles, m.filters.len(), m.verified), (2, 2 * 9 * 4 * 49, true));
         assert!(matches!(load(&path), Err(ModelError::Io(_))));
+    }
+
+    fn model() -> Model {
+        parse(&bytes(2, [1, 3, 3], true)).unwrap()
+    }
+
+    #[test]
+    fn the_constants_are_the_shaders_cbuffer_in_size_and_order() {
+        use std::mem::offset_of;
+        assert_eq!(size_of::<Params>(), 96);
+        assert_eq!(CONSTANTS, 24);
+        // The offsets the cbuffer's packing gives these fields (`Params` in the shader).
+        let at = [
+            (offset_of!(Params, out_size), 0, "OutW"),
+            (offset_of!(Params, in_size), 8, "InW"),
+            (offset_of!(Params, angles), 16, "NA"),
+            (offset_of!(Params, use_lut), 28, "UseLut"),
+            (offset_of!(Params, strength_edges), 32, "StrEdges"),
+            (offset_of!(Params, coherence_edges), 48, "CohEdges"),
+            (offset_of!(Params, strength_edge_count), 64, "NSE"),
+            (offset_of!(Params, coherence_edge_count), 68, "NCE"),
+            (offset_of!(Params, in_scale), 72, "InScale"),
+            (offset_of!(Params, out_scale), 76, "OutScale"),
+            (offset_of!(Params, ratio), 80, "RatioX"),
+            (offset_of!(Params, in_mode), 88, "InMode"),
+            (offset_of!(Params, pad), 92, "Pad0"),
+        ];
+        let block = &SOURCE[SOURCE.find("cbuffer Params").unwrap()..];
+        let block = &block[..block.find("};").unwrap()];
+        let mut last = 0;
+        for (offset, want, name) in at {
+            assert_eq!(offset, want, "{name}");
+            let found = block.find(&format!("{name};")).unwrap_or_else(|| panic!("{name} is not in the shader's cbuffer"));
+            assert!(found >= last, "{name} is out of order in the shader's cbuffer");
+            last = found;
+        }
+        for entry in ["CSBase", "CSGrad", "CSApply"] {
+            assert!(SOURCE.contains(&format!("void {entry}(")), "{entry}");
+        }
+    }
+
+    #[test]
+    fn the_constants_hold_the_ratios_the_model_and_the_scale_of_the_pictures() {
+        let p = params(&model(), [640, 368], [1280, 720], 0);
+        assert_eq!((p.out_size, p.in_size), ([1280, 720], [640, 368]));
+        assert_eq!(p.ratio, [2.0, 720.0 / 368.0]);
+        assert_eq!((p.angles, p.strengths, p.coherences, p.use_lut), (1, 3, 3, 1));
+        assert_eq!((p.strength_edge_count, p.coherence_edge_count), (2, 2));
+        assert_eq!((p.in_scale, p.out_scale, p.in_mode), (255.0, 1.0 / 255.0, 0));
+        let plain = parse(&bytes(1, [1, 3, 3], false)).unwrap();
+        assert_eq!(params(&plain, [848, 480], [1280, 720], 1).use_lut, 0);
+        assert_eq!(params(&plain, [848, 480], [1280, 720], 1).in_mode, 1);
+    }
+
+    #[test]
+    fn the_ratios_the_model_was_trained_for_are_1_3_to_2_7() {
+        // The render scales of the F10 menu (`upscaler_mode`).
+        for (scale, ok) in [(1.0, false), (0.77, false), (2.0 / 3.0, true), (0.58, true), (0.5, true), (1.0 / 3.0, false)] {
+            assert_eq!(scale_refused(scale).is_none(), ok, "scale {scale}");
+        }
+        assert!(scale_refused(0.0).is_some() && scale_refused(f64::NAN).is_some() && scale_refused(-1.0).is_some());
+        assert!(scale_refused(1.0 / 1.3).is_none() && scale_refused(1.0 / 2.7).is_none());
+        // A dispatch may be a little off, to the title's grid.
+        assert!(ratio_fits(ratios([640, 368], [1280, 720])));
+        assert!(ratio_fits(ratios([1152, 640], [1920, 1080])));
+        assert!(ratio_fits([1.25, 2.75]));
+        assert!(!ratio_fits([1.0, 1.0]) && !ratio_fits([2.0, 3.0]) && !ratio_fits([1.19, 2.0]) && !ratio_fits([f32::NAN, 2.0]));
+    }
+
+    #[test]
+    fn the_input_mode_is_display_referred_unless_linear_is_asked() {
+        assert_eq!(input_mode_for(None), 0);
+        assert_eq!(input_mode_for(Some("")), 0);
+        assert_eq!(input_mode_for(Some("srgb")), 0);
+        for v in ["linear", " LINEAR ", "1"] {
+            assert_eq!(input_mode_for(Some(v)), 1, "{v:?}");
+        }
     }
 
     /// With `LARP_CHANCESCALE_PATH` at a model made by the exporter: `cargo test -p larp-gpu chancescale -- --ignored`.
