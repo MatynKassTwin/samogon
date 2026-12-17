@@ -207,11 +207,69 @@ pub(crate) fn status() -> Option<(String, u32)> {
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
 }
 
+/// SHA-256 (lower-case hex) of the Intel XeSS SDK 3.0.2 DLLs this build is made for.
+const XESS_PINS: [(&str, &str); 2] = [
+    ("libxess_fg.dll", "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27"),
+    ("libxell.dll", "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7"),
+];
+
+/// Whether `actual` (the file's hash, or why it could not be read) is the pinned hash of `name`.
+fn check_pin_in(pins: &[(&str, &str)], name: &str, actual: Result<String, String>) -> Result<(), String> {
+    let want = pins.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, h)| *h).ok_or_else(|| format!("{name}: not a known XeSS DLL"))?;
+    match actual {
+        Ok(got) if got.eq_ignore_ascii_case(want) => Ok(()),
+        Ok(got) => Err(format!("{name}: SHA-256 {got} is not the pinned {want} (set LARP_XESS_TRUST=1 to load another XeSS version)")),
+        Err(why) => Err(format!("{name}: cannot check (pinned SHA-256 {want}): {why}")),
+    }
+}
+
+fn check_pin(name: &str, actual: Result<String, String>) -> Result<(), String> {
+    check_pin_in(&XESS_PINS, name, actual)
+}
+
+/// SHA-256 of a file as lower-case hex, by the Windows CryptoAPI.
+fn sha256_file(path: &str) -> Result<String, String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CALG_SHA_256, CRYPT_VERIFYCONTEXT, CryptAcquireContextW, CryptCreateHash, CryptDestroyHash, CryptGetHashParam, CryptHashData,
+        CryptReleaseContext, HP_HASHVAL, PROV_RSA_AES,
+    };
+    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let (mut prov, mut hash) = (0usize, 0usize);
+    // SAFETY: out-pointers to locals; the handles are released below.
+    unsafe {
+        if CryptAcquireContextW(&mut prov, null_mut(), null_mut(), PROV_RSA_AES, CRYPT_VERIFYCONTEXT) == 0 {
+            return Err("CryptAcquireContext failed".into());
+        }
+        let mut out = [0u8; 32];
+        let mut len = out.len() as u32;
+        let ok = CryptCreateHash(prov, CALG_SHA_256, 0, 0, &mut hash) != 0
+            && CryptHashData(hash, data.as_ptr(), data.len() as u32, 0) != 0
+            && CryptGetHashParam(hash, HP_HASHVAL, out.as_mut_ptr(), &mut len, 0) != 0;
+        if hash != 0 {
+            CryptDestroyHash(hash);
+        }
+        CryptReleaseContext(prov, 0);
+        if !ok || len != 32 {
+            return Err("SHA-256 failed".into());
+        }
+        Ok(out.iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     let dir = std::env::var("LARP_XESS_PATH").ok().filter(|p| !p.trim().is_empty()).ok_or("LARP_XESS_PATH unset")?;
+    let trust = std::env::var("LARP_XESS_TRUST").is_ok_and(|v| v.trim() == "1");
     let open = |name: &str| -> Result<_, String> {
         let path = format!(r"{}\{name}", dir.trim_end_matches(['\\', '/']));
+        if trust {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Relaxed) {
+                tracing::warn!("LARP_XESS_TRUST=1: the XeSS DLLs are loaded WITHOUT the SHA-256 check; only use DLLs you got from Intel");
+            }
+        } else {
+            check_pin(name, sha256_file(&path))?;
+        }
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
         // SAFETY: a terminated path.
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
@@ -602,5 +660,34 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    const PINS: [(&str, &str); 1] = [("a.dll", "abcd")];
+
+    #[test]
+    fn match_mismatch_missing() {
+        assert!(check_pin_in(&PINS, "a.dll", Ok("ABCD".into())).is_ok());
+        let e = check_pin_in(&PINS, "a.dll", Ok("ffff".into())).unwrap_err();
+        assert!(e.contains("ffff") && e.contains("abcd"));
+        assert!(check_pin_in(&PINS, "a.dll", Err("no such file".into())).is_err());
+        assert!(check_pin_in(&PINS, "other.dll", Ok("abcd".into())).is_err());
+    }
+
+    #[test]
+    fn real_pins_are_sha256_hex_and_sha256_file_works() {
+        for (_, h) in XESS_PINS {
+            assert_eq!(h.len(), 64);
+            assert!(h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        }
+        let p = std::env::temp_dir().join("larp_xess_pin_test.bin");
+        std::fs::write(&p, b"abc").unwrap();
+        let got = sha256_file(p.to_str().unwrap());
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(got.unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert!(sha256_file("Z:/definitely/missing.dll").is_err());
     }
 }
