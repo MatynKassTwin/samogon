@@ -1,6 +1,7 @@
 """Convert a ChanceLM ChanceScale model (.npz) to the flat binary that the engine uploads.
 
     python tools/chancescale/export_model.py m_mixed2.npz chancescale.csm [--hash]
+    python tools/chancescale/export_model.py m_fr.npz chancescale_fast.csfr --format fast_ratio [--hash]
 
 The engine (`crates/larp-gpu/src/chancescale.rs`) looks for `chancescale.csm` in a `chancescale` folder beside
 larp.exe, or at `LARP_CHANCESCALE_PATH` (the file or its folder). Use a model trained on mixed ratios
@@ -20,6 +21,7 @@ The values go to the shader as the Params constants, the Filters buffer and the 
 Do not commit the model files: they are large and come from the private ChanceLM repository.
 """
 
+import os
 import struct
 import sys
 
@@ -56,8 +58,22 @@ def main(src: str, dst: str, hashed: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    flags = [a for a in sys.argv[1:] if a.startswith("--")]
-    if len(args) != 2 or any(f != "--hash" for f in flags):
-        sys.exit("usage: export_model.py <model.npz> <out.csm> [--hash]")
-    main(args[0], args[1], "--hash" in flags)
+    argv = sys.argv[1:]
+    fmt = "chsc"
+    if "--format" in argv:
+        k = argv.index("--format")
+        if k + 1 >= len(argv):
+            sys.exit("--format needs a value (fast_ratio)")
+        fmt = argv[k + 1]
+        del argv[k : k + 2]
+    args = [a for a in argv if not a.startswith("--")]
+    flags = [a for a in argv if a.startswith("--")]
+    if fmt not in ("chsc", "fast_ratio") or len(args) != 2 or any(f != "--hash" for f in flags):
+        sys.exit("usage: export_model.py <model.npz> <out> [--hash] [--format fast_ratio]")
+    if fmt == "fast_ratio":
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from export_fast_ratio import export  # small mixed-ratio model, see export_fast_ratio.py
+
+        export(args[0], args[1], "--hash" in flags)
+    else:
+        main(args[0], args[1], "--hash" in flags)
