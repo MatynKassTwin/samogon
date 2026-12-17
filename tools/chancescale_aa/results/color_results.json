@@ -1,0 +1,84 @@
+{
+ "linear": {
+  "Lanczos on display values (reference)": 27.880100006495155,
+  "Lanczos on linear values (physically right)": 27.22980951345236,
+  "AA model fed linear directly (no preprocessing)": 27.786990538946338,
+  "game(box) model fed linear directly": 25.86039005480303,
+  "AA model, sRGB encode before / decode after": 29.027289145424884,
+  "AA model, sqrt encode / square decode (cheap gamma 2.0)": 28.965195011104026,
+  "AA-lin (trained on linear data) fed linear": 27.909291291107042
+ },
+ "linear_baseline_display": 29.02745935956971,
+ "exposure": {
+  "linear-light exposure x0.5": {
+   "Lanczos": 30.389022876521942,
+   "AA": 31.52324896996755,
+   "AA-exp (trained with exposure jitter)": 31.507824254653748,
+   "AA + oracle gain (divide input by true gain, multiply output)": 31.546232713705603,
+   "AA + auto gain (mean luma / training mean)": 31.33495498088111
+  },
+  "linear-light exposure x0.8": {
+   "Lanczos": 28.679978389012952,
+   "AA": 29.83131891295887,
+   "AA-exp (trained with exposure jitter)": 29.817174494317804,
+   "AA + oracle gain (divide input by true gain, multiply output)": 29.835681329248928,
+   "AA + auto gain (mean luma / training mean)": 29.665609043475616
+  },
+  "linear-light exposure x1.0": {
+   "Lanczos": 27.880100006495155,
+   "AA": 29.027289145424884,
+   "AA-exp (trained with exposure jitter)": 29.012323090558844,
+   "AA + oracle gain (divide input by true gain, multiply output)": 29.027289145424884,
+   "AA + auto gain (mean luma / training mean)": 28.871128588483913
+  },
+  "linear-light exposure x1.2": {
+   "Lanczos": 27.257075026907387,
+   "AA": 28.40082719117555,
+   "AA-exp (trained with exposure jitter)": 28.385141564401703,
+   "AA + oracle gain (divide input by true gain, multiply output)": 28.397675445029517,
+   "AA + auto gain (mean luma / training mean)": 28.28606255726512
+  },
+  "linear-light exposure x1.5": {
+   "Lanczos": 26.553103331877743,
+   "AA": 27.67640983330016,
+   "AA-exp (trained with exposure jitter)": 27.659893073898843,
+   "AA + oracle gain (divide input by true gain, multiply output)": 27.671259242581904,
+   "AA + auto gain (mean luma / training mean)": 27.61318089379559
+  },
+  "display gain x0.5": {
+   "Lanczos": 33.890615166857,
+   "AA": 34.94806639158075,
+   "AA-exp (trained with exposure jitter)": 34.92675409649106,
+   "AA + oracle gain (divide input by true gain, multiply output)": 35.048059272849336,
+   "AA + auto gain (mean luma / training mean)": 34.89156863882958
+  },
+  "display gain x0.8": {
+   "Lanczos": 29.808218914391677,
+   "AA": 30.948517405804722,
+   "AA-exp (trained with exposure jitter)": 30.934065662012465,
+   "AA + oracle gain (divide input by true gain, multiply output)": 30.965480340477352,
+   "AA + auto gain (mean luma / training mean)": 30.809168984539166
+  },
+  "display gain x1.0": {
+   "Lanczos": 27.880100006495155,
+   "AA": 29.02745935956971,
+   "AA-exp (trained with exposure jitter)": 29.012524544919756,
+   "AA + oracle gain (divide input by true gain, multiply output)": 29.02745935956971,
+   "AA + auto gain (mean luma / training mean)": 28.871128598643157
+  },
+  "display gain x1.2": {
+   "Lanczos": 26.44230902958865,
+   "AA": 27.565489207759953,
+   "AA-exp (trained with exposure jitter)": 27.548814755343624,
+   "AA + oracle gain (divide input by true gain, multiply output)": 27.56063804227537,
+   "AA + auto gain (mean luma / training mean)": 27.48816445575353
+  },
+  "display gain x1.5": {
+   "Lanczos": 24.892368689173395,
+   "AA": 25.96168954333954,
+   "AA-exp (trained with exposure jitter)": 25.94584384423407,
+   "AA + oracle gain (divide input by true gain, multiply output)": 25.958031540479,
+   "AA + auto gain (mean luma / training mean)": 25.94248587977479
+  }
+ }
+}

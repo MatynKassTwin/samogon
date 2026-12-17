@@ -1,0 +1,16 @@
+{
+ "display": {
+  "Lanczos in linear (input linear, output encoded)": 27.25114555523756,
+  "Lanczos on encoded values": 27.785802609493555,
+  "AA (display-averaged truth) with sRGB wrap": 28.949272142906704,
+  "AA trained with linear-averaged truth, encoded domain (sRGB wrap)": 28.967598435864318,
+  "AA trained in linear domain with linear-averaged truth, fed linear": 28.038706321084668,
+  "AA (display-averaged truth) fed linear directly": 27.902215709336758
+ },
+ "linear": {
+  "Lanczos in linear": 30.83513402559465,
+  "AA wrap": 31.818144760409638,
+  "AA-linavg wrap": 31.91913951083914,
+  "AA-linavg lin domain": 31.884305024045904
+ }
+}
