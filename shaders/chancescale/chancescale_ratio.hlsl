@@ -229,3 +229,23 @@ void CSApply(uint3 id : SV_DispatchThreadID)
     if (InMode == 1) rgb = SrgbDec(rgb * (1.0 / 255.0)) * 255.0;
     STORE_OUT(x, y, float4(rgb * OutScale, 1.0));
 }
+
+// Pass 0 CSBlit: not part of the model. A plain bilinear stretch of the input over the output, with no scaling of the
+// values and no InMode: what the layer records where the dispatch's ratio is outside the range the model runs at (or the
+// tables are not on the card yet), so that the output holds the current frame and not an old one.
+[numthreads(16, 16, 1)]
+void CSBlit(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= OutW || id.y >= OutH) return;
+    float2 s = (float2(id.xy) + 0.5) * float2(InW, InH) / float2(OutW, OutH) - 0.5;
+    float2 f = floor(s);
+    float2 t = s - f;
+    int2 a = clamp(int2(f), int2(0, 0), int2(InW - 1, InH - 1));
+    int2 b = clamp(int2(f) + 1, int2(0, 0), int2(InW - 1, InH - 1));
+    float3 c00 = InColor.Load(int3(a.x, a.y, 0)).rgb;
+    float3 c10 = InColor.Load(int3(b.x, a.y, 0)).rgb;
+    float3 c01 = InColor.Load(int3(a.x, b.y, 0)).rgb;
+    float3 c11 = InColor.Load(int3(b.x, b.y, 0)).rgb;
+    float3 c = lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
+    STORE_OUT(id.x, id.y, float4(c, 1.0));
+}
