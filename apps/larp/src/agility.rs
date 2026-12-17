@@ -23,6 +23,58 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[used]
 pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 
+/// The delay-load helper's notification hook (`delayimp.lib`): before it
+/// loads `d3d12.dll` (delay-loaded, `build.rs`) it asks here, and `d3d12.dll`
+/// is loaded from SYSTEM32 only, so a copy beside the program or in the cwd is
+/// never taken. Every other library (`winmm.dll`, whose proxy beside the
+/// program is wanted) is left to the helper: null.
+#[unsafe(no_mangle)]
+#[used]
+pub static __pfnDliNotifyHook2: DliHook = delay_load_hook;
+
+type DliHook = unsafe extern "system" fn(event: u32, info: *const DelayLoadInfo) -> isize;
+
+/// The front of `DelayLoadInfo` (`delayimp.h`), up to the DLL's name.
+#[repr(C)]
+pub struct DelayLoadInfo {
+    cb: u32,
+    pidd: *const core::ffi::c_void,
+    ppfn: *const core::ffi::c_void,
+    sz_dll: *const core::ffi::c_char,
+}
+
+/// `dliNotePreLoadLibrary`.
+const PRE_LOAD_LIBRARY: u32 = 1;
+
+unsafe extern "system" fn delay_load_hook(event: u32, info: *const DelayLoadInfo) -> isize {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA};
+    if event != PRE_LOAD_LIBRARY || info.is_null() {
+        return 0;
+    }
+    // SAFETY: the helper passes its `DelayLoadInfo`, whose `szDll` is a
+    // terminated name.
+    let name = unsafe { core::ffi::CStr::from_ptr((*info).sz_dll) };
+    if !is_d3d12(name.to_bytes()) {
+        return 0;
+    }
+    // SAFETY: a terminated name; SYSTEM32 only.
+    unsafe { LoadLibraryExA(name.as_ptr().cast(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) as isize }
+}
+
+fn is_d3d12(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"d3d12.dll")
+}
+
+#[cfg(test)]
+mod hook_tests {
+    #[test]
+    fn only_d3d12_is_taken_over() {
+        assert!(super::is_d3d12(b"D3D12.dll"));
+        assert!(!super::is_d3d12(b"winmm.dll"));
+        assert!(!super::is_d3d12(b"d3d12.dll.evil"));
+    }
+}
+
 /// Windows reads [`D3D12SDKVersion`] when `d3d12.dll` is loaded; `build.rs`
 /// has that load wait for its first use, so this, first thing in `main`,
 /// sets the version Windows reads:

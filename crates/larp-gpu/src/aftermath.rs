@@ -154,6 +154,15 @@ fn said(result: u32) -> String {
     if name.is_empty() { format!("result {result:#x}") } else { format!("{name} (result {result:#x})") }
 }
 
+/// The library's absolute path beside the program (never a bare name, which
+/// would search the cwd and PATH); SYSTEM32 when the program's folder is unknown.
+fn default_path() -> PathBuf {
+    match std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(DLL))) {
+        Some(path) if path.is_absolute() => path,
+        _ => PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join(DLL),
+    }
+}
+
 /// Loads the library and enables crash dumps, if the switch is set; says
 /// why not. Before the host device is made: the library takes no device
 /// made earlier.
@@ -165,7 +174,7 @@ pub(crate) fn enable() {
     }
     let path = match std::env::var_os("LARP_AFTERMATH_PATH").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir).join(DLL),
-        None => PathBuf::from(DLL),
+        None => default_path(),
     };
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: a null-terminated path.
@@ -405,4 +414,14 @@ unsafe extern "C" fn on_description(add: AddDescription, _user: *mut c_void) {
     // SAFETY: the library's function, called on this thread before the
     // callback returns, as it asks.
     unsafe { add(KEY_APPLICATION, c"larp".as_ptr()) };
+}
+
+#[cfg(test)]
+mod path_tests {
+    #[test]
+    fn default_path_is_absolute_and_names_the_library() {
+        let path = super::default_path();
+        assert!(path.is_absolute());
+        assert!(path.ends_with(super::DLL));
+    }
 }

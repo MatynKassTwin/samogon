@@ -802,21 +802,38 @@ fn registry_text(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-/// Loads NGX's core: from the registry's folders, else by name.
+/// Loads NGX's core: from the registry's folders (absolute paths only), else
+/// by name from SYSTEM32 only (never the exe's folder or the cwd).
 fn load_core() -> Result<(usize, String), String> {
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW};
     let mut tried = Vec::new();
-    let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
-    for path in named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {
+    for path in core_candidates(core_folders()) {
         let w = wide(&path);
-        // SAFETY: a terminated path.
-        let module = unsafe { LoadLibraryW(w.as_ptr()) };
+        let absolute = std::path::Path::new(&path).is_absolute();
+        // SAFETY: a terminated path; a bare name is searched in SYSTEM32 only.
+        let module = unsafe {
+            if absolute {
+                LoadLibraryW(w.as_ptr())
+            } else {
+                LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+            }
+        };
         if !module.is_null() {
             return Ok((module as usize, path));
         }
         tried.push(path);
     }
     Err(format!("no NGX core ({})", tried.join(", ")))
+}
+
+/// The core's paths to try: the registry's folders when absolute, then the
+/// bare names (searched in SYSTEM32 only).
+fn core_candidates(folders: Vec<String>) -> Vec<String> {
+    let named = folders
+        .into_iter()
+        .map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')))
+        .filter(|path| std::path::Path::new(path).is_absolute());
+    named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]).collect()
 }
 
 fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
@@ -1810,6 +1827,12 @@ mod tests {
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn core_candidates_keep_absolute_folders_and_bare_names_last() {
+        let got = super::core_candidates(vec![r"C:\ProgramData\NVIDIA\NGX\".into(), r"..\evil".into(), "evil".into()]);
+        assert_eq!(got, vec![r"C:\ProgramData\NVIDIA\NGX\_nvngx.dll", "_nvngx.dll", "nvngx.dll"]);
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {
