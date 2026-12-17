@@ -469,6 +469,7 @@
         "share.import_failed": "未导入：{0}",
         "share.imported": "已导入：应用 {0} 项，跳过 {1} 项，忽略 {2} 项。",
         "share.restart": "部分设置需要重启。",
+        "status.chancescale_answers": "ChanceScale 运行中。",
         "status.ditto_answers": "DittoSR 已响应。",
         "status.ditto_version_answers": "{0} 已响应。",
         "status.dlss_answers": "DLSS 运行中。",

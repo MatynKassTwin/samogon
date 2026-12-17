@@ -468,6 +468,7 @@
         "share.import_failed": "未匯入：{0}",
         "share.imported": "已匯入：套用 {0} 項，略過 {1} 項，忽略 {2} 項。",
         "share.restart": "部分設定需要重新啟動。",
+        "status.chancescale_answers": "ChanceScale 運作中。",
         "status.ditto_answers": "DittoSR 已回應。",
         "status.ditto_version_answers": "{0} 已回應。",
         "status.dlss_answers": "DLSS 運作中。",
