@@ -54,7 +54,7 @@ at 1280x720: 0.157 ms against 1.5 (base) and 0.59 (small). Baseline and small nu
 Findings:
 - Fusing everything into one pass is worth it: with the low-resolution hash kept in groupshared memory the fused pass beats
   a separate small hash pass (0.157 vs 0.20 ms at 720p): the extra pass costs more (launch, global write/read) than the
-  4x-redundant-free in-tile recompute of the 18x18 gradient halo.
+  in-tile gradient halo (18x18 products for 16x16 pixels).
 - The table in a constant buffer wins (-12 percent vs global half, -22 percent vs float4 global at 720p); the groupshared copy
   is in between (the copy costs a barrier and LDS). Half packing alone is -10..-20 percent over float4.
 - The pattern table read is not a bottleneck any more: turning it off (UseLut 0) changes 0.158 to 0.158 ms at 720p.
