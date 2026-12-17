@@ -15,8 +15,17 @@ replacement for FSR or DLSS. Its use is the "upscale and anti-alias in one step"
 - `tools/chancescale/test_gpu.py` runs the three passes on a real GPU (Vulkan, through SPIR-V) and
   compares with the numpy reference: mean difference 0.00004 to 0.00008 out of 255 at 320x180 and
   1280x720, on an NVIDIA GTX 1660, with both shipped models.
-- **Not integrated into the engine yet.** There is no D3D12 pass in `crates/larp-gpu`, no speed
-  measurement, no real game image.
+- Speed on an NVIDIA GTX 1660 (Vulkan, GPU timestamps, idle GPU, 100 frames, `--bench 100`):
+
+  | input -> output | CSBase | CSGrad | CSApply | total |
+  |---|---|---|---|---|
+  | 320x180 -> 640x360 | 0.063 ms | 0.035 ms | 0.371 ms | 0.47 ms |
+  | 640x360 -> 1280x720 | 0.177 ms | 0.130 ms | 1.096 ms | 1.40 ms |
+  | 960x540 -> 1920x1080 | 0.389 ms | 0.291 ms | 2.609 ms | 3.29 ms |
+
+  CSApply (the 7x7 filter and the table) takes about 80 percent. In a game these passes share the GPU
+  with rendering, so the real cost will be higher than on an idle card.
+- **Not integrated into the engine yet.** There is no D3D12 pass in `crates/larp-gpu` and no real game image.
 
 ## Use
 

@@ -53,6 +53,7 @@ def main() -> int:
     ap.add_argument("--dxc", default="dxc")
     ap.add_argument("--h", type=int, default=90)
     ap.add_argument("--w", type=int, default=160)
+    ap.add_argument("--bench", type=int, default=0, help="frames to time after the check (0 = skip)")
     a = ap.parse_args()
     sys.path.insert(0, a.chancelm)
     from chancelm.upscale import ChanceScale
@@ -64,7 +65,9 @@ def main() -> int:
     lr = test_image(h, w)
     ref = m.upscale(lr)
 
-    dev = wgpu.gpu.request_adapter_sync(power_preference="high-performance").request_device_sync()
+    adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
+    has_ts = "timestamp-query" in adapter.features
+    dev = adapter.request_device_sync(required_features=["timestamp-query"] if has_ts else [])
     print("GPU:", dev.adapter.info["device"])
     tmp = pathlib.Path(tempfile.mkdtemp())
     mods = {e: dev.create_shader_module(code=compile_spirv(a.dxc, e, tmp / f"{e}.spv")) for e in ("CSBase", "CSGrad", "CSApply")}
@@ -107,14 +110,20 @@ def main() -> int:
         {"binding": 6, "resource": {"buffer": obuf, "offset": 0, "size": obuf.size}},
     ])
     pl = dev.create_pipeline_layout(bind_group_layouts=[layout])
+    names = ("CSBase", "CSGrad", "CSApply")
+    pipes = {e: dev.create_compute_pipeline(layout=pl, compute={"module": mods[e], "entry_point": e}) for e in names}
+
+    def record(enc, qs=None):
+        for i, e in enumerate(names):
+            ts = {"query_set": qs, "beginning_of_pass_write_index": 2 * i, "end_of_pass_write_index": 2 * i + 1} if qs else None
+            cp = enc.begin_compute_pass(timestamp_writes=ts) if ts else enc.begin_compute_pass()
+            cp.set_pipeline(pipes[e])
+            cp.set_bind_group(0, bg)
+            cp.dispatch_workgroups((W + 15) // 16, (H + 15) // 16, 1)
+            cp.end()
+
     enc = dev.create_command_encoder()
-    for e in ("CSBase", "CSGrad", "CSApply"):
-        pipe = dev.create_compute_pipeline(layout=pl, compute={"module": mods[e], "entry_point": e})
-        cp = enc.begin_compute_pass()
-        cp.set_pipeline(pipe)
-        cp.set_bind_group(0, bg)
-        cp.dispatch_workgroups((W + 15) // 16, (H + 15) // 16, 1)
-        cp.end()
+    record(enc)
     rb = dev.create_buffer(size=W * 16 * H, usage=U.COPY_DST | U.MAP_READ)
     enc.copy_buffer_to_buffer(obuf, 0, rb, 0, W * H * 16)
     dev.queue.submit([enc.finish()])
@@ -126,6 +135,37 @@ def main() -> int:
     print(f"mean abs diff {d.mean():.5f} /255, max {d.max():.3f}, pixels > 0.5: {100.0 * (d > 0.5).mean():.3f} %")
     ok = d.mean() < 0.05
     print("PASS" if ok else "FAIL")
+    if a.bench:
+        import time
+
+        for _ in range(5):  # warm up
+            e = dev.create_command_encoder(); record(e); dev.queue.submit([e.finish()])
+        dev.queue.on_submitted_work_done_sync()
+        t0 = time.perf_counter()
+        for _ in range(a.bench):
+            e = dev.create_command_encoder(); record(e); dev.queue.submit([e.finish()])
+        dev.queue.on_submitted_work_done_sync()
+        wall = (time.perf_counter() - t0) / a.bench * 1000
+        print(f"bench {a.bench} frames, wall time per frame (3 passes): {wall:.3f} ms")
+        if has_ts:
+            qs = dev.create_query_set(type="timestamp", count=6)
+            res = dev.create_buffer(size=6 * 8, usage=U.QUERY_RESOLVE | U.COPY_SRC)
+            rd = dev.create_buffer(size=6 * 8, usage=U.COPY_DST | U.MAP_READ)
+            tot = np.zeros(3)
+            n = max(5, min(a.bench, 30))
+            for _ in range(n):
+                e = dev.create_command_encoder(); record(e, qs)
+                e.resolve_query_set(qs, 0, 6, res, 0)
+                e.copy_buffer_to_buffer(res, 0, rd, 0, 48)
+                dev.queue.submit([e.finish()])
+                rd.map_sync(wgpu.MapMode.READ)
+                t = np.frombuffer(rd.read_mapped(), np.uint64).astype(np.float64); rd.unmap()
+                tot += (t[1::2] - t[0::2]) / 1e6
+            period = dev.queue.get_timestamp_period() if hasattr(dev.queue, "get_timestamp_period") else 1.0
+            tot = tot / n * period
+            print("GPU time per pass (ms): " + ", ".join(f"{nm} {v:.3f}" for nm, v in zip(names, tot)) + f"; total {tot.sum():.3f}")
+        else:
+            print("timestamp queries not available: only wall time")
     return 0 if ok else 1
 
 
