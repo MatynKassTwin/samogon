@@ -756,6 +756,9 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
 struct LiveStore {
     path: PathBuf,
     raw_text: String,
+    /// The file's text as last read or written by this store: when the file
+    /// differs at the next save, another writer (the Start rows) changed it.
+    disk_text: String,
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
     sens: f32,
@@ -800,6 +803,89 @@ fn controls_candidates(mut searched: Vec<PathBuf>, settings: &std::path::Path) -
 /// the same folder.
 fn place_key(path: &std::path::Path) -> String {
     path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+/// Every place a `controls.ini` is read from, in the reader's order: the
+/// environment's, the Larp folder's, its data folder's, the folder of
+/// `larp.exe`, the working folder, then the title's settings folder. The
+/// live store and the Start rows both use this, so they pick one file.
+pub(crate) fn controls_search_candidates() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe.parent().and_then(|p| p.parent()) {
+            candidates.push(root.join("controls.ini"));
+            candidates.push(root.join("data").join("7952987A").join("controls.ini"));
+        }
+        if let Some(bin) = exe.parent() {
+            candidates.push(bin.join("controls.ini"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("controls.ini"));
+    }
+    controls_candidates(candidates, &crate::runtime::title().settings_file())
+}
+
+/// The `controls.ini` to read and write: the first of `candidates` that is
+/// a file, else `fallback` (where a new one is made).
+fn pick_controls_path(candidates: &[PathBuf], fallback: PathBuf) -> PathBuf {
+    candidates.iter().find(|p| p.is_file()).cloned().unwrap_or(fallback)
+}
+
+/// The one `controls.ini` the live store and the Start rows read and write.
+pub(crate) fn resolve_controls_path() -> PathBuf {
+    pick_controls_path(&controls_search_candidates(), default_controls_save_path())
+}
+
+/// How a `controls.ini` is encoded on disk, so a save keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlsEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+fn controls_encoding(bytes: &[u8]) -> ControlsEncoding {
+    match bytes {
+        [0xFF, 0xFE, ..] => ControlsEncoding::Utf16Le,
+        [0xFE, 0xFF, ..] => ControlsEncoding::Utf16Be,
+        [0xEF, 0xBB, 0xBF, ..] => ControlsEncoding::Utf8Bom,
+        _ => ControlsEncoding::Utf8,
+    }
+}
+
+fn encode_controls(text: &str, enc: ControlsEncoding) -> Vec<u8> {
+    let text = text.trim_start_matches('\u{FEFF}');
+    match enc {
+        ControlsEncoding::Utf8 => text.as_bytes().to_vec(),
+        ControlsEncoding::Utf8Bom => [0xEF, 0xBB, 0xBF].into_iter().chain(text.bytes()).collect(),
+        ControlsEncoding::Utf16Le => [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
+        ControlsEncoding::Utf16Be => [0xFE, 0xFF].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect(),
+    }
+}
+
+/// Writes `text` to the `controls.ini` at `path` atomically, in the encoding
+/// the file has now (UTF-8 for a new one).
+pub(crate) fn save_controls(path: &Path, text: &str) -> std::io::Result<()> {
+    let enc = std::fs::read(path).map(|b| controls_encoding(&b)).unwrap_or(ControlsEncoding::Utf8);
+    save_atomic(path, &encode_controls(text, enc))
+}
+
+/// Copies the `controls.ini` at `path` (if there is one) to `controls.ini.bak`.
+fn backup_controls(path: &Path) -> std::io::Result<()> {
+    if path.is_file() {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".bak");
+        std::fs::copy(path, PathBuf::from(name))?;
+    }
+    Ok(())
 }
 
 fn default_controls_save_path() -> PathBuf {
@@ -1024,14 +1110,14 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     joined
 }
 
-fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+fn save_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("ini.new");
-    std::fs::write(&tmp, text)?;
+    std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
 }
 
@@ -1072,29 +1158,12 @@ fn store() -> &'static Mutex<LiveStore> {
         let mut custom: HashMap<String, String> = HashMap::new();
         let mut raw_text = String::new();
         let mut loaded_path: Option<PathBuf> = None;
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
-            let trimmed = explicit.trim();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed));
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(root) = exe.parent().and_then(|p| p.parent()) {
-                candidates.push(root.join("controls.ini"));
-                candidates.push(root.join("data").join("7952987A").join("controls.ini"));
-            }
-            if let Some(bin) = exe.parent() {
-                candidates.push(bin.join("controls.ini"));
-            }
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("controls.ini"));
-        }
-        let candidates = controls_candidates(candidates, &crate::runtime::title().settings_file());
+        let mut disk_text = String::new();
+        let candidates = controls_search_candidates();
         let (found, tried) = first_controls(&candidates);
         if let Some((path, text)) = found {
             custom = parse_ini_text(&text);
+            disk_text = text.clone();
             raw_text = text;
             tracing::info!(
                 path = %path.display(),
@@ -1223,6 +1292,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let live = LiveStore {
             path: loaded_path.unwrap_or_else(default_controls_save_path),
             raw_text,
+            disk_text,
             entries: custom,
             bindings,
             sens,
@@ -1266,14 +1336,22 @@ fn load_config() -> Arc<Bindings> {
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     let (path, text) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        // The file may have been changed since (the Start rows write it too):
+        // take its text as the base, not the one read at startup.
+        if let Some(on_disk) = read_controls(&guard.path)
+            && on_disk != guard.disk_text
+        {
+            guard.entries = parse_ini_text(&on_disk);
+            guard.raw_text = on_disk;
+        }
         f(&mut guard);
         guard.bindings = Arc::new(build_bindings(&guard.entries));
         sync_atomics(&guard);
         (guard.path.clone(), guard.raw_text.clone())
     };
-    save_atomic(&path, &text)
-        .map(|()| path)
-        .map_err(|e| e.to_string())
+    save_controls(&path, &text).map_err(|e| e.to_string())?;
+    store().lock().unwrap_or_else(|e| e.into_inner()).disk_text = read_controls(&path).unwrap_or(text);
+    Ok(path)
 }
 
 pub(crate) fn controls_path() -> PathBuf {
@@ -1902,6 +1980,9 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
 }
 
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
+    // The user's keys are about to be replaced: keep them in controls.ini.bak.
+    let current = controls_path();
+    backup_controls(&current).map_err(|e| format!("controls.ini.bak: {e}"))?;
     mutate_and_save(|s| {
         s.raw_text = default_controls_ini_text(s.keyboard_driving);
         s.entries = parse_ini_text(&s.raw_text);
@@ -3464,6 +3545,50 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn controls_path_choice_takes_first_existing_else_fallback() {
+        let dir = std::env::temp_dir().join(format!("larp-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        let (a, b) = (dir.join("a").join("controls.ini"), dir.join("b").join("controls.ini"));
+        let fallback = dir.join("new.ini");
+        assert_eq!(pick_controls_path(&[a.clone(), b.clone()], fallback.clone()), fallback);
+        std::fs::write(&b, "x = 1").unwrap();
+        assert_eq!(pick_controls_path(&[a.clone(), b.clone()], fallback.clone()), b);
+        std::fs::write(&a, "x = 2").unwrap();
+        assert_eq!(pick_controls_path(&[a.clone(), b], fallback), a);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_controls_is_atomic_keeps_utf16_and_backs_up() {
+        let dir = std::env::temp_dir().join(format!("larp-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        // New file: UTF-8, no leftover temp file.
+        save_controls(&path, "a = 1\r\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a = 1\r\n");
+        assert!(!dir.join("controls.ini.new").exists());
+        // A UTF-16 LE file stays UTF-16 LE with its byte order mark.
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend("k = 1\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&path, &utf16).unwrap();
+        backup_controls(&path).unwrap();
+        assert_eq!(std::fs::read(dir.join("controls.ini.bak")).unwrap(), utf16);
+        save_controls(&path, "k = 2\r\n").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(controls_encoding(&bytes), ControlsEncoding::Utf16Le);
+        assert_eq!(decode_controls(&bytes), "k = 2\r\n");
+        // No file: nothing to back up.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(dir.join("controls.ini.bak")).unwrap();
+        backup_controls(&path).unwrap();
+        assert!(!dir.join("controls.ini.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
 
     static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
