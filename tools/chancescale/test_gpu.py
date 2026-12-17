@@ -18,6 +18,9 @@ import tempfile
 import numpy as np
 import wgpu
 
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+from export_model import pack_filters, pack_lut  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SHADER = ROOT / "shaders" / "chancescale" / "chancescale.hlsl"
 
@@ -58,6 +61,9 @@ def main() -> int:
     ap.add_argument("--shader", default=str(SHADER), help="HLSL file to test")
     ap.add_argument("--entries", default="CSBase,CSGrad,CSApply", help="entry points, run in this order (one per pass)")
     ap.add_argument("--define", action="append", default=[], help="extra dxc -D define, repeatable")
+    ap.add_argument("--group", type=int, default=16, help="output pixels per workgroup side (match the shader's GS)")
+    ap.add_argument("--pack", choices=["f32", "f4", "half"], default="f32", help="filter storage (FILT_MODE 0 / 1 / 3 of the coef and v2 shaders)")
+    ap.add_argument("--lutpack", choices=["f32", "half", "int8"], default="f32", help="table storage (LUT_MODE 0 / 1 / 2)")
     ap.add_argument("--bench", type=int, default=0, help="frames to time after the check (0 = skip)")
     a = ap.parse_args()
     sys.path.insert(0, a.chancelm)
@@ -80,13 +86,15 @@ def main() -> int:
 
     se = list(m.str_edges) + [0.0] * (4 - len(m.str_edges))
     ce = list(m.coh_edges) + [0.0] * (4 - len(m.coh_edges))
-    params = struct.pack("<8I4f4f2I2f", W, H, w, h, m.na, m.ns, m.nc, int(m.lut is not None),
-                         *se, *ce, len(m.str_edges), len(m.coh_edges), 255.0, 1.0 / 255.0)
+    lscale = pack_lut(np.asarray(m.lut if m.lut is not None else np.zeros(4), np.float32), a.lutpack)[1]
+    params = struct.pack("<8I4f4f2I2f4f", W, H, w, h, m.na, m.ns, m.nc, int(m.lut is not None),
+                         *se, *ce, len(m.str_edges), len(m.coh_edges), 255.0, 1.0 / 255.0, lscale, 0, 0, 0)
     U, S = wgpu.BufferUsage, wgpu.ShaderStage
     pbuf = dev.create_buffer_with_data(data=params, usage=U.UNIFORM)
-    filt = dev.create_buffer_with_data(data=m.filters.astype(np.float32).tobytes(), usage=U.STORAGE)
+    filt = dev.create_buffer_with_data(data=pack_filters(m.filters, a.pack), usage=U.STORAGE)
     lut = m.lut if m.lut is not None else np.zeros(4, np.float32)
-    lbuf = dev.create_buffer_with_data(data=np.asarray(lut, np.float32).tobytes(), usage=U.STORAGE)
+    lb, _ = pack_lut(lut, a.lutpack)
+    lbuf = dev.create_buffer_with_data(data=lb, usage=U.STORAGE)
     ycc = dev.create_buffer(size=H * W * 3 * 4, usage=U.STORAGE)
     jj = dev.create_buffer(size=H * W * 3 * 4, usage=U.STORAGE)
 
@@ -124,7 +132,7 @@ def main() -> int:
             cp = enc.begin_compute_pass(timestamp_writes=ts) if ts else enc.begin_compute_pass()
             cp.set_pipeline(pipes[e])
             cp.set_bind_group(0, bg)
-            cp.dispatch_workgroups((W + 15) // 16, (H + 15) // 16, 1)
+            cp.dispatch_workgroups((W + a.group - 1) // a.group, (H + a.group - 1) // a.group, 1)
             cp.end()
 
     enc = dev.create_command_encoder()
@@ -140,7 +148,14 @@ def main() -> int:
     d = np.abs(got - ref)
     print(f"size {w}x{h} -> {W}x{H}, LUT {'on' if m.lut is not None else 'off'}")
     print(f"mean abs diff {d.mean():.5f} /255, max {d.max():.3f}, pixels > 0.5: {100.0 * (d > 0.5).mean():.3f} %")
-    ok = d.mean() < 0.05
+    ok = d.mean() < (0.05 if a.pack != "half" else 0.4)  # half-packed filters: about 0.31/255 expected
+    if a.input:
+        truth_p = pathlib.Path(a.input.replace("lr", "truth"))
+        if truth_p.exists() and truth_p != pathlib.Path(a.input):
+            tr = np.load(truth_p).astype(np.float64)
+            if tr.shape == got.shape:
+                psnr = lambda x: 10 * np.log10(255.0**2 / np.mean((np.clip(x, 0, 255) - tr) ** 2))  # noqa: E731
+                print(f"PSNR vs truth: GPU {psnr(got):.4f} dB, numpy reference {psnr(ref):.4f} dB")
     print("PASS" if ok else "FAIL")
     if a.bench:
         import time
