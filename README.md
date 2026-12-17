@@ -1,5 +1,35 @@
-> **Форк / Fork.** Этот репозиторий — неофициальный форк [AURA](https://github.com/nogueiraaaabb/aura), который основан на [larp](https://github.com/larpcity/larp). Авторы оригинальных проектов указаны в [FORK.md](FORK.md).
-> This is an unofficial fork of AURA, which is based on larp. Original authors are credited in [FORK.md](FORK.md).
+# samogon
+
+Неофициальный форк [AURA](https://github.com/nogueiraaaabb/aura), который основан на [larp](https://github.com/larpcity/larp). Не связан с авторами ни одного из этих проектов и не является их официальным репозиторием.
+
+An unofficial fork of [AURA](https://github.com/nogueiraaaabb/aura), itself a fork of [larp](https://github.com/larpcity/larp). Not affiliated with the authors of either project.
+
+## Что это
+
+Слой совместимости: запускает оригинальный x86-64 exe игры Xbox Series на Windows, переводя вызовы Xbox API в Windows и Direct3D 12. AURA — сборка под NVIDIA GTX 16 и RTX (DXR 1.0, без аппаратного ray tracing) с правками освещения интерьеров, пейсинга кадров и управления памятью видеокарты. В репозитории нет файлов игры, и добавлять их нельзя.
+
+## На чём основан
+
+- **larp** — [larpcity/larp](https://github.com/larpcity/larp), GPL-3.0-or-later.
+- **AURA** — [nogueiraaaabb/aura](https://github.com/nogueiraaaabb/aura), GPL-3.0-or-later.
+- Авторы и их вклад перечислены в [FORK.md](FORK.md).
+
+## Что мы хотим сделать
+
+1. **Безопасность.** Закрыть проблемы из аудита: автоматическое повышение прав через UAC без проверки бинарника, инъекция команд в Defender-скрипте, загрузка DLL по голым именам, обходы сетевых ограничений через Media Foundation и UNC-пути.
+2. **Целостность.** Вернуть проверку SHA-256 для DLL XeSS, которую убрали при переходе на zip-пакет, и добавить манифест хешей релиза и шейдеров.
+3. **Воспроизводимость сборки.** Закрепить версию `dxc`, вести манифест компилятора и хешей, добавить CI и `SHA256SUMS` к релизам.
+4. **Документация.** Исправить расхождения с кодом: пейсинг 20 fps против 60 fps в конфиге, генерация кадров включена по умолчанию, имена файлов и версии.
+
+Производительность и новые функции откладываются до завершения пунктов 1–3.
+
+## Статус
+
+Ранний этап. Кода пока не менялось: есть только уведомления об авторстве и документ `FORK.md`. Исправления пойдут отдельными ветками и коммитами. Аудит, на котором основан план, описан в отчёте в этом же проекте (будет добавлен).
+
+---
+
+## Upstream README (AURA)
 
 # AURA
 
