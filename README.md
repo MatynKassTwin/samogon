@@ -1,3 +1,6 @@
+> **Форк / Fork.** Этот репозиторий — неофициальный форк [AURA](https://github.com/nogueiraaaabb/aura), который основан на [larp](https://github.com/larpcity/larp). Авторы оригинальных проектов указаны в [FORK.md](FORK.md).
+> This is an unofficial fork of AURA, which is based on larp. Original authors are credited in [FORK.md](FORK.md).
+
 # AURA
 
 > **(LEMBRANDO QUE ESTA BUILD FOI TESTADA E FEITA DIRETAMENTE PARA MEU PC "GTX1660 6GB, 16RAM, WIN10, DRIVER 621.57 E XEON E5 2640 V3)**
