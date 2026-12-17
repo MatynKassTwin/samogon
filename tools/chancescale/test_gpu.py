@@ -80,8 +80,8 @@ def main() -> int:
 
     se = list(m.str_edges) + [0.0] * (4 - len(m.str_edges))
     ce = list(m.coh_edges) + [0.0] * (4 - len(m.coh_edges))
-    params = struct.pack("<8I4f4f2I2f", W, H, w, h, m.na, m.ns, m.nc, int(m.lut is not None),
-                         *se, *ce, len(m.str_edges), len(m.coh_edges), 255.0, 1.0 / 255.0)
+    params = struct.pack("<8I4f4f2I2f4f", W, H, w, h, m.na, m.ns, m.nc, int(m.lut is not None),
+                         *se, *ce, len(m.str_edges), len(m.coh_edges), 255.0, 1.0 / 255.0, 0, 0, 0, 0)
     U, S = wgpu.BufferUsage, wgpu.ShaderStage
     pbuf = dev.create_buffer_with_data(data=params, usage=U.UNIFORM)
     filt = dev.create_buffer_with_data(data=m.filters.astype(np.float32).tobytes(), usage=U.STORAGE)
