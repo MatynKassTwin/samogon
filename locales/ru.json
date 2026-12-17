@@ -486,6 +486,8 @@
     "status.sharpen_nis": "NVIDIA Image Scaling поверх DLSS.",
     "status.sharpen_nis_failed": "Ошибка NVIDIA Image Scaling: {0}.",
     "status.sharpen_nis_mode": "NVIDIA Image Scaling поверх DLSS ({0}).",
+    "status.sharpen_nis_chance": "NVIDIA Image Scaling поверх ChanceScale.",
+    "status.sharpen_nis_mode_chance": "NVIDIA Image Scaling поверх ChanceScale ({0}).",
     "status.sharpen_off": "Выкл.",
     "status.sharpen_title_unsupported": "Родной апскейлер игры не поддерживает резкость.",
     "status.taken_next_start": "Применится при следующем запуске.",

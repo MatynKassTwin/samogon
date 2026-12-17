@@ -1633,11 +1633,26 @@ struct ChanceInputs {
     render: [u32; 2],
     upscale: [u32; 2],
     scale: [f32; 2],
+    /// The title's jitter of this frame, as its description has it (0x168, 0x16C), not negated.
+    jitter: [f32; 2],
     reset: bool,
 }
 
+/// Said once: the title's jitter is not zero on a ChanceScale context, though the title was told a jitter of none; frame
+/// generation is given what the description says.
+fn chance_jitter_said(jitter: [f32; 2]) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if jitter != [0.0, 0.0] && !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            jitter = format_args!("{} {}", jitter[0], jitter[1]),
+            "ChanceScale: the title's dispatch has a jitter that is not zero; frame generation is given it (said once)"
+        );
+    }
+}
+
 /// A dispatch on a ChanceScale context ([`crate::chancescale::record`]) where the title's list stands, then what
-/// follows DLSS's evaluation: the layer's sharpening and the copies for frame generation, with no jitter.
+/// follows DLSS's evaluation: the layer's sharpening and the copies for frame generation, with the jitter the title's
+/// description has (zero while the title is told one phase of none, [`chance_jitter_said`] says once when it is not).
 fn dispatch_chance(ctx: &Context, desc: *const u8, title_list: This, d: &ChanceInputs) -> u32 {
     let mut code = FFX_ERROR;
     let mut ran = false;
@@ -1656,6 +1671,7 @@ fn dispatch_chance(ctx: &Context, desc: *const u8, title_list: This, d: &ChanceI
         };
         crate::cardzones::own(list, crate::chancescale::CARD_UPSCALING);
         let hdr = ctx.flags & FFX_HDR != 0;
+        chance_jitter_said(d.jitter);
         let result = crate::chancescale::record(list, color, out, d.render, d.upscale, hdr);
         // The pass set a root signature, a heap and a pipeline of ours: the title's next draw or dispatch sets its own.
         state.after_foreign(list);
@@ -1672,7 +1688,7 @@ fn dispatch_chance(ctx: &Context, desc: *const u8, title_list: This, d: &ChanceI
                         render: d.render,
                         upscale: d.upscale,
                         vectors_scale: d.scale,
-                        jitter: [0.0, 0.0],
+                        jitter: d.jitter,
                         reset: d.reset,
                         planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                         fov: read(desc, 0x1A4),
@@ -1794,7 +1810,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     if ctx.upscaler == CHANCE {
-        let inputs = ChanceInputs { color, depth, vectors, out, render, upscale, scale, reset };
+        let raw_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+        let inputs = ChanceInputs { color, depth, vectors, out, render, upscale, scale, jitter: raw_jitter, reset };
         return dispatch_chance(ctx, desc, title_list, &inputs);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };

@@ -473,16 +473,22 @@ pub fn status() -> String {
     if let Some(why) = GIVEN_UP.get() {
         return larp_core::i18n::format("status.sharpen_nis_failed", &[why]);
     }
-    match crate::dlss::upscaler() {
+    let upscaler = crate::dlss::upscaler();
+    // The sharpener runs on DLSS's picture and on ChanceScale's: the text says which.
+    let chance = upscaler == crate::dlss::CHANCE;
+    match upscaler {
         crate::dlss::DLSS | crate::dlss::CHANCE if LAST_DLSS.load(Relaxed) != 0 => {
             let mode = if HDR.load(Relaxed) {
                 larp_core::i18n::text("status.sharpen_mode_hdr")
             } else {
                 "SDR"
             };
-            larp_core::i18n::format("status.sharpen_nis_mode", &[&mode])
+            let key = if chance { "status.sharpen_nis_mode_chance" } else { "status.sharpen_nis_mode" };
+            larp_core::i18n::format(key, &[&mode])
         }
-        crate::dlss::DLSS | crate::dlss::CHANCE => larp_core::i18n::text("status.sharpen_nis").to_owned(),
+        crate::dlss::DLSS | crate::dlss::CHANCE => {
+            larp_core::i18n::text(if chance { "status.sharpen_nis_chance" } else { "status.sharpen_nis" }).to_owned()
+        }
         crate::dlss::FSR => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
         _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }

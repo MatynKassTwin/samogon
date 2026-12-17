@@ -488,6 +488,8 @@
         "status.sharpen_nis": "NVIDIA Image Scaling na imagem do DLSS.",
         "status.sharpen_nis_failed": "Falha no NVIDIA Image Scaling: {0}.",
         "status.sharpen_nis_mode": "NVIDIA Image Scaling na imagem do DLSS ({0}).",
+        "status.sharpen_nis_chance": "NVIDIA Image Scaling na imagem do ChanceScale.",
+        "status.sharpen_nis_mode_chance": "NVIDIA Image Scaling na imagem do ChanceScale ({0}).",
         "status.sharpen_off": "Desativada.",
         "status.sharpen_title_unsupported": "O upscaler próprio do jogo não tem nitidez aplicada.",
         "status.taken_next_start": "Aplicado na próxima inicialização.",

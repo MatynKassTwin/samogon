@@ -492,6 +492,8 @@
         "status.sharpen_nis": "NVIDIA Image Scaling auf DLSS-Bild.",
         "status.sharpen_nis_failed": "NVIDIA Image Scaling fehlgeschlagen: {0}.",
         "status.sharpen_nis_mode": "NVIDIA Image Scaling auf DLSS-Bild ({0}).",
+        "status.sharpen_nis_chance": "NVIDIA Image Scaling auf ChanceScale-Bild.",
+        "status.sharpen_nis_mode_chance": "NVIDIA Image Scaling auf ChanceScale-Bild ({0}).",
         "status.sharpen_off": "Aus.",
         "status.sharpen_title_unsupported": "Der eigene Upscaler des Titels wird nicht geschärft.",
         "status.taken_next_start": "Wird beim nächsten Start übernommen.",

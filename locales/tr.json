@@ -489,6 +489,8 @@
         "status.sharpen_nis": "DLSS görüntüsünde NVIDIA Image Scaling.",
         "status.sharpen_nis_failed": "NVIDIA Image Scaling başarısız: {0}.",
         "status.sharpen_nis_mode": "DLSS görüntüsünde NVIDIA Image Scaling ({0}).",
+        "status.sharpen_nis_chance": "ChanceScale görüntüsünde NVIDIA Image Scaling.",
+        "status.sharpen_nis_mode_chance": "ChanceScale görüntüsünde NVIDIA Image Scaling ({0}).",
         "status.sharpen_off": "Kapalı.",
         "status.sharpen_title_unsupported": "Oyunun kendi ölçekleyicisi keskinleştirilmez.",
         "status.taken_next_start": "Sonraki başlatmada uygulanır.",

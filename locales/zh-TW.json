@@ -491,6 +491,8 @@
         "status.sharpen_nis": "在 DLSS 畫面上啟用 NVIDIA Image Scaling。",
         "status.sharpen_nis_failed": "NVIDIA Image Scaling 失敗：{0}。",
         "status.sharpen_nis_mode": "在 DLSS 畫面上啟用 NVIDIA Image Scaling（{0}）。",
+        "status.sharpen_nis_chance": "在 ChanceScale 畫面上啟用 NVIDIA Image Scaling。",
+        "status.sharpen_nis_mode_chance": "在 ChanceScale 畫面上啟用 NVIDIA Image Scaling（{0}）。",
         "status.sharpen_off": "已關閉。",
         "status.sharpen_title_unsupported": "遊戲內建超分不支援銳化。",
         "status.taken_next_start": "將在下次啟動時生效。",
