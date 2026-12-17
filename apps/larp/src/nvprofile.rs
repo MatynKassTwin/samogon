@@ -378,9 +378,14 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
         match drs.profile_of(exe)? {
             Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
             Some((handle, name)) => {
+                // Keep what the other profile had, so `--remove` can put it back.
+                if !saved_profile_noted(&name) {
+                    save_old_heap(&name, drs.heap(handle)?)?;
+                }
                 drs.set_heap(handle, bytes)?;
                 println!(
-                    "{exe}: is in the profile \"{name}\"; the shader heap is set there (remove will not undo that one)"
+                    "{exe}: is in the profile \"{name}\"; the shader heap is set there (its old value is kept in {} and `--remove` puts it back)",
+                    state_path().display()
                 );
             }
             None => {
@@ -391,29 +396,147 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     }
     drs.save()?;
     println!(
-        "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
+        "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` deletes the profile \"{PROFILE}\" and restores the heap of any other profile it changed."
     );
     Ok(())
 }
 
 pub fn remove() -> Result<()> {
     let drs = Drs::open()?;
+    let mut changed = false;
     match drs.find_profile(PROFILE)? {
         Some(handle) => {
             drs.delete_profile(handle)?;
-            drs.save()?;
-            println!(
-                "removed the profile \"{PROFILE}\"; the driver's own settings apply again"
-            );
+            changed = true;
+            println!("removed the profile \"{PROFILE}\"");
         }
-        None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
+        None => println!("there is no profile \"{PROFILE}\": nothing to remove there"),
     }
+    let saved = load_saved();
+    for entry in saved {
+        match drs.find_profile(&entry.profile)? {
+            Some(handle) => {
+                // The driver's API used here has no "unset": a heap that was not set is put back as its 512 MiB default.
+                let old = entry.heap.unwrap_or(DEFAULT_HEAP);
+                drs.set_heap(handle, old)?;
+                changed = true;
+                println!("restored the shader heap of the profile \"{}\" to {}", entry.profile, describe(Some(old)));
+            }
+            None => println!("the profile \"{}\" is gone: its saved heap is dropped", entry.profile),
+        }
+    }
+    if changed {
+        drs.save()?;
+    }
+    forget_saved();
     Ok(())
+}
+
+/// The shader heap the driver uses when a profile sets none.
+const DEFAULT_HEAP: u32 = 512 << 20;
+
+/// A foreign profile's shader heap before `install` changed it (`None`: it set none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Saved {
+    profile: String,
+    heap: Option<u32>,
+}
+
+/// `<heap bytes or "unset">\t<profile name>` a line.
+fn render_saved(entries: &[Saved]) -> String {
+    entries
+        .iter()
+        .map(|e| format!("{}\t{}\n", e.heap.map_or_else(|| "unset".to_owned(), |h| h.to_string()), e.profile))
+        .collect()
+}
+
+fn parse_saved(text: &str) -> Vec<Saved> {
+    text.lines()
+        .filter_map(|line| {
+            let (heap, profile) = line.split_once('\t')?;
+            let heap = if heap == "unset" { None } else { Some(heap.parse().ok()?) };
+            (!profile.is_empty()).then(|| Saved { profile: profile.to_owned(), heap })
+        })
+        .collect()
+}
+
+/// `entries` with `new` added, unless that profile is noted already (the first
+/// note is the original value; a later one would be our own).
+fn with_saved(mut entries: Vec<Saved>, new: Saved) -> Vec<Saved> {
+    if !entries.iter().any(|e| e.profile == new.profile) {
+        entries.push(new);
+    }
+    entries
+}
+
+fn state_file_in(data: &std::path::Path) -> std::path::PathBuf {
+    data.join("nv-profile-restore.txt")
+}
+
+/// The small state file, in the data folder (`LARP_DATA_DIR`, else `data` beside `bin\`, else beside the exe).
+fn state_path() -> std::path::PathBuf {
+    if let Ok(d) = std::env::var("LARP_DATA_DIR")
+        && !d.trim().is_empty()
+    {
+        return state_file_in(std::path::Path::new(d.trim()));
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let bin = exe.parent().unwrap_or(std::path::Path::new("."));
+    let root = if bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) { bin.parent().unwrap_or(bin) } else { bin };
+    state_file_in(&root.join("data"))
+}
+
+fn load_saved() -> Vec<Saved> {
+    std::fs::read_to_string(state_path()).map(|t| parse_saved(&t)).unwrap_or_default()
+}
+
+fn saved_profile_noted(profile: &str) -> bool {
+    load_saved().iter().any(|e| e.profile == profile)
+}
+
+/// Notes `profile`'s `heap` before it is changed; fails (so nothing is changed) when it cannot be kept.
+fn save_old_heap(profile: &str, heap: Option<u32>) -> Result<()> {
+    if profile.contains(['\n', '\r']) {
+        bail!("the profile name \"{}\" cannot be noted for a restore; its heap is left as it is", profile.escape_debug());
+    }
+    let path = state_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("{}: cannot make the folder", dir.display()))?;
+    }
+    let all = with_saved(load_saved(), Saved { profile: profile.to_owned(), heap });
+    std::fs::write(&path, render_saved(&all)).with_context(|| format!("{}: cannot keep the old heap, so the profile \"{profile}\" is left as it is", path.display()))
+}
+
+fn forget_saved() {
+    let _ = std::fs::remove_file(state_path());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_heaps_round_trip_and_keep_the_first_note() {
+        let a = Saved { profile: "Base Profile".into(), heap: Some(DEFAULT_HEAP) };
+        let b = Saved { profile: "Other\u{e9} x".into(), heap: None };
+        let text = render_saved(&[a.clone(), b.clone()]);
+        assert_eq!(parse_saved(&text), vec![a.clone(), b.clone()]);
+        let again = with_saved(vec![a.clone()], Saved { profile: "Base Profile".into(), heap: Some(1 << 30) });
+        assert_eq!(again, vec![a]);
+        assert_eq!(parse_saved("junk\nabc\tp\n\tnone\n"), vec![]);
+    }
+
+    #[test]
+    fn the_state_file_is_written_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("larp-nvstate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = state_file_in(&dir);
+        let all = with_saved(vec![], Saved { profile: "P".into(), heap: Some(7) });
+        std::fs::write(&path, render_saved(&all)).unwrap();
+        assert_eq!(parse_saved(&std::fs::read_to_string(&path).unwrap()), all);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_refused_write_asks_for_an_administrator_prompt() {
