@@ -9,6 +9,14 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+# Программа сама считает координаты в пикселях, без растягивания Windows (иначе при 125/150% окно выходит за экран)
+Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class SamogonDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+'@
+[void][SamogonDpi]::SetProcessDPIAware()
 
 # ============================================================================
 # ВСЕ ТЕКСТЫ / ALL TEXT (меняйте здесь, интерфейс читает отсюда)
@@ -29,7 +37,7 @@ $S = @{
     ModeQual     = 'Качество'
     ModeQualDesc = 'Самая красивая картинка, FPS ниже.'
     ModeMax      = 'Максимум FPS'
-    ModeMaxDesc  = 'Самая плавная картинка, картинка проще.'
+    ModeMaxDesc  = 'Самый высокий FPS, картинка чуть проще.'
     AdvShow      = 'Расширенные настройки  ▼'
     AdvHide      = 'Расширенные настройки  ▲'
     LblFps       = 'Целевой FPS'
@@ -41,6 +49,7 @@ $S = @{
     ScaleLabels  = @('Нативный (1.0, самый тяжёлый)', '0.77 (ультра качество)', '0.67 (качество)', '0.58 (баланс)', '0.5 (производительность, по умолчанию)')
     UpLabels     = @('Выключен', 'FSR', 'ChanceScale (нужна модель)')
     FgLabels     = @('Выключена', 'Генератор AURA (MVFG)', 'XeSS (нужны файлы в bin\xess)')
+    FpsLabels    = @('30 FPS', '40 FPS', '60 FPS')
     RunBtn       = 'Запустить'
     Starting     = 'Запускаю игру... Первый запуск может долго перегонять шейдеры.'
     Compiling    = 'Перегонка шейдеров... {0}%'
@@ -51,14 +60,17 @@ $S = @{
     DiagBtn      = 'Собрать отчёт'
     LogsBtn      = 'Открыть логи'
     HelpBtn      = 'Справка'
+    HelpTitle    = 'Как пользоваться Самогоном'
+    HelpText     = "1. Нажмите «Выбрать...» и укажите exe-файл игры. Программа запомнит его.`r`n2. Выберите режим. «Сбалансировано» рекомендуется. «Качество» даёт самую красивую картинку, FPS ниже. «Максимум FPS» даёт самый плавный ход, картинка чуть проще.`r`n3. Нажмите «Запустить». Первый запуск долго перегоняет шейдеры, это нормально.`r`n`r`nЕсли игра закрылась с ошибкой, нажмите «Собрать отчёт» и отправьте архив автору.`r`n«Исправить NVIDIA» нужно один раз и только на видеокарте NVIDIA. Программа попросит права администратора.`r`n«Открыть логи» показывает папку с журналами."
     FixBtn       = 'Исправить NVIDIA (администратор)'
     FixConfirm   = 'Программа попросит права администратора и поднимет лимит памяти шейдеров NVIDIA до 1024 МБ (один раз). Продолжить?'
     FixFail      = 'Не удалось запустить исправление: {0}. Щёлкните правой кнопкой по fix-nvidia-crash-ADMIN.cmd и выберите «Запуск от имени администратора».'
+    FixMissing   = 'Скрипт исправления (fix-nvidia-crash-ADMIN.cmd) не найден в пакете. Возьмите пакет с новой версией.'
+    MissingFiles = 'В пакете не хватает файлов: {0}. Распакуйте пакет целиком и запустите Samogon.cmd снова.'
     DiagMissing  = 'Скрипт отчёта (aura-diag.ps1) не найден в пакете. Возьмите пакет с новой версией.'
     DiagWait     = 'Собираю отчёт в отдельном окне...'
     DiagDone     = 'Отчёт готов: открыта папка с архивом.'
     DiagNoZip    = 'Отчёт собран, но архив не найден. Откройте папку logs.'
-    HelpMissing  = 'README.txt не найден в пакете.'
     MissingAura  = 'Не найден aura.exe в папке bin. Распакуйте пакет целиком и запустите Samogon.cmd снова.'
     HeapWarn     = 'Драйвер NVIDIA: память для шейдеров 512 МБ, из-за этого возможен вылет 0x887A0005. Нажмите «Исправить NVIDIA (администратор)» один раз.'
     MemWarn      = 'Память: ОЗУ + файл подкачки = {0} ГБ, а нужно 32 ГБ или больше (40 рекомендуется). Увеличьте файл подкачки: Система > Дополнительные параметры > Память.'
@@ -103,7 +115,6 @@ $iniFile    = Join-Path $here 'options.ini'
 $auraExe    = Join-Path $bin 'aura.exe'
 $diagScript = Join-Path $bin 'aura-diag.ps1'
 $fixCmd     = Join-Path $here 'fix-nvidia-crash-ADMIN.cmd'
-$readmeFile = Join-Path $here 'README.txt'
 
 # Варианты для списков (значение и подпись стоят в одном порядке)
 $FpsValues   = @('30', '40', '60')
@@ -121,6 +132,9 @@ $Presets = @{
 $script:Proc = $null
 $script:GamePid = 0
 $script:DiagProc = $null
+$script:DiagStart = [datetime]::MinValue
+$script:Applying = $false
+$script:SyncingRadio = $false
 $script:Busy = $false
 $script:AdvOpen = $false
 $script:Phase = 0.0
@@ -175,7 +189,8 @@ function Get-ExpectedExeName {
 function Read-SavedGame {
     $res = @{ Folder = ''; Exe = '' }
     if (Test-Path -LiteralPath $gameFile) {
-        $lines = @(Get-Content -LiteralPath $gameFile | Where-Object { $_.Trim() -ne '' })
+        # файл пишется в UTF-8 без BOM, читаем тем же кодированием (иначе кириллица ломается)
+        $lines = @([IO.File]::ReadAllLines($gameFile, [Text.Encoding]::UTF8) | Where-Object { $_.Trim() -ne '' })
         if ($lines.Count -ge 1) { $res.Folder = $lines[0].Trim() }
         if ($lines.Count -ge 2) { $res.Exe = $lines[1].Trim() }
     }
@@ -201,10 +216,15 @@ function Get-StreamBudget {
 }
 
 function Test-ShaderHeap {
+    # проверка не должна зависнуть окно: ждём не больше 5 секунд
+    $tmp = [IO.Path]::GetTempFileName()
     try {
-        $out = (& $auraExe nv-profile 2>$null | Out-String)
+        $p = Start-Process -FilePath $auraExe -ArgumentList 'nv-profile' -NoNewWindow -PassThru -RedirectStandardOutput $tmp
+        if (-not $p.WaitForExit(5000)) { try { $p.Kill() } catch { }; return $null }
+        $out = [IO.File]::ReadAllText($tmp)
         if ($out -match 'aura\.exe: in no profile|aura\.exe: [^\r\n]*512 MiB') { return $S.HeapWarn }
     } catch { Write-LauncherLog ('heap check: ' + $_.Exception.Message) }
+    finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     return $null
 }
 
@@ -280,12 +300,18 @@ function New-LaunchPlan([string]$gameExe, [hashtable]$c) {
     $e['LARP_ALLOW_NO_RT'] = '1'
     $e['LARP_SHADER_REPLACE'] = Join-Path $bin 'shader-replace-softrt'
 
+    # Пути не вписываем в строку команды: cmd раскрывает %ИМЯ% внутри пути (например, в папке игры).
+    # Вместо этого путь лежит в переменной окружения, а в строке стоит ссылка %SAMOGON_...%:
+    # cmd подставляет значение один раз и не раскрывает его повторно.
+    $e['SAMOGON_GAME'] = $gameExe
+    $e['SAMOGON_AURA'] = $auraExe
+    $e['SAMOGON_PLAYLOG'] = $playLog
     # Команда та же, что у пакета: aura.exe run <exe> --execute --console series-s ... -- -skipToIIS
     $budget = Get-StreamBudget
-    $argList = @('run', ('"' + $gameExe + '"'), '--execute', '--console', 'series-s')
+    $argList = @('run', '"%SAMOGON_GAME%"', '--execute', '--console', 'series-s')
     if ($budget -ne 'default') { $argList += @('--stream-budget', $budget) }
     $argList += @('--', '-skipToIIS')
-    $line = '"' + $auraExe + '" ' + ($argList -join ' ') + ' > "' + $playLog + '" 2>&1'
+    $line = '"%SAMOGON_AURA%" ' + ($argList -join ' ') + ' > "%SAMOGON_PLAYLOG%" 2>&1'
     return @{ Env = $e; Line = $line; Game = $gameExe }
 }
 
@@ -578,6 +604,26 @@ function Set-BusyState([bool]$on) {
     $script:Busy = $on
     Set-RunEnabled ((-not $on) -and $script:PackageOk -and (Test-ExeFile (Get-ExePath)))
     $ui.Pick.Enabled = (-not $on)
+    # во время работы игры настройки не меняем: игра уже получила свои значения
+    $ui.File.ReadOnly = $on
+    foreach ($ctl in @($ui.RBal, $ui.RQual, $ui.RMax, $ui.Adv, $ui.Fps, $ui.Scale, $ui.Up, $ui.Fg, $ui.Rt)) { $ctl.Enabled = (-not $on) }
+}
+
+function Sync-PresetRadio {
+    # радио-кнопка режима горит, только если значения совпадают с пресетом; иначе «свой набор»
+    if ($script:SyncingRadio -or $script:Applying) { return }
+    $c = Get-Choices
+    $match = ''
+    foreach ($n in @('balanced', 'quality', 'max')) {
+        $p = $Presets[$n]
+        if ($p.Fps -eq $c.Fps -and $p.Scale -eq $c.Scale -and $p.Upscaler -eq $c.Upscaler -and $p.FrameGen -eq $c.FrameGen -and ([bool]$p.SoftRt -eq [bool]$c.SoftRt)) { $match = $n; break }
+    }
+    $script:SyncingRadio = $true
+    try {
+        $ui.RBal.Checked = ($match -eq 'balanced')
+        $ui.RQual.Checked = ($match -eq 'quality')
+        $ui.RMax.Checked = ($match -eq 'max')
+    } finally { $script:SyncingRadio = $false }
 }
 
 function Update-Warnings {
@@ -595,12 +641,14 @@ function Update-Warnings {
     $ui.Warn.Text = ($msgs -join ' ')
     $ui.Warn.ForeColor = $cWarn
     Set-RunEnabled ($okFile -and (-not $script:Busy) -and $script:PackageOk)
+    Sync-PresetRadio
 }
 
 function Set-Preset([string]$name) {
     $p = $Presets[$name]
     $c = @{ Fps = $p.Fps; Scale = $p.Scale; Upscaler = $p.Upscaler; FrameGen = $p.FrameGen; SoftRt = $p.SoftRt }
-    Set-Choices $c
+    $script:Applying = $true
+    try { Set-Choices $c } finally { $script:Applying = $false }
     Update-Warnings
 }
 
@@ -724,7 +772,8 @@ function Update-Progress {
     }
     if ($script:DiagProc -and $script:DiagProc.HasExited) {
         $script:DiagProc = $null
-        $zip = Get-ChildItem -Path $here, $logsDir -Filter '*.zip' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        # берём только архивы, созданные после запуска отчёта (старый архив не должен выдаваться за новый)
+        $zip = Get-ChildItem -Path $here, $logsDir -Filter '*.zip' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $script:DiagStart } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if ($zip) {
             Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"' + $zip.FullName + '"')
             Set-Status $S.DiagDone 'ok'
@@ -738,6 +787,7 @@ function Update-Progress {
 function Invoke-Diag {
     if (-not (Test-Path -LiteralPath $diagScript)) { Set-Status $S.DiagMissing 'warn'; return }
     try {
+        $script:DiagStart = Get-Date
         $script:DiagProc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $diagScript + '"'), '-PackageRoot', ('"' + $here + '"')) -PassThru
         $ui.Diag.Enabled = $false
         Set-Status $S.DiagWait 'info'
@@ -747,7 +797,7 @@ function Invoke-Diag {
 function Invoke-Fix {
     $ans = [Windows.Forms.MessageBox]::Show($S.FixConfirm, $S.Title, [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Question)
     if ($ans -ne [Windows.Forms.DialogResult]::Yes) { return }
-    if (-not (Test-Path -LiteralPath $fixCmd)) { Set-Status ($S.FixFail -f ($S.NotExe)) 'err'; return }
+    if (-not (Test-Path -LiteralPath $fixCmd)) { Set-Status $S.FixMissing 'err'; return }
     try {
         Start-Process -FilePath $fixCmd -Verb RunAs
         Write-LauncherLog 'fix nvidia: started (elevated)'
@@ -898,7 +948,7 @@ function New-MainForm {
     for ($i = 0; $i -lt 4; $i++) {
         $ui.AdvPanel.Controls.Add((New-Lbl $rowLbl[$i] 18 ($rowY[$i] + 4) 170 24 $fBody $cCream))
     }
-    $ui.Fps = New-Combo @('30 FPS', '40 FPS', '60 FPS') 200 $rowY[0] 180
+    $ui.Fps = New-Combo ([string[]]$S.FpsLabels) 200 $rowY[0] 180
     $ui.Scale = New-Combo ([string[]]$S.ScaleLabels) 200 $rowY[1] 380
     $ui.Up = New-Combo ([string[]]$S.UpLabels) 200 $rowY[2] 380
     $ui.Fg = New-Combo ([string[]]$S.FgLabels) 200 $rowY[3] 380
@@ -972,10 +1022,7 @@ function New-MainForm {
         Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $logsDir + '"')
     })
     $ui.Help = New-Btn $S.HelpBtn 360 0 110 34 10
-    $ui.Help.Add_Click({
-        if (Test-Path -LiteralPath $readmeFile) { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $readmeFile + '"') }
-        else { Set-Status $S.HelpMissing 'warn' }
-    })
+    $ui.Help.Add_Click({ Show-Message $S.HelpText $S.HelpTitle 'info' })
     $ui.Fix = New-Btn $S.FixBtn 480 0 290 34 10
     $ui.Fix.Add_Click({ Invoke-Fix })
     foreach ($b in @($ui.Diag, $ui.Logs, $ui.Help, $ui.Fix)) { Add-Lower $form $b 128 }
@@ -995,8 +1042,11 @@ function New-MainForm {
     $ui.AnimTimer.Add_Tick({
         $script:Phase += 0.06
         if ($script:Phase -gt 1000) { $script:Phase = 0.0 }
-        Update-Still
-        $ui.Progress.Invalidate()
+        # анимация только во время работы: в покое не перерисовываем и не занимаем процессор
+        if ($script:Busy) {
+            Update-Still
+            $ui.Progress.Invalidate()
+        }
     })
     $ui.AnimTimer.Start()
 
@@ -1021,9 +1071,16 @@ try {
     $form = New-MainForm
     Update-Layout
 
+    # проверяем все файлы пакета сразу, а не при нажатии кнопки
+    $missing = @()
+    foreach ($req in @(@($diagScript, 'aura-diag.ps1'), @((Join-Path $bin 'launch-aura.ps1'), 'launch-aura.ps1'), @($fixCmd, 'fix-nvidia-crash-ADMIN.cmd'))) {
+        if (-not (Test-Path -LiteralPath $req[0])) { $missing += $req[1] }
+    }
     if (-not $script:PackageOk) {
         Set-Status $S.MissingAura 'err'
         Set-RunEnabled $false
+    } elseif ($missing.Count -gt 0) {
+        Set-Status ($S.MissingFiles -f ($missing -join ', ')) 'warn'
     }
 
     $saved = Read-SavedGame
