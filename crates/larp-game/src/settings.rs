@@ -311,7 +311,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH) or ChanceScale (the layer's own counted upscaler: chancescale.csm in a chancescale folder beside larp.exe, or LARP_CHANCESCALE_PATH; only for render scales 0.667, 0.58 and 0.5, FSR answers at the others), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH) or ChanceScale (the layer's own counted upscaler: chancescale_fast.csfr, or chancescale.csm for LARP_CHANCESCALE_QUALITY=high, in a chancescale folder beside larp.exe, or LARP_CHANCESCALE_PATH; only for render scales 0.667, 0.58 and 0.5, FSR answers at the others), in place of the title's own, which renders at two thirds of the output size (off).",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("chancescale", 4.0)],
         when: When::Reset,

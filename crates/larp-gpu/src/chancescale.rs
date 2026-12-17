@@ -1,10 +1,16 @@
 //! ChanceScale: a counted spatial upscaler (no neural network) as a fourth answer to the title's FidelityFX upscaler
-//! ([`crate::dlss::CHANCE`]). The shader is `shaders/chancescale/chancescale_ratio.hlsl` (three compute passes; see its
-//! README), the model a flat file ([`Model`]) made by `tools/chancescale/export_model.py` from a ChanceLM model trained
-//! on mixed ratios.
+//! ([`crate::dlss::CHANCE`]). Two paths, two model kinds, told apart by the file's first four bytes:
 //!
-//! The model's file: where it is looked for ([`locate`]), and its reading ([`parse`]), which trusts nothing in the
-//! file: the header is checked against what the shader can index before any count is used to size anything.
+//! * FAST, the default: `shaders/chancescale/chancescale_fast_ratio.hlsl`, ONE compute dispatch (3x3 patch, 72 buckets,
+//!   no working buffers), the model a CSFR file ([`FastModel`], `tools/chancescale/export_fast_ratio.py`, default name
+//!   `chancescale_fast.csfr`). About 0.4 ms at 1280x720 output on a GTX 1660.
+//! * HIGH, the quality option (`LARP_CHANCESCALE_QUALITY=high`): `shaders/chancescale/chancescale_ratio.hlsl`, three
+//!   compute passes (7x7 patch, see its README), the model a CHSC file ([`Model`], `tools/chancescale/export_model.py`,
+//!   default name `chancescale.csm`). About 1.5 ms there.
+//!
+//! The model's file: where it is looked for ([`locate`]), and its reading ([`parse`], [`parse_fast`], [`load`]), which
+//! trusts nothing in the file: the header is checked against what the shader can index before any count is used to
+//! size anything.
 //!
 //! The pass ([`record`]) is recorded where the title's upscaler dispatch stands, into the title's output, with a root
 //! signature, pipelines and a heap of our own (as [`crate::sharpen`] and [`crate::mvfg`] do); the shader is compiled by
@@ -14,8 +20,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The model file's name, in the `chancescale` folder beside `larp.exe` or in the folder `LARP_CHANCESCALE_PATH` names.
+/// The HIGH (three passes, CHSC) model file's name, in the `chancescale` folder beside `larp.exe` or in the folder
+/// `LARP_CHANCESCALE_PATH` names.
 pub const FILE_NAME: &str = "chancescale.csm";
+/// The FAST (one pass, CSFR) model file's name, in the same places; looked for first unless the quality is high.
+pub const FAST_FILE_NAME: &str = "chancescale_fast.csfr";
 
 /// The file's first four bytes.
 const MAGIC: [u8; 4] = *b"CHSC";
@@ -26,7 +35,20 @@ const VERSION_HASHED: u32 = 2;
 const HEADER: usize = 4 + 4 + 8 * 4 + 2 * 4 * 4 + 2 * 4;
 const HASH: usize = 32;
 
-/// The largest file read: the shipped model is about 6.4 MB, the largest the limits below allow about 20.
+/// The FAST file's first four bytes. Its layout: as the CHSC one up to the edge lists, then the trained ratio range
+/// (two f32), the table's word count and the pattern table's float count; versions as above.
+const FAST_MAGIC: [u8; 4] = *b"CSFR";
+const FAST_HEADER: usize = 4 + 4 + 8 * 4 + 2 * 4 * 4 + 2 * 4 + 2 * 4;
+/// The FAST shader's 3x3 patch, and the most buckets its constant buffer `Tab` holds (`NB_MAX` in the shader):
+/// 72 buckets * 4 phases * 2 uint4 = 576 uint4 = 9216 bytes, in a constant buffer view's 64 KiB.
+const FAST_PATCH: u32 = 3;
+const FAST_BUCKETS: u32 = 72;
+/// The constant buffer's words and bytes.
+const TAB_WORDS: usize = (FAST_BUCKETS * PHASES * 8) as usize;
+const TAB_BYTES: u64 = TAB_WORDS as u64 * 4;
+const _: () = assert!(TAB_BYTES == 9216 && TAB_BYTES.is_multiple_of(256) && TAB_BYTES <= 65536);
+
+/// The largest file read: the models are about 6.3 to 6.4 MB, the largest the limits below allow about 20.
 const MAX_FILE: u64 = 32 << 20;
 /// What the shader supports: scale 2, a 7x7 patch (`Filters[b * 49 + ..]`), the pattern table's key of eight neighbours
 /// in five classes each, four phases a key.
@@ -39,7 +61,7 @@ const MOST_BUCKETS: u32 = 16;
 /// The shader's `StrEdges` and `CohEdges` are `float4`.
 const MOST_EDGES: u32 = 4;
 
-/// A model, as the shader takes it: the constants (`Params`) and the two buffers (`Filters`, `Lut`).
+/// A HIGH model, as the shader takes it: the constants (`Params`) and the two buffers (`Filters`, `Lut`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
     pub angles: u32,
@@ -55,6 +77,109 @@ pub struct Model {
     pub lut: Vec<f32>,
     /// The file had a BLAKE3 hash and it matched.
     pub verified: bool,
+}
+
+/// A FAST model (CSFR file), as the shader takes it: the constants (`Params`), the half filter table (the constant
+/// buffer `Tab`) and the pattern table (`Lut`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FastModel {
+    pub angles: u32,
+    pub strengths: u32,
+    pub coherences: u32,
+    pub strength_edges: [f32; 4],
+    pub coherence_edges: [f32; 4],
+    pub strength_edge_count: u32,
+    pub coherence_edge_count: u32,
+    /// The ratios the model was trained on (low, high); informational, the engine's own range is [`MIN_RATIO`] to
+    /// [`MAX_RATIO`].
+    pub ratio_range: [f32; 2],
+    /// `buckets * 4 * 8` words: for each bucket and phase eight words, nine taps as IEEE halves two to a word (low
+    /// first), the rest zero. Uploaded padded to [`TAB_WORDS`].
+    pub table: Vec<u32>,
+    /// The pattern table's correction, `LUT_KEYS * 4` floats; empty without one.
+    pub lut: Vec<f32>,
+    /// The file had a BLAKE3 hash and it matched.
+    pub verified: bool,
+}
+
+/// What was read from a model file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Loaded {
+    Fast(FastModel),
+    High(Model),
+}
+
+/// What the constants need of a model of either kind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Shape {
+    angles: u32,
+    strengths: u32,
+    coherences: u32,
+    strength_edges: [f32; 4],
+    coherence_edges: [f32; 4],
+    strength_edge_count: u32,
+    coherence_edge_count: u32,
+    has_lut: bool,
+}
+
+impl Model {
+    fn shape(&self) -> Shape {
+        Shape {
+            angles: self.angles,
+            strengths: self.strengths,
+            coherences: self.coherences,
+            strength_edges: self.strength_edges,
+            coherence_edges: self.coherence_edges,
+            strength_edge_count: self.strength_edge_count,
+            coherence_edge_count: self.coherence_edge_count,
+            has_lut: !self.lut.is_empty(),
+        }
+    }
+}
+
+impl FastModel {
+    fn shape(&self) -> Shape {
+        Shape {
+            angles: self.angles,
+            strengths: self.strengths,
+            coherences: self.coherences,
+            strength_edges: self.strength_edges,
+            coherence_edges: self.coherence_edges,
+            strength_edge_count: self.strength_edge_count,
+            coherence_edge_count: self.coherence_edge_count,
+            has_lut: !self.lut.is_empty(),
+        }
+    }
+}
+
+impl Loaded {
+    fn shape(&self) -> Shape {
+        match self {
+            Loaded::Fast(m) => m.shape(),
+            Loaded::High(m) => m.shape(),
+        }
+    }
+
+    fn verified(&self) -> bool {
+        match self {
+            Loaded::Fast(m) => m.verified,
+            Loaded::High(m) => m.verified,
+        }
+    }
+
+    fn filters_len(&self) -> usize {
+        match self {
+            Loaded::Fast(_) => 0,
+            Loaded::High(m) => m.filters.len(),
+        }
+    }
+
+    fn lut_len(&self) -> usize {
+        match self {
+            Loaded::Fast(m) => m.lut.len(),
+            Loaded::High(m) => m.lut.len(),
+        }
+    }
 }
 
 /// Why a file is not a model the shader can run.
@@ -80,7 +205,7 @@ impl std::fmt::Display for ModelError {
         match self {
             ModelError::TooLarge(n) => write!(f, "larger than {MAX_FILE} bytes ({n})"),
             ModelError::TooShort(n) => write!(f, "{n} bytes are no header"),
-            ModelError::BadMagic => f.write_str("not a ChanceScale model (the first four bytes are not CHSC)"),
+            ModelError::BadMagic => f.write_str("not a ChanceScale model (the first four bytes are not CHSC or CSFR)"),
             ModelError::BadVersion(v) => write!(f, "version {v} is not one of 1, 2"),
             ModelError::Unsupported(what, v) => write!(f, "{what} {v} is not one the shader runs"),
             ModelError::BadCount(what, v) => write!(f, "{what} {v} is out of range"),
@@ -108,13 +233,18 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
     bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
-/// A model from a file's bytes (`tools/chancescale/export_model.py` says the layout). Everything in the header is
-/// checked, and the file's length against what it says, before the floats are copied out.
-pub fn parse(bytes: &[u8]) -> Result<Model, ModelError> {
-    if bytes.len() < HEADER {
+/// The part of a header the two kinds share (bytes 0 to 72: magic, version, the eight counts, the two edge lists),
+/// checked against what the shader can index, with the patch size the kind runs.
+struct Common {
+    version: u32,
+    shape: Shape,
+}
+
+fn common_header(bytes: &[u8], magic: [u8; 4], patch_wanted: u32, most_buckets: u32) -> Result<Common, ModelError> {
+    if bytes.len() < 72 {
         return Err(ModelError::TooShort(bytes.len()));
     }
-    if bytes[..4] != MAGIC {
+    if bytes[..4] != magic {
         return Err(ModelError::BadMagic);
     }
     let version = u32_at(bytes, 4);
@@ -127,7 +257,7 @@ pub fn parse(bytes: &[u8]) -> Result<Model, ModelError> {
     if scale != SCALE {
         return Err(ModelError::Unsupported("scale", scale));
     }
-    if patch != PATCH {
+    if patch != patch_wanted {
         return Err(ModelError::Unsupported("patch", patch));
     }
     if !(1..=MOST_ANGLES).contains(&angles) {
@@ -138,6 +268,10 @@ pub fn parse(bytes: &[u8]) -> Result<Model, ModelError> {
     }
     if !(1..=MOST_BUCKETS).contains(&coherences) {
         return Err(ModelError::BadCount("coherences", coherences));
+    }
+    // At most 64 * 16 * 16: no overflow.
+    if angles * strengths * coherences > most_buckets {
+        return Err(ModelError::BadCount("buckets", angles * strengths * coherences));
     }
     // The shader's bucket is the number of edges below the value: it needs a bucket for each count up to the last.
     if strength_edge_count > MOST_EDGES || strength_edge_count >= strengths {
@@ -154,18 +288,26 @@ pub fn parse(bytes: &[u8]) -> Result<Model, ModelError> {
     if strength_edges.iter().chain(&coherence_edges).any(|e| !e.is_finite()) {
         return Err(ModelError::NotFinite("edges"));
     }
-    let (filter_floats, lut_floats) = (u64::from(u32_at(bytes, 72)), u64::from(u32_at(bytes, 76)));
-    // At most 64 * 16 * 16 * 4 * 49 floats: no overflow in u64.
-    let want_filters = u64::from(angles) * u64::from(strengths) * u64::from(coherences) * u64::from(PHASES) * u64::from(PATCH * PATCH);
-    if filter_floats != want_filters {
-        return Err(ModelError::BadCount("filter floats", filter_floats as u32));
-    }
-    let want_lut = if has_lut == 1 { LUT_KEYS * u64::from(PHASES) } else { 0 };
-    if lut_floats != want_lut {
-        return Err(ModelError::BadCount("lut floats", lut_floats as u32));
-    }
+    Ok(Common {
+        version,
+        shape: Shape {
+            angles,
+            strengths,
+            coherences,
+            strength_edges,
+            coherence_edges,
+            strength_edge_count,
+            coherence_edge_count,
+            has_lut: has_lut == 1,
+        },
+    })
+}
+
+/// The file's length against what its counts need (`payload` bytes after the header, `header` long), and its BLAKE3
+/// trailer if it has one. Returns whether a hash was there and matched.
+fn check_length_and_hash(bytes: &[u8], version: u32, header: usize, payload: u64) -> Result<bool, ModelError> {
     let tail = if version == VERSION_HASHED { HASH as u64 } else { 0 };
-    let expected = HEADER as u64 + 4 * (filter_floats + lut_floats) + tail;
+    let expected = header as u64 + payload + tail;
     if bytes.len() as u64 != expected {
         return Err(ModelError::SizeMismatch { expected, actual: bytes.len() as u64 });
     }
@@ -178,6 +320,28 @@ pub fn parse(bytes: &[u8]) -> Result<Model, ModelError> {
             return Err(ModelError::BadHash);
         }
     }
+    Ok(verified)
+}
+
+/// A HIGH model from a file's bytes (`tools/chancescale/export_model.py` says the layout). Everything in the header is
+/// checked, and the file's length against what it says, before the floats are copied out.
+pub fn parse(bytes: &[u8]) -> Result<Model, ModelError> {
+    if bytes.len() < HEADER {
+        return Err(ModelError::TooShort(bytes.len()));
+    }
+    let Common { version, shape } = common_header(bytes, MAGIC, PATCH, u32::MAX)?;
+    let (filter_floats, lut_floats) = (u64::from(u32_at(bytes, 72)), u64::from(u32_at(bytes, 76)));
+    // At most 64 * 16 * 16 * 4 * 49 floats: no overflow in u64.
+    let want_filters =
+        u64::from(shape.angles) * u64::from(shape.strengths) * u64::from(shape.coherences) * u64::from(PHASES) * u64::from(PATCH * PATCH);
+    if filter_floats != want_filters {
+        return Err(ModelError::BadCount("filter floats", filter_floats as u32));
+    }
+    let want_lut = if shape.has_lut { LUT_KEYS * u64::from(PHASES) } else { 0 };
+    if lut_floats != want_lut {
+        return Err(ModelError::BadCount("lut floats", lut_floats as u32));
+    }
+    let verified = check_length_and_hash(bytes, version, HEADER, 4 * (filter_floats + lut_floats))?;
     let filters_end = HEADER + 4 * filter_floats as usize;
     let filters = floats(&bytes[HEADER..filters_end]);
     let lut = floats(&bytes[filters_end..filters_end + 4 * lut_floats as usize]);
@@ -188,17 +352,87 @@ pub fn parse(bytes: &[u8]) -> Result<Model, ModelError> {
         return Err(ModelError::NotFinite("pattern table"));
     }
     Ok(Model {
-        angles,
-        strengths,
-        coherences,
-        strength_edges,
-        coherence_edges,
-        strength_edge_count,
-        coherence_edge_count,
+        angles: shape.angles,
+        strengths: shape.strengths,
+        coherences: shape.coherences,
+        strength_edges: shape.strength_edges,
+        coherence_edges: shape.coherence_edges,
+        strength_edge_count: shape.strength_edge_count,
+        coherence_edge_count: shape.coherence_edge_count,
         filters,
         lut,
         verified,
     })
+}
+
+/// Whether an IEEE half (its bits) is finite.
+fn half_is_finite(h: u16) -> bool {
+    h & 0x7c00 != 0x7c00
+}
+
+/// A FAST model from a CSFR file's bytes (`tools/chancescale/export_fast_ratio.py` says the layout), checked as
+/// [`parse`] checks a CHSC one: the header against what the shader indexes (at most [`FAST_BUCKETS`] buckets: the
+/// constant buffer holds no more), the length exactly, the hash if there is one, every value finite.
+pub fn parse_fast(bytes: &[u8]) -> Result<FastModel, ModelError> {
+    if bytes.len() < FAST_HEADER {
+        return Err(ModelError::TooShort(bytes.len()));
+    }
+    let Common { version, shape } = common_header(bytes, FAST_MAGIC, FAST_PATCH, FAST_BUCKETS)?;
+    let range = [f32_at(bytes, 72), f32_at(bytes, 76)];
+    if !range[0].is_finite() || !range[1].is_finite() {
+        return Err(ModelError::NotFinite("ratio range"));
+    }
+    if !(range[0] > 0.0 && range[0] < range[1] && range[1] <= 16.0) {
+        return Err(ModelError::BadCount("ratio range", range[0].to_bits()));
+    }
+    let (table_words, lut_floats) = (u64::from(u32_at(bytes, 80)), u64::from(u32_at(bytes, 84)));
+    let buckets = u64::from(shape.angles) * u64::from(shape.strengths) * u64::from(shape.coherences);
+    // At most 72 * 4 * 8 words.
+    let want_table = buckets * u64::from(PHASES) * 8;
+    if table_words != want_table {
+        return Err(ModelError::BadCount("table words", table_words as u32));
+    }
+    let want_lut = if shape.has_lut { LUT_KEYS * u64::from(PHASES) } else { 0 };
+    if lut_floats != want_lut {
+        return Err(ModelError::BadCount("lut floats", lut_floats as u32));
+    }
+    let verified = check_length_and_hash(bytes, version, FAST_HEADER, 4 * (table_words + lut_floats))?;
+    let table_end = FAST_HEADER + 4 * table_words as usize;
+    let table: Vec<u32> = bytes[FAST_HEADER..table_end].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let lut = floats(&bytes[table_end..table_end + 4 * lut_floats as usize]);
+    // The nine taps of each (bucket, phase), as halves: the first nine of its sixteen.
+    let taps_finite = table.chunks_exact(8).all(|row| {
+        (0..9).all(|k| half_is_finite(if k % 2 == 0 { (row[k / 2] & 0xffff) as u16 } else { (row[k / 2] >> 16) as u16 }))
+    });
+    if !taps_finite {
+        return Err(ModelError::NotFinite("filter table"));
+    }
+    if lut.iter().any(|v| !v.is_finite()) {
+        return Err(ModelError::NotFinite("pattern table"));
+    }
+    Ok(FastModel {
+        angles: shape.angles,
+        strengths: shape.strengths,
+        coherences: shape.coherences,
+        strength_edges: shape.strength_edges,
+        coherence_edges: shape.coherence_edges,
+        strength_edge_count: shape.strength_edge_count,
+        coherence_edge_count: shape.coherence_edge_count,
+        ratio_range: range,
+        table,
+        lut,
+        verified,
+    })
+}
+
+/// A model of either kind from a file's bytes, told by its magic.
+pub fn parse_any(bytes: &[u8]) -> Result<Loaded, ModelError> {
+    match bytes.get(..4) {
+        None => Err(ModelError::TooShort(bytes.len())),
+        Some(m) if m == FAST_MAGIC => parse_fast(bytes).map(Loaded::Fast),
+        Some(m) if m == MAGIC => parse(bytes).map(Loaded::High),
+        Some(_) => Err(ModelError::BadMagic),
+    }
 }
 
 /// All of `reader`, up to `max` bytes; more is an error, not a truncation.
@@ -211,55 +445,81 @@ fn read_capped(reader: impl Read, max: u64) -> Result<Vec<u8>, ModelError> {
     Ok(bytes)
 }
 
-/// Where the model is: `LARP_CHANCESCALE_PATH` (the file, or the folder it is in), else `chancescale\` beside
-/// `larp.exe`.
-pub fn locate(variable: Option<&str>, exe_dir: Option<&Path>) -> Result<PathBuf, String> {
+/// Whether the environment asks for the quality path: `LARP_CHANCESCALE_QUALITY=high` (any case; `3pass` and `quality`
+/// are taken too). Anything else (or nothing) is the fast path.
+fn quality_high(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some(v) if ["high", "quality", "3pass"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+}
+
+/// The files the model may be in, best first: `LARP_CHANCESCALE_PATH` (a file, taken as it is whatever its kind; or a
+/// folder), else `chancescale\` beside `larp.exe`; in a folder, the FAST file's name then the HIGH file's (the other way
+/// round when `high`).
+pub fn locate(variable: Option<&str>, exe_dir: Option<&Path>, high: bool) -> Result<Vec<PathBuf>, String> {
+    let names = if high { [FILE_NAME, FAST_FILE_NAME] } else { [FAST_FILE_NAME, FILE_NAME] };
+    let in_folder = |dir: &Path| names.iter().map(|n| dir.join(n)).collect();
     match variable.map(str::trim).filter(|p| !p.is_empty()) {
         Some(path) => {
             let path = PathBuf::from(path);
-            Ok(if path.is_dir() { path.join(FILE_NAME) } else { path })
+            Ok(if path.is_dir() { in_folder(&path) } else { vec![path] })
         }
-        None => exe_dir.map(|d| d.join("chancescale").join(FILE_NAME)).ok_or_else(|| "the executable's folder is not known".to_owned()),
+        None => exe_dir.map(|d| in_folder(&d.join("chancescale"))).ok_or_else(|| "the executable's folder is not known".to_owned()),
     }
 }
 
-/// Reads the model at `path`.
-pub fn load(path: &Path) -> Result<Model, ModelError> {
+/// Reads the model at `path`, of either kind.
+pub fn load(path: &Path) -> Result<Loaded, ModelError> {
     let file = std::fs::File::open(path).map_err(|e| ModelError::Io(format!("{} ({e})", path.display())))?;
     let size = file.metadata().map_err(|e| ModelError::Io(e.to_string()))?.len();
     if size > MAX_FILE {
         return Err(ModelError::TooLarge(size));
     }
-    parse(&read_capped(file, MAX_FILE)?)
+    parse_any(&read_capped(file, MAX_FILE)?)
 }
 
 /// The model of this run and where it came from, or why there is none; read once.
-static MODEL: OnceLock<Result<(Model, PathBuf), String>> = OnceLock::new();
+static MODEL: OnceLock<Result<(Loaded, PathBuf), String>> = OnceLock::new();
 
-fn read_model() -> Result<(Model, PathBuf), String> {
+fn read_model() -> Result<(Loaded, PathBuf), String> {
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    let path = locate(std::env::var("LARP_CHANCESCALE_PATH").ok().as_deref(), exe_dir.as_deref())?;
-    if !path.is_file() {
-        return Err(format!(
-            "no model at {} (LARP_CHANCESCALE_PATH names it or its folder; else {FILE_NAME} in a chancescale folder beside larp.exe)",
-            path.display()
-        ));
+    let high = quality_high(std::env::var("LARP_CHANCESCALE_QUALITY").ok().as_deref());
+    let candidates = locate(std::env::var("LARP_CHANCESCALE_PATH").ok().as_deref(), exe_dir.as_deref(), high)?;
+    let mut tried = Vec::new();
+    for path in &candidates {
+        if !path.is_file() {
+            tried.push(format!("no file at {}", path.display()));
+            continue;
+        }
+        match load(path) {
+            Ok(model) => {
+                if !tried.is_empty() {
+                    tracing::warn!("ChanceScale: using {} ({})", path.display(), tried.join("; "));
+                }
+                return Ok((model, path.clone()));
+            }
+            Err(e) => tried.push(format!("{}: {e}", path.display())),
+        }
     }
-    match load(&path) {
-        Ok(model) => Ok((model, path)),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+    Err(format!(
+        "no model ({}; LARP_CHANCESCALE_PATH names a file or its folder; else {FAST_FILE_NAME} or {FILE_NAME} in a chancescale folder beside larp.exe)",
+        tried.join("; ")
+    ))
 }
 
 /// The model of this run (read at the first call), or why there is none.
-pub(crate) fn model() -> Result<&'static Model, &'static str> {
+pub(crate) fn model() -> Result<&'static Loaded, &'static str> {
     MODEL.get_or_init(read_model).as_ref().map(|(m, _)| m).map_err(String::as_str)
 }
 
-// The pass. `shaders/chancescale/chancescale_ratio.hlsl`: CSBase (cubic upscale of the input in YCbCr), CSGrad (gradient
-// products of its luma), CSApply (structure-tensor hash, the 7x7 filter, the pattern table's correction), each over the
-// whole output with 16x16 groups. The working buffers are as large as the output (3 floats a pixel each); the model's
-// two tables are uploaded once, on the first list that records the pass.
+// The pass. HIGH, `shaders/chancescale/chancescale_ratio.hlsl`: CSBase (cubic upscale of the input in YCbCr), CSGrad
+// (gradient products of its luma), CSApply (structure-tensor hash, the 7x7 filter, the pattern table's correction), each
+// over the whole output with 16x16 groups. The working buffers are as large as the output (3 floats a pixel each); the
+// model's two tables are uploaded once, on the first list that records the pass.
+// FAST, `shaders/chancescale/chancescale_fast_ratio.hlsl`: CSFR, one dispatch over the output with 16x16 groups, no
+// working buffers. Its filter table is the constant buffer `Tab` (b1, 9216 bytes): a ROOT constant buffer view over a
+// default-heap buffer of ours, filled once with the tables. Root constants cannot hold it (the signature is limited to
+// 64 DWORDs and the 24 of `Params` are in it already, as are 2 for the view and 1 for the descriptor table); a
+// descriptor table could, but a root view needs no heap slot and no copy per dispatch, and the 9216 bytes
+// (36 * 256) fit the 64 KiB a constant buffer view may span. The pattern table stays a structured buffer (t2).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -270,15 +530,20 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use crate::host::{HostList, transition};
 
 const SOURCE: &str = include_str!("../../../shaders/chancescale/chancescale_ratio.hlsl");
-/// The three passes of the model, then the plain stretch ([`BLIT`]) that stands in for them where they cannot run.
-const ENTRIES: [windows::core::PCSTR; 4] = [
-    windows::core::s!("CSBase"),
-    windows::core::s!("CSGrad"),
-    windows::core::s!("CSApply"),
-    windows::core::s!("CSBlit"),
+const FAST_SOURCE: &str = include_str!("../../../shaders/chancescale/chancescale_fast_ratio.hlsl");
+/// A pass: the shader's text and the entry in it.
+type Pass = (&'static str, windows::core::PCSTR);
+/// HIGH: the three passes of the model, then the plain stretch (the last, [`Shared::blit`]) that stands in for them
+/// where they cannot run.
+const HIGH_PASSES: [Pass; 4] = [
+    (SOURCE, windows::core::s!("CSBase")),
+    (SOURCE, windows::core::s!("CSGrad")),
+    (SOURCE, windows::core::s!("CSApply")),
+    (SOURCE, windows::core::s!("CSBlit")),
 ];
-/// The index of the plain stretch in [`ENTRIES`] (and in `Shared::pipelines`).
-const BLIT: usize = 3;
+/// FAST: the one pass, then the same plain stretch (its `Params` and registers are the fast shader's, so one root
+/// signature serves both).
+const FAST_PASSES: [Pass; 2] = [(FAST_SOURCE, windows::core::s!("CSFR")), (SOURCE, windows::core::s!("CSBlit"))];
 /// `numthreads` of all the entries.
 const GROUP: u32 = 16;
 
@@ -375,7 +640,7 @@ fn input_mode(read: DXGI_FORMAT, hdr: bool) -> u32 {
     mode
 }
 
-/// The shader's `Params` (a `cbuffer`, 96 bytes), as root constants.
+/// The shader's `Params` (a `cbuffer`, 96 bytes), as root constants; the same in both shaders.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Params {
@@ -399,14 +664,14 @@ struct Params {
 const CONSTANTS: u32 = (size_of::<Params>() / 4) as u32;
 const _: () = assert!(size_of::<Params>() == 96);
 
-fn params(model: &Model, render: [u32; 2], upscale: [u32; 2], in_mode: u32) -> Params {
+fn params(model: &Shape, render: [u32; 2], upscale: [u32; 2], in_mode: u32) -> Params {
     Params {
         out_size: upscale,
         in_size: render,
         angles: model.angles,
         strengths: model.strengths,
         coherences: model.coherences,
-        use_lut: u32::from(!model.lut.is_empty()),
+        use_lut: u32::from(model.has_lut),
         strength_edges: model.strength_edges,
         coherence_edges: model.coherence_edges,
         strength_edge_count: model.strength_edge_count,
@@ -444,16 +709,29 @@ pub(crate) fn ready() -> bool {
 /// Reads the model (the line to print: what and where) or says why there is none.
 pub fn prepare() -> Result<String, String> {
     let (m, path) = MODEL.get_or_init(read_model).as_ref().map_err(Clone::clone)?;
-    Ok(format!(
-        "ChanceScale: {} ({}x{}x{} buckets, {} filter floats, {} table floats, {}); runs at ratios {MIN_RATIO} to {MAX_RATIO}",
-        path.display(),
-        m.angles,
-        m.strengths,
-        m.coherences,
-        m.filters.len(),
-        m.lut.len(),
-        if m.verified { "BLAKE3 verified" } else { "no hash in the file" },
-    ))
+    let hash = if m.verified() { "BLAKE3 verified" } else { "no hash in the file" };
+    Ok(match m {
+        Loaded::Fast(m) => format!(
+            "ChanceScale FAST (1 pass): {} ({}x{}x{} buckets, {} table words, {} pattern table floats, trained at ratios {} to {}, {hash}); runs at ratios {MIN_RATIO} to {MAX_RATIO}",
+            path.display(),
+            m.angles,
+            m.strengths,
+            m.coherences,
+            m.table.len(),
+            m.lut.len(),
+            m.ratio_range[0],
+            m.ratio_range[1],
+        ),
+        Loaded::High(m) => format!(
+            "ChanceScale HIGH (3 passes): {} ({}x{}x{} buckets, {} filter floats, {} table floats, {hash}); runs at ratios {MIN_RATIO} to {MAX_RATIO}",
+            path.display(),
+            m.angles,
+            m.strengths,
+            m.coherences,
+            m.filters.len(),
+            m.lut.len(),
+        ),
+    })
 }
 
 /// Views of one pass in our heap, in the root signature's table: t0 the input, t1 the filters, t2 the pattern table,
@@ -467,6 +745,8 @@ const SLOTS: u32 = 64;
 struct Shared {
     root: ID3D12RootSignature,
     pipelines: Vec<ID3D12PipelineState>,
+    /// The index of the plain stretch in `pipelines`: the last.
+    blit: usize,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -474,9 +754,11 @@ struct Shared {
     next: AtomicU32,
 }
 
-/// The model's two tables on the card: StructuredBuffer<float>.
+/// The model's tables on the card. HIGH: `filters`, StructuredBuffer<float>. FAST: `tab`, the constant buffer of
+/// [`TAB_BYTES`] (the model's table padded with zeros). Both: `lut`, StructuredBuffer<float>.
 struct Tables {
-    filters: ID3D12Resource,
+    filters: Option<ID3D12Resource>,
+    tab: Option<ID3D12Resource>,
     lut: Option<ID3D12Resource>,
     upload: Mutex<Staging>,
 }
@@ -561,8 +843,8 @@ fn buffer(bytes: u64, state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURCE_FLAGS,
 }
 
 impl Shared {
-    /// The root signature, the heap and the pipelines of the three passes on `device`.
-    fn new(device: &ID3D12Device) -> Result<Shared, String> {
+    /// The root signature, the heap and the pipelines of `passes` on `device`.
+    fn new(device: &ID3D12Device, passes: &[Pass]) -> Result<Shared, String> {
         let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: 3,
@@ -573,6 +855,8 @@ impl Shared {
         let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, SRVS)];
         let params = [
             crate::host::root_param_constants(0, CONSTANTS),
+            // The FAST shader's `Tab` (b1) as a root constant buffer view: 2 DWORDs. (Never set by the HIGH passes.)
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 1),
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -613,10 +897,10 @@ impl Shared {
             (root, views)
         };
         let started = std::time::Instant::now();
-        let mut pipelines = Vec::with_capacity(ENTRIES.len());
-        for entry in ENTRIES {
+        let mut pipelines = Vec::with_capacity(passes.len());
+        for &(source, entry) in passes {
             let name = unsafe { entry.to_string() }.unwrap_or_default();
-            let code = crate::host::compile(SOURCE, entry, windows::core::s!("cs_5_1"))
+            let code = crate::host::compile(source, entry, windows::core::s!("cs_5_1"))
                 .map_err(|e| format!("its pass {name} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
             let pso = unsafe {
@@ -629,7 +913,7 @@ impl Shared {
             .map_err(|e| format!("its pass {name}'s pipeline ({e})"))?;
             pipelines.push(pso);
         }
-        tracing::info!(ms = started.elapsed().as_millis() as u64, "ChanceScale: {} passes compiled (cs_5_1)", ENTRIES.len());
+        tracing::info!(ms = started.elapsed().as_millis() as u64, "ChanceScale: {} passes compiled (cs_5_1)", passes.len());
         // SAFETY: plain queries of a live heap and device.
         Ok(unsafe {
             Shared {
@@ -638,6 +922,7 @@ impl Shared {
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 root,
+                blit: pipelines.len() - 1,
                 pipelines,
                 next: AtomicU32::new(0),
             }
@@ -646,19 +931,25 @@ impl Shared {
 }
 
 impl Gpu {
-    fn new(device: &ID3D12Device, model: &Model) -> Result<Gpu, String> {
-        let shared = Shared::new(device)?;
+    fn new(device: &ID3D12Device, model: &Loaded) -> Result<Gpu, String> {
+        let shared = Shared::new(device, if matches!(model, Loaded::Fast(_)) { &FAST_PASSES } else { &HIGH_PASSES })?;
         let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let none = D3D12_RESOURCE_FLAG_NONE;
-        let filters = buffer(model.filters.len() as u64 * 4, copy_dest, none, "the filters")?;
-        let lut = if model.lut.is_empty() { None } else { Some(buffer(model.lut.len() as u64 * 4, copy_dest, none, "the pattern table")?) };
-        Ok(Gpu { shared, tables: Tables { filters, lut, upload: Mutex::new(Staging { state: Upload::Idle, sent: None }) }, work: Mutex::new(None) })
+        let (filters, tab) = match model {
+            Loaded::High(m) => (Some(buffer(m.filters.len() as u64 * 4, copy_dest, none, "the filters")?), None),
+            Loaded::Fast(_) => (None, Some(buffer(TAB_BYTES, copy_dest, none, "the filter table")?)),
+        };
+        let lut = match model.lut_len() {
+            0 => None,
+            n => Some(buffer(n as u64 * 4, copy_dest, none, "the pattern table")?),
+        };
+        Ok(Gpu { shared, tables: Tables { filters, tab, lut, upload: Mutex::new(Staging { state: Upload::Idle, sent: None }) }, work: Mutex::new(None) })
     }
 
     /// Whether the tables are on the card. The first call sends their copy on a list of ours and returns false; the
     /// calls after it look at the fence, and return true once it has passed (so nothing is lost if the title discards
     /// the list its dispatch was recorded on: the copy does not depend on any list of the title's).
-    fn tables_ready(&self, model: &Model) -> Result<bool, String> {
+    fn tables_ready(&self, model: &Loaded) -> Result<bool, String> {
         let mut up = self.tables.upload.lock().unwrap_or_else(|e| e.into_inner());
         match up.state {
             Upload::Done => return Ok(true),
@@ -694,18 +985,37 @@ impl Gpu {
         };
         let mut moved = Vec::new();
         let mut staging = Vec::new();
-        let tables = [(Some(&self.tables.filters), &model.filters), (self.tables.lut.as_ref(), &model.lut)];
-        for (to, data) in tables {
+        // The table's words as a constant buffer need the whole buffer: padded with zeros to its size.
+        let padded: Vec<u32> = match model {
+            Loaded::Fast(m) => {
+                let mut words = m.table.clone();
+                words.resize(TAB_WORDS, 0);
+                words
+            }
+            Loaded::High(_) => Vec::new(),
+        };
+        let (filter_floats, lut_floats): (&[f32], &[f32]) = match model {
+            Loaded::High(m) => (&m.filters, &m.lut),
+            Loaded::Fast(m) => (&[], &m.lut),
+        };
+        let shader_read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let constant_read = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+        let tables = [
+            (self.tables.filters.as_ref(), bytes_of(filter_floats), shader_read),
+            (self.tables.tab.as_ref(), bytes_of(&padded), constant_read),
+            (self.tables.lut.as_ref(), bytes_of(lut_floats), shader_read),
+        ];
+        for (to, data, after) in tables {
             let Some(to) = to else { continue };
-            let bytes = data.len() * 4;
+            let bytes = data.len();
             let (from, at) = host
                 .upload_buffer(crate::hostmem::Pool::Sharpen, bytes as u64)
                 .ok_or("no upload memory for the tables")?;
-            // SAFETY: an upload buffer of `bytes` bytes, mapped; the floats are plain data.
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), at, bytes) };
+            // SAFETY: an upload buffer of `bytes` bytes, mapped; the data is plain bytes.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at, bytes) };
             // SAFETY: an open list, our buffer and the staging buffer, which `Sent` holds until the fence passes.
             unsafe { list.CopyBufferRegion(to, 0, &from, 0, bytes as u64) };
-            moved.push(transition(to, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            moved.push(transition(to, D3D12_RESOURCE_STATE_COPY_DEST, after));
             staging.push(from);
         }
         // SAFETY: an open list; the barriers name our buffers; closed before it is sent.
@@ -715,8 +1025,8 @@ impl Gpu {
         }
         host.run_own(&list, &fence, 1).map_err(|e| format!("the tables' copy was not sent ({e})"))?;
         tracing::info!(
-            filters = model.filters.len(),
-            table = model.lut.len(),
+            filters = filter_floats.len() + padded.len(),
+            table = lut_floats.len(),
             "ChanceScale: the model's tables sent to the card on a list of our own; the plain stretch answers until it has run"
         );
         up.state = Upload::Sent(1);
@@ -749,7 +1059,13 @@ impl Gpu {
     }
 }
 
-fn gpu(device: &ID3D12Device, model: &Model) -> Result<&'static Gpu, String> {
+/// A slice of plain numbers as bytes.
+fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
+    // SAFETY: `T` is f32 or u32 here: no padding, every byte initialised, no invalid bit patterns for u8.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) }
+}
+
+fn gpu(device: &ID3D12Device, model: &Loaded) -> Result<&'static Gpu, String> {
     static GPU: OnceLock<Result<Gpu, String>> = OnceLock::new();
     GPU.get_or_init(|| Gpu::new(device, model).inspect_err(|why| give_up(why.clone()))).as_ref().map_err(Clone::clone)
 }
@@ -782,7 +1098,7 @@ fn stretched(why: &str) {
 /// Dispatches that got the plain stretch ([`stretched`]).
 static STRETCHED: AtomicU64 = AtomicU64::new(0);
 
-/// Records the three passes into `list`: `color` (the title's input, `render` of it in use) upscaled to the `upscale`-sized
+/// Records the model's passes (one for FAST, three for HIGH) into `list`: `color` (the title's input, `render` of it in use) upscaled to the `upscale`-sized
 /// `output`, which stands in the layout of unordered access ([`crate::dlss::output_resource`]). Err: why nothing was
 /// recorded (the output keeps what it had); what cannot mend itself has given the pass up ([`give_up`]) as well.
 pub(crate) fn record(
@@ -840,9 +1156,10 @@ pub(crate) fn record(
     } else {
         None
     };
-    let work = match stretch {
-        Some(_) => None,
-        None => Some(gpu.work(upscale).inspect_err(|why| give_up(why.clone()))?),
+    // Only the HIGH passes use working buffers.
+    let work = match (&stretch, model) {
+        (None, Loaded::High(_)) => Some(gpu.work(upscale).inspect_err(|why| give_up(why.clone()))?),
+        _ => None,
     };
     if let Some(why) = &stretch {
         stretched(why);
@@ -859,6 +1176,7 @@ pub(crate) fn record(
             output_format = odesc.Format.0,
             input_mode = if mode == 1 { "linear" } else { "display-referred" },
             stretch_only = stretch.is_some(),
+            path = if matches!(model, Loaded::Fast(_)) { "fast (one pass)" } else { "high (three passes)" },
             "ChanceScale: pass recorded for these sizes"
         );
         if hdr {
@@ -872,7 +1190,7 @@ pub(crate) fn record(
         }
     }
 
-    let constants = params(model, render, upscale, mode);
+    let constants = params(&model.shape(), render, upscale, mode);
     let shared = &gpu.shared;
     let slot = shared.next.fetch_add(1, Relaxed) % SLOTS * SLOT;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
@@ -916,9 +1234,7 @@ pub(crate) fn record(
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
     let elements = upscale[0] * upscale[1] * 3;
-    // Without a pattern table the shader reads none; the slot still holds a valid view.
-    let lut = gpu.tables.lut.as_ref().unwrap_or(&gpu.tables.filters);
-    let lut_len = if model.lut.is_empty() { model.filters.len() } else { model.lut.len() };
+    let full = stretch.is_none();
     let all_uav = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -932,38 +1248,53 @@ pub(crate) fn record(
     // our heap, root signature and pipelines, live as long as the process; constants of the root signature's count.
     unsafe {
         device.CreateShaderResourceView(color, Some(&read), cpu(0));
-        if let Some(work) = &work {
-            device.CreateShaderResourceView(&gpu.tables.filters, Some(&structured(model.filters.len())), cpu(1));
-            device.CreateShaderResourceView(lut, Some(&structured(lut_len)), cpu(2));
-            device.CreateUnorderedAccessView(&work.base, None::<&ID3D12Resource>, Some(&floats(elements)), cpu(3));
-            device.CreateUnorderedAccessView(&work.products, None::<&ID3D12Resource>, Some(&floats(elements)), cpu(4));
-        } else {
-            // The stretch reads only the input and writes only the output: null views for the rest.
-            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&structured(1)), cpu(1));
-            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&structured(1)), cpu(2));
-            device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&floats(1)), cpu(3));
-            device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&floats(1)), cpu(4));
+        // The table of views: t0 the input, t1 the HIGH filters, t2 the pattern table, u0 and u1 the HIGH working
+        // buffers, u2 the output. What a pass does not read gets a null view.
+        let null = None::<&ID3D12Resource>;
+        let filters = gpu.tables.filters.as_ref().filter(|_| full);
+        let lut = gpu.tables.lut.as_ref().filter(|_| full);
+        match filters {
+            Some(f) => device.CreateShaderResourceView(f, Some(&structured(model.filters_len())), cpu(1)),
+            None => device.CreateShaderResourceView(null, Some(&structured(1)), cpu(1)),
+        }
+        match lut {
+            Some(l) => device.CreateShaderResourceView(l, Some(&structured(model.lut_len())), cpu(2)),
+            None => device.CreateShaderResourceView(null, Some(&structured(1)), cpu(2)),
+        }
+        match &work {
+            Some(work) => {
+                device.CreateUnorderedAccessView(&work.base, None::<&ID3D12Resource>, Some(&floats(elements)), cpu(3));
+                device.CreateUnorderedAccessView(&work.products, None::<&ID3D12Resource>, Some(&floats(elements)), cpu(4));
+            }
+            None => {
+                device.CreateUnorderedAccessView(null, None::<&ID3D12Resource>, Some(&floats(1)), cpu(3));
+                device.CreateUnorderedAccessView(null, None::<&ID3D12Resource>, Some(&floats(1)), cpu(4));
+            }
         }
         device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&store), cpu(5));
         l.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         l.SetComputeRootSignature(&shared.root);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
-        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+        if let Some(tab) = gpu.tables.tab.as_ref().filter(|_| full) {
+            l.SetComputeRootConstantBufferView(1, tab.GetGPUVirtualAddress());
+        }
+        l.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
         // (The last frame's reads of the working buffers are done before this frame writes them.)
         l.ResourceBarrier(std::slice::from_ref(&all_uav));
-        let passes = if work.is_some() { &shared.pipelines[..BLIT] } else { &shared.pipelines[BLIT..] };
+        let passes = if full { &shared.pipelines[..shared.blit] } else { &shared.pipelines[shared.blit..] };
         for pipeline in passes {
             l.SetPipelineState(pipeline);
             l.Dispatch(upscale[0].div_ceil(GROUP), upscale[1].div_ceil(GROUP), 1);
             l.ResourceBarrier(std::slice::from_ref(&all_uav));
         }
     }
-    if let Some(work) = &work {
-        list.keep(&work.base);
-        list.keep(&work.products);
-        list.keep(&gpu.tables.filters);
-        if let Some(lut) = &gpu.tables.lut {
-            list.keep(lut);
+    if full {
+        if let Some(work) = &work {
+            list.keep(&work.base);
+            list.keep(&work.products);
+        }
+        for table in [&gpu.tables.filters, &gpu.tables.tab, &gpu.tables.lut].into_iter().flatten() {
+            list.keep(table);
         }
     }
     PASSES.fetch_add(1, Relaxed);
@@ -1149,13 +1480,17 @@ mod tests {
     #[test]
     fn the_model_is_found_by_the_variable_or_beside_the_executable() {
         let exe = Path::new("C:/game");
-        assert_eq!(locate(None, Some(exe)).unwrap(), exe.join("chancescale").join(FILE_NAME));
-        assert_eq!(locate(Some("  "), Some(exe)).unwrap(), exe.join("chancescale").join(FILE_NAME));
-        assert_eq!(locate(Some("X:/no/such/model.csm"), Some(exe)).unwrap(), PathBuf::from("X:/no/such/model.csm"));
-        // An existing folder gets the file's name.
+        let folder = exe.join("chancescale");
+        let fast_first = vec![folder.join(FAST_FILE_NAME), folder.join(FILE_NAME)];
+        assert_eq!(locate(None, Some(exe), false).unwrap(), fast_first);
+        assert_eq!(locate(Some("  "), Some(exe), false).unwrap(), fast_first);
+        // The quality choice puts the three-pass model's name first.
+        assert_eq!(locate(None, Some(exe), true).unwrap(), vec![folder.join(FILE_NAME), folder.join(FAST_FILE_NAME)]);
+        assert_eq!(locate(Some("X:/no/such/model.csm"), Some(exe), false).unwrap(), vec![PathBuf::from("X:/no/such/model.csm")]);
+        // An existing folder gets the files' names.
         let dir = std::env::temp_dir();
-        assert_eq!(locate(Some(dir.to_str().unwrap()), None).unwrap(), dir.join(FILE_NAME));
-        assert!(locate(None, None).is_err());
+        assert_eq!(locate(Some(dir.to_str().unwrap()), None, false).unwrap(), vec![dir.join(FAST_FILE_NAME), dir.join(FILE_NAME)]);
+        assert!(locate(None, None, false).is_err());
     }
 
     #[test]
@@ -1164,13 +1499,224 @@ mod tests {
         std::fs::write(&path, bytes(2, [2, 3, 3], false)).unwrap();
         let loaded = load(&path);
         std::fs::remove_file(&path).unwrap();
-        let m = loaded.unwrap();
+        let Loaded::High(m) = loaded.unwrap() else { panic!("a CHSC file is a HIGH model") };
         assert_eq!((m.angles, m.filters.len(), m.verified), (2, 2 * 9 * 4 * 49, true));
         assert!(matches!(load(&path), Err(ModelError::Io(_))));
     }
 
     fn model() -> Model {
         parse(&bytes(2, [1, 3, 3], true)).unwrap()
+    }
+
+    // ---- the CSFR (FAST) file
+
+    /// A CSFR file's bytes with `angles` x `strengths` x `coherences` buckets (3 x 3 x 3 edges as in the shipped
+    /// model's 8 x 3 x 3), the pattern table or not, as version `version`.
+    fn fast_bytes(version: u32, [angles, strengths, coherences]: [u32; 3], lut: bool) -> Vec<u8> {
+        let words = angles * strengths * coherences * PHASES * 8;
+        let lut_floats = if lut { LUT_KEYS as u32 * PHASES } else { 0 };
+        let mut out = Vec::new();
+        out.extend_from_slice(&FAST_MAGIC);
+        for v in [version, SCALE, FAST_PATCH, angles, strengths, coherences, 2, 2, u32::from(lut)] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for e in [1.25f32, 4.5, 0.0, 0.0, 0.25, 0.5, 0.0, 0.0, 1.3, 2.7] {
+            out.extend_from_slice(&e.to_le_bytes());
+        }
+        out.extend_from_slice(&words.to_le_bytes());
+        out.extend_from_slice(&lut_floats.to_le_bytes());
+        for i in 0..words {
+            // Two small finite halves a word (0x3c00 is 1.0).
+            out.extend_from_slice(&(0x3c00_0000u32 | (i & 0x3ff)).to_le_bytes());
+        }
+        for i in 0..lut_floats {
+            out.extend_from_slice(&(i as f32 * 0.001).to_le_bytes());
+        }
+        if version == VERSION_HASHED {
+            let hash = blake3::hash(&out);
+            out.extend_from_slice(hash.as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn a_plain_fast_model_parses() {
+        let b = fast_bytes(1, [8, 3, 3], false);
+        assert_eq!(b.len(), FAST_HEADER + 72 * 32 * 4);
+        let m = parse_fast(&b).unwrap();
+        assert_eq!((m.angles, m.strengths, m.coherences), (8, 3, 3));
+        assert_eq!(m.table.len(), 72 * 32);
+        assert_eq!(m.table[5], 0x3c00_0005);
+        assert!(m.lut.is_empty() && !m.verified);
+        assert_eq!(m.ratio_range, [1.3, 2.7]);
+        assert_eq!(m.strength_edges, [1.25, 4.5, 0.0, 0.0]);
+        assert_eq!(parse_any(&b), Ok(Loaded::Fast(m)));
+    }
+
+    #[test]
+    fn a_hashed_fast_model_with_a_pattern_table_parses_and_is_verified() {
+        let m = parse_fast(&fast_bytes(2, [8, 3, 3], true)).unwrap();
+        assert_eq!(m.lut.len(), 1_562_500);
+        assert!(m.verified);
+        assert_eq!(m.lut[1], 0.001);
+        // A flipped byte in the body, and in the hash.
+        for at in [FAST_HEADER + 10, usize::MAX] {
+            let mut b = fast_bytes(2, [8, 3, 3], false);
+            let at = at.min(b.len() - 1);
+            b[at] ^= 1;
+            assert_eq!(parse_fast(&b), Err(ModelError::BadHash));
+        }
+    }
+
+    #[test]
+    fn every_truncation_of_a_fast_model_is_refused() {
+        for version in [1, 2] {
+            let b = fast_bytes(version, [2, 3, 3], false);
+            for len in 0..b.len() {
+                assert!(parse_fast(&b[..len]).is_err(), "version {version}, {len} of {} bytes", b.len());
+                assert!(parse_any(&b[..len]).is_err(), "version {version}, {len} of {} bytes (any)", b.len());
+            }
+        }
+        let mut b = fast_bytes(1, [2, 3, 3], false);
+        b.push(0);
+        assert!(matches!(parse_fast(&b), Err(ModelError::SizeMismatch { .. })));
+    }
+
+    #[test]
+    fn fast_counts_the_shader_cannot_index_are_refused() {
+        // Field offsets: scale 8, patch 12, angles 16, strengths 20, coherences 24, edge counts 28 and 32, has_lut 36,
+        // table words 80, pattern floats 84.
+        let cases: [(usize, u32); 18] = [
+            (8, 3),
+            (8, 1),
+            (12, 7), // the HIGH patch is not this shader's
+            (12, 5),
+            (16, 0),
+            (16, 65),
+            (16, 9), // 9 x 3 x 3 = 81 buckets: more than the constant buffer holds
+            (20, 0),
+            (20, 17),
+            (24, 0),
+            (28, 5),
+            (28, 3),
+            (32, 3),
+            (36, 2),
+            (80, 0),
+            (80, u32::MAX),
+            (84, 4),
+            (84, u32::MAX),
+        ];
+        for (at, value) in cases {
+            let mut b = fast_bytes(1, [8, 3, 3], false);
+            set(&mut b, at, value);
+            assert!(parse_fast(&b).is_err(), "field at {at} = {value}");
+        }
+        // Counts at the limits of the header, a file of the header only: a size error, not an allocation.
+        let mut huge = fast_bytes(1, [8, 3, 3], false);
+        huge.truncate(FAST_HEADER);
+        set(&mut huge, 80, 72 * 32);
+        assert!(matches!(parse_fast(&huge), Err(ModelError::SizeMismatch { .. })));
+    }
+
+    #[test]
+    fn a_fast_model_over_the_size_limit_is_refused() {
+        // The biggest the header limits allow is the 72 buckets and the pattern table: far under the file cap.
+        let most = FAST_HEADER as u64 + TAB_BYTES + LUT_KEYS * u64::from(PHASES) * 4 + HASH as u64;
+        assert!(most < MAX_FILE);
+        assert_eq!(read_capped(std::io::repeat(7).take(MAX_FILE + 10), MAX_FILE), Err(ModelError::TooLarge(MAX_FILE + 1)));
+        // A header that claims more buckets than 72 is refused before the length is looked at.
+        let mut b = fast_bytes(1, [8, 3, 3], false);
+        set(&mut b, 16, 16);
+        assert_eq!(parse_fast(&b), Err(ModelError::BadCount("buckets", 144)));
+    }
+
+    #[test]
+    fn values_that_are_not_finite_in_a_fast_model_are_refused() {
+        let mut b = fast_bytes(1, [8, 3, 3], false);
+        b[FAST_HEADER..FAST_HEADER + 4].copy_from_slice(&0x7c00_3c00u32.to_le_bytes()); // high half: infinity
+        assert_eq!(parse_fast(&b), Err(ModelError::NotFinite("filter table")));
+        let mut b = fast_bytes(1, [8, 3, 3], false);
+        b[FAST_HEADER..FAST_HEADER + 4].copy_from_slice(&0x3c00_7e00u32.to_le_bytes()); // low half: NaN
+        assert_eq!(parse_fast(&b), Err(ModelError::NotFinite("filter table")));
+        // The nine taps are the halves 0 to 8 of the eight words of a (bucket, phase): word 4's low half is the last tap
+        // read; its high half and the words 5 to 7 are padding the shader never reads.
+        let mut b = fast_bytes(1, [8, 3, 3], false);
+        b[FAST_HEADER + 4..FAST_HEADER + 8].copy_from_slice(&0x3c00_7c00u32.to_le_bytes()); // halves 2, 3
+        assert!(parse_fast(&b).is_err());
+        let mut b = fast_bytes(1, [8, 3, 3], false);
+        b[FAST_HEADER + 16..FAST_HEADER + 20].copy_from_slice(&0x7c00_3c00u32.to_le_bytes()); // high half (padding) infinite
+        assert!(parse_fast(&b).is_ok(), "the 10th half onward is padding");
+        let mut b = fast_bytes(1, [8, 3, 3], false);
+        b[40..44].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert_eq!(parse_fast(&b), Err(ModelError::NotFinite("edges")));
+        let mut b = fast_bytes(1, [8, 3, 3], false);
+        b[72..76].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(parse_fast(&b), Err(ModelError::NotFinite("ratio range")));
+        let mut b = fast_bytes(1, [8, 3, 3], false);
+        b[76..80].copy_from_slice(&1.0f32.to_le_bytes()); // high below low
+        assert!(matches!(parse_fast(&b), Err(ModelError::BadCount("ratio range", _))));
+        let mut b = fast_bytes(1, [8, 3, 3], true);
+        let last = b.len() - 4;
+        b[last..].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        assert_eq!(parse_fast(&b), Err(ModelError::NotFinite("pattern table")));
+    }
+
+    #[test]
+    fn the_kinds_are_told_apart_by_their_magic() {
+        assert!(matches!(parse_any(&bytes(1, [1, 3, 3], false)), Ok(Loaded::High(_))));
+        assert!(matches!(parse_any(&fast_bytes(1, [8, 3, 3], false)), Ok(Loaded::Fast(_))));
+        // Each parser takes only its own magic.
+        assert_eq!(parse(&fast_bytes(1, [8, 3, 3], false)), Err(ModelError::BadMagic));
+        assert_eq!(parse_fast(&bytes(1, [1, 3, 3], false)), Err(ModelError::BadMagic));
+        let mut b = fast_bytes(1, [8, 3, 3], false);
+        b[0] = b'X';
+        assert_eq!(parse_any(&b), Err(ModelError::BadMagic));
+        assert_eq!(parse_any(&[]), Err(ModelError::TooShort(0)));
+        assert_eq!(parse_any(b"CSF"), Err(ModelError::TooShort(3)));
+    }
+
+    #[test]
+    fn a_fast_file_on_disk_loads() {
+        let path = std::env::temp_dir().join(format!("larp-chancescale-fast-test-{}.csfr", std::process::id()));
+        std::fs::write(&path, fast_bytes(2, [2, 3, 3], false)).unwrap();
+        let loaded = load(&path);
+        std::fs::remove_file(&path).unwrap();
+        let Loaded::Fast(m) = loaded.unwrap() else { panic!("a CSFR file is a FAST model") };
+        assert_eq!((m.angles, m.table.len(), m.verified), (2, 2 * 9 * 32, true));
+    }
+
+    #[test]
+    fn the_quality_variable_asks_for_high_only_by_name() {
+        assert!(!quality_high(None) && !quality_high(Some("")) && !quality_high(Some("fast")) && !quality_high(Some("low")));
+        for v in ["high", " HIGH ", "High"] {
+            assert!(quality_high(Some(v)), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_models_shape_gives_the_constants_of_either_kind() {
+        let fast = parse_fast(&fast_bytes(1, [8, 3, 3], true)).unwrap();
+        let p = params(&fast.shape(), [848, 480], [1280, 720], 1);
+        assert_eq!((p.angles, p.strengths, p.coherences, p.use_lut, p.in_mode), (8, 3, 3, 1, 1));
+        assert_eq!((p.strength_edge_count, p.coherence_edge_count), (2, 2));
+        assert_eq!(Loaded::Fast(fast).filters_len(), 0);
+    }
+
+    /// The constant buffer's size in Rust and the shader's `Tab` declaration say the same.
+    #[test]
+    fn the_filter_table_is_the_constant_buffer_the_shader_declares() {
+        assert!(FAST_SOURCE.contains(&format!("#define NB_MAX {FAST_BUCKETS}")));
+        assert!(FAST_SOURCE.contains("uint4 TabC[NB_MAX * 8];"));
+        assert!(FAST_SOURCE.contains("register(b1)"));
+        // 72 buckets x 4 phases x 2 uint4 of 16 bytes.
+        assert_eq!(TAB_BYTES, 72 * 4 * 2 * 16);
+        assert_eq!(TAB_WORDS * 4, 9216);
+        // One more bucket than the shader declares would read past the buffer.
+        assert_eq!(FAST_BUCKETS * PHASES * 8, 2304);
+        assert!(FAST_SOURCE.contains("[numthreads(16, 16, 1)]\nvoid CSFR(") || FAST_SOURCE.contains("[numthreads(16, 16, 1)]\r\nvoid CSFR("));
+        assert_eq!(GROUP, 16);
+        // Root signature: 24 constants + 2 (view) + 1 (table) DWORDs, the limit is 64.
+        const { assert!(CONSTANTS + 2 + 1 < 65) };
     }
 
     #[test]
@@ -1194,32 +1740,36 @@ mod tests {
             (offset_of!(Params, in_mode), 88, "InMode"),
             (offset_of!(Params, pad), 92, "Pad0"),
         ];
-        let block = &SOURCE[SOURCE.find("cbuffer Params").unwrap()..];
-        let block = &block[..block.find("};").unwrap()];
-        let mut last = 0;
-        for (offset, want, name) in at {
-            assert_eq!(offset, want, "{name}");
-            let found = block.find(&format!("{name};")).unwrap_or_else(|| panic!("{name} is not in the shader's cbuffer"));
-            assert!(found >= last, "{name} is out of order in the shader's cbuffer");
-            last = found;
+        // Both shaders (HIGH and FAST) declare the same cbuffer.
+        for source in [SOURCE, FAST_SOURCE] {
+            let block = &source[source.find("cbuffer Params").unwrap()..];
+            let block = &block[..block.find("};").unwrap()];
+            let mut last = 0;
+            for (offset, want, name) in at {
+                assert_eq!(offset, want, "{name}");
+                let found = block.find(&format!("{name};")).unwrap_or_else(|| panic!("{name} is not in the shader's cbuffer"));
+                assert!(found >= last, "{name} is out of order in the shader's cbuffer");
+                last = found;
+            }
         }
-        for entry in ["CSBase", "CSGrad", "CSApply"] {
+        for entry in ["CSBase", "CSGrad", "CSApply", "CSBlit"] {
             assert!(SOURCE.contains(&format!("void {entry}(")), "{entry}");
         }
+        assert!(FAST_SOURCE.contains("void CSFR("));
     }
 
     /// The compiler the pass uses at run time (`crate::host::compile`, `D3DCompile`), on the shader as embedded.
     #[test]
     fn the_shader_compiles_for_all_entries_at_cs_5_1() {
-        for entry in ENTRIES {
-            let code = crate::host::compile(SOURCE, entry, windows::core::s!("cs_5_1"));
+        for (source, entry) in HIGH_PASSES.into_iter().chain(FAST_PASSES) {
+            let code = crate::host::compile(source, entry, windows::core::s!("cs_5_1"));
             let name = unsafe { entry.to_string() }.unwrap();
             let code = code.unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(code.len() > 1000 && &code[..4] == b"DXBC", "{name}: {} bytes", code.len());
         }
     }
 
-    /// The root signature and the three pipelines on a real device (the machine's adapter; skipped with none): the
+    /// The root signature and the pipelines of both paths on a real device (the machine's adapter; skipped with none): the
     /// shader's registers fit the root signature's table.
     #[test]
     fn the_root_signature_and_the_pipelines_are_made_on_a_device() {
@@ -1229,22 +1779,25 @@ mod tests {
             eprintln!("no D3D12 device: skipped");
             return;
         }
-        let shared = Shared::new(&device.unwrap()).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(shared.pipelines.len(), ENTRIES.len());
-        assert_eq!(BLIT, ENTRIES.len() - 1);
+        let device = device.unwrap();
+        for passes in [&HIGH_PASSES[..], &FAST_PASSES[..]] {
+            let shared = Shared::new(&device, passes).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(shared.pipelines.len(), passes.len());
+            assert_eq!(shared.blit, passes.len() - 1);
+        }
     }
 
     #[test]
     fn the_constants_hold_the_ratios_the_model_and_the_scale_of_the_pictures() {
-        let p = params(&model(), [640, 368], [1280, 720], 0);
+        let p = params(&model().shape(), [640, 368], [1280, 720], 0);
         assert_eq!((p.out_size, p.in_size), ([1280, 720], [640, 368]));
         assert_eq!(p.ratio, [2.0, 720.0 / 368.0]);
         assert_eq!((p.angles, p.strengths, p.coherences, p.use_lut), (1, 3, 3, 1));
         assert_eq!((p.strength_edge_count, p.coherence_edge_count), (2, 2));
         assert_eq!((p.in_scale, p.out_scale, p.in_mode), (255.0, 1.0 / 255.0, 0));
         let plain = parse(&bytes(1, [1, 3, 3], false)).unwrap();
-        assert_eq!(params(&plain, [848, 480], [1280, 720], 1).use_lut, 0);
-        assert_eq!(params(&plain, [848, 480], [1280, 720], 1).in_mode, 1);
+        assert_eq!(params(&plain.shape(), [848, 480], [1280, 720], 1).use_lut, 0);
+        assert_eq!(params(&plain.shape(), [848, 480], [1280, 720], 1).in_mode, 1);
     }
 
     #[test]
@@ -1336,8 +1889,19 @@ mod tests {
     #[test]
     #[ignore = "needs a model file"]
     fn the_real_model_loads() {
-        let path = locate(std::env::var("LARP_CHANCESCALE_PATH").ok().as_deref(), None).unwrap();
+        let path = locate(std::env::var("LARP_CHANCESCALE_PATH").ok().as_deref(), None, false).unwrap().remove(0);
         let m = load(&path).unwrap();
-        println!("{}: {}x{}x{} buckets, {} filter floats, {} table floats, verified {}", path.display(), m.angles, m.strengths, m.coherences, m.filters.len(), m.lut.len(), m.verified);
+        let s = m.shape();
+        println!(
+            "{}: {} model, {}x{}x{} buckets, {} filter floats, {} table floats, verified {}",
+            path.display(),
+            if matches!(m, Loaded::Fast(_)) { "FAST" } else { "HIGH" },
+            s.angles,
+            s.strengths,
+            s.coherences,
+            m.filters_len(),
+            m.lut_len(),
+            m.verified()
+        );
     }
 }

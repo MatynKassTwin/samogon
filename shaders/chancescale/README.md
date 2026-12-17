@@ -41,3 +41,13 @@ replacement for FSR or DLSS. Its use is the "upscale and anti-alias in one step"
 - Three passes with full-size intermediate buffers; a fused version with shared memory is the next step.
 - The shipped models use 5 strength buckets with 2 stored edges, so only 3 of them are reachable; this is
   how the models were saved and the shader matches the reference.
+
+## Engine paths (FAST default, HIGH option)
+
+The engine (`crates/larp-gpu/src/chancescale.rs`) runs `chancescale_fast_ratio.hlsl` (entry `CSFR`, ONE dispatch, no
+working buffers, model file `chancescale_fast.csfr`, magic `CSFR`) by default, and the three passes of
+`chancescale_ratio.hlsl` (model `chancescale.csm`, magic `CHSC`) with `LARP_CHANCESCALE_QUALITY=high`. The fast shader's
+filter table is the constant buffer `Tab` at `b1` (576 uint4 = 9216 bytes): in the engine a root constant buffer view over a
+default-heap buffer filled once (root constants hold only `Params`; 24 + 2 + 1 of 64 DWORDs). Bindings of the fast shader
+in the engine's one root signature: `b0` Params (root constants), `b1` Tab (root CBV), table of t0 input, t2 pattern
+table, u2 output (t1, u0, u1 null). The plain stretch `CSBlit` of `chancescale_ratio.hlsl` serves both paths.
