@@ -11,6 +11,7 @@ HUD_TOL, ITERS, MOVED_STRIDE, MOVED_FRAC = 1.5, 2, 4, 0.10  # improved settings 
 
 
 def add_hud(P, sh, b, h, w, improved):
+    assert MOVED_STRIDE >= 1  # CSMoved divides by STRIDE
     """Interface mask pass. improved: the picture itself says whether it moved (CSMoved) and the tolerance is tighter;
     legacy: the caller's mouse-turn flag (cb MOVED) and tolerance 3."""
     if improved:
@@ -68,7 +69,8 @@ class Literal:
         self.final = P.add(sh, "CSFinal", [b["wcur"], b["mask"], b["cur"], b["field"], b["out"]], g2(h, w), H=h, W=w, F=focal, PART=0.5, ITER=ITERS if improved else 1)
 
     def set_frame(self, turn_prev, turn_next, moved, part=0.5):
-        self.hud.cb["MOVED"] = int(moved >= 2.0)
+        if not self.improved:  # CSMoved decides from the picture; only legacy CSHud reads this flag
+            self.hud.cb["MOVED"] = int(moved >= 2.0)
         self.turn.cb.update(ANG=turn_prev[0], DY=turn_prev[1]); self.shy.cb.update(DY=turn_prev[1])  # noqa: E702
         self.final.cb.update(TURN=1, ANG=turn_next[0], DY=turn_next[1], PART=part)
         for p in self.plan.passes:
@@ -140,7 +142,8 @@ class Fast:
 
     def set_frame(self, turn_prev, turn_next, moved, part=0.5):
         s = self.s
-        self.hud.cb["MOVED"] = int(moved >= 2.0)
+        if not self.improved:  # CSMoved decides from the picture; only legacy CSHud reads this flag
+            self.hud.cb["MOVED"] = int(moved >= 2.0)
         self.turn.cb.update(ANG=turn_prev[0], DY=turn_prev[1] / s)
         self.shy.cb.update(DY=turn_prev[1] / s)
         self.final.cb.update(TURN=1, ANG=turn_next[0], DY=turn_next[1], PART=part)

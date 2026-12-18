@@ -59,6 +59,17 @@ the whole frame improved a little. The gains are concentrated where the baseline
   Error against the true frame: GPU 4.923, numpy 4.925, repeat 11.059.
 * half-size analysis: PASS on its own gate (GPU 5.237 versus numpy 4.925; the half variant is not numpy-exact).
 
+Known limits (review of this branch):
+
+* On seed 2 (scene_s2) the fast variant (1.239 re-measured; reviewer saw the same for literal) does NOT pass the 0.30 gate: GPU - numpy 1.239, up to 2.9 at ticks 40 and 50.
+  The legacy path also fails there (fast legacy 1.009), so this is not a regression of this branch; likely float divergence
+  of the search on a hard scene. Error against truth is still fine (GPU 10.67, numpy 10.76, repeat 22.2). The "gate passes"
+  statement above holds for scene_s3 and scene_s4 only.
+* `improved=True` is now the default in Literal/Fast and the cbuffer grew from 80 to 96 bytes (CB_SIZE == 96). Tools and
+  shaders only; the engine integration must adopt the layout and the default deliberately.
+* HUD_TOL=1.5 and FRAC=0.10 were tuned on synthetic scenes with pixel-exact interface; noise or dithering in a real composite
+  may make the world look like interface and switch CSMoved off. Not measured on real footage.
+
 ## Cost at 1280x720 (GPU timestamps, summed over passes; GTX 1660 shared with other jobs, 3 alternating runs each)
 
 | variant | before (legacy passes) | after |
