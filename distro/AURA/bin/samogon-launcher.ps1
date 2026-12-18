@@ -46,6 +46,11 @@ $S = @{
     LblScale     = 'Масштаб рендера'
     LblUp        = 'Апскейлер'
     LblFg        = 'Генерация кадров'
+    LblRes       = 'Разрешение вывода'
+    ResLabels    = @('По умолчанию игры', '720p (1280x720)', '936p (1664x936)', '1080p (1920x1080)', '1440p (2560x1440)', '4K (2160p)')
+    ResNote      = 'Размер картинки на экране. Масштаб рендера ниже задаёт, из какого разрешения игра рисует внутри.'
+    LblWin       = 'Режим окна'
+    WinLabels    = @('Окно', 'Без рамки')
     LblRt        = 'Трассировка лучей программно (медленно; для GTX 16xx; по умолчанию выключена)'
     FgNote       = 'Генератор AURA и FSR-генерация работают с апскейлером FSR.'
     ScaleLabels  = @('Нативный (1.0, самый тяжёлый)', '0.77 (ультра качество)', '0.67 (качество)', '0.58 (баланс)', '0.5 (производительность)')
@@ -158,12 +163,14 @@ $FpsValues   = @('30', '40', '60')
 $ScaleValues = @('native', '0.77', '0.67', '0.58', '0.5')
 $UpValues    = @('off', 'fsr', 'chancescale')
 $FgValues    = @('off', 'mvfg', 'xess')
+$ResValues   = @('default', '720p', '936p', '1080p', '1440p', '2160p')
+$WinValues   = @('windowed', 'borderless')
 
 # Пресеты: значения расширенных настроек / preset values
 $Presets = @{
-    balanced = @{ Fps = '40'; Scale = '0.58'; Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $false }
-    quality  = @{ Fps = '30'; Scale = '0.77'; Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $false }
-    max      = @{ Fps = '60'; Scale = '0.5';  Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $false }
+    balanced = @{ Fps = '40'; Scale = '0.58'; Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $false; Res = 'default'; Win = 'windowed' }
+    quality  = @{ Fps = '30'; Scale = '0.77'; Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $false; Res = 'default'; Win = 'windowed' }
+    max      = @{ Fps = '60'; Scale = '0.5';  Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $false; Res = 'default'; Win = 'windowed' }
 }
 
 $script:Proc = $null
@@ -579,6 +586,8 @@ function Get-Choices {
     $c.Upscaler = $UpValues[$ui.Up.SelectedIndex]
     $c.FrameGen = $FgValues[$ui.Fg.SelectedIndex]
     $c.SoftRt   = [bool]$ui.Rt.Checked
+    $c.Res      = $ResValues[$ui.Res.SelectedIndex]
+    $c.Win      = $WinValues[$ui.Win.SelectedIndex]
     return $c
 }
 
@@ -588,6 +597,8 @@ function Set-Choices([hashtable]$c) {
     $ui.Up.SelectedIndex = [Math]::Max(0, [array]::IndexOf($UpValues, $c.Upscaler))
     $ui.Fg.SelectedIndex = [Math]::Max(0, [array]::IndexOf($FgValues, $c.FrameGen))
     $ui.Rt.Checked = [bool]$c.SoftRt
+    $ui.Res.SelectedIndex = [Math]::Max(0, [array]::IndexOf($ResValues, $c.Res))
+    $ui.Win.SelectedIndex = [Math]::Max(0, [array]::IndexOf($WinValues, $c.Win))
 }
 
 function New-LaunchPlan([string]$gameExe, [hashtable]$c) {
@@ -609,6 +620,9 @@ function New-LaunchPlan([string]$gameExe, [hashtable]$c) {
         $e['LARP_FRAME_GENERATION'] = 'off'
     }
     if ($c.FrameGen -eq 'xess') { $e['LARP_XESS_FG'] = '2' }
+    # разрешение и режим окна: только если выбрано не «по умолчанию»
+    if ($c.Res -and $c.Res -ne 'default') { $e['LARP_RESOLUTION'] = $c.Res }
+    if ($c.Win -eq 'borderless') { $e['LARP_DISPLAY_MODE'] = 'borderless' }
     if ($c.SoftRt) {
         $e['LARP_SOFT_RT'] = '1'
         $e['LARP_SOFT_RT_MISS'] = '1'
@@ -986,7 +1000,7 @@ function Set-BusyState([bool]$on) {
     $ui.Progress.Visible = $on
     # во время работы игры настройки не меняем: игра уже получила свои значения
     $ui.File.ReadOnly = $on
-    foreach ($ctl in @($ui.RBal, $ui.RQual, $ui.RMax, $ui.Adv, $ui.Fps, $ui.Scale, $ui.Up, $ui.Fg, $ui.Rt, $ui.Prio, $ui.Aff, $ui.Hints, $ui.ClrLogs, $ui.ClrCache)) { $ctl.Enabled = (-not $on) }
+    foreach ($ctl in @($ui.RBal, $ui.RQual, $ui.RMax, $ui.Adv, $ui.Fps, $ui.Scale, $ui.Up, $ui.Fg, $ui.Res, $ui.Win, $ui.Rt, $ui.Prio, $ui.Aff, $ui.Hints, $ui.ClrLogs, $ui.ClrCache)) { $ctl.Enabled = (-not $on) }
 }
 
 function Sync-PresetRadio {
@@ -996,7 +1010,7 @@ function Sync-PresetRadio {
     $match = ''
     foreach ($n in @('balanced', 'quality', 'max')) {
         $p = $Presets[$n]
-        if ($p.Fps -eq $c.Fps -and $p.Scale -eq $c.Scale -and $p.Upscaler -eq $c.Upscaler -and $p.FrameGen -eq $c.FrameGen -and ([bool]$p.SoftRt -eq [bool]$c.SoftRt)) { $match = $n; break }
+        if ($p.Fps -eq $c.Fps -and $p.Scale -eq $c.Scale -and $p.Upscaler -eq $c.Upscaler -and $p.FrameGen -eq $c.FrameGen -and ([bool]$p.SoftRt -eq [bool]$c.SoftRt) -and $c.Res -eq $p.Res -and $c.Win -eq $p.Win) { $match = $n; break }
     }
     $script:SyncingRadio = $true
     try {
@@ -1027,7 +1041,7 @@ function Update-Warnings {
 
 function Set-Preset([string]$name) {
     $p = $Presets[$name]
-    $c = @{ Fps = $p.Fps; Scale = $p.Scale; Upscaler = $p.Upscaler; FrameGen = $p.FrameGen; SoftRt = $p.SoftRt }
+    $c = @{ Fps = $p.Fps; Scale = $p.Scale; Upscaler = $p.Upscaler; FrameGen = $p.FrameGen; SoftRt = $p.SoftRt; Res = $p.Res; Win = $p.Win }
     $script:Applying = $true
     try { Set-Choices $c } finally { $script:Applying = $false }
     Update-Warnings
@@ -1037,7 +1051,7 @@ function Update-Layout {
     # высота окна подстраивается под видимые строки; ничего не обрезается
     $expanded = $script:AdvOpen
     $ui.OptBox.Visible = $script:OptOpen
-    if ($script:OptOpen) { $ui.AdvPanel.Height = 190 + 36 + 220 } else { $ui.AdvPanel.Height = 190 + 36 }
+    if ($script:OptOpen) { $ui.AdvPanel.Height = 190 + 88 + 36 + 220 } else { $ui.AdvPanel.Height = 190 + 88 + 36 }
     Set-Round $ui.AdvPanel 14
     if ($script:OptOpen) { $ui.OptToggle.Text = $S.OptToggleHide } else { $ui.OptToggle.Text = $S.OptToggleShow }
     if ($expanded) { $base = $ui.AdvPanel.Bottom + 14 } else { $base = $ui.Adv.Bottom + 14 }
@@ -1387,7 +1401,7 @@ function New-MainForm {
     # панель расширенных настроек / advanced panel
     $ui.AdvPanel = New-Object Windows.Forms.Panel
     $ui.AdvPanel.Location = [Drawing.Point]::new(30, 402)
-    $ui.AdvPanel.Size = [Drawing.Size]::new(840, 190)
+    $ui.AdvPanel.Size = [Drawing.Size]::new(840, 278)
     $ui.AdvPanel.BackColor = $cPanel
     $ui.AdvPanel.Visible = $false
     Set-Round $ui.AdvPanel 14
@@ -1408,11 +1422,23 @@ function New-MainForm {
     }
     $ui.AdvPanel.Controls.Add((New-Lbl $S.FgNote 600 ($rowY[3] + 2) 226 40 $fSmall $cMuted))
 
+    # разрешение вывода и режим окна (под генерацией кадров)
+    $ui.AdvPanel.Controls.Add((New-Lbl $S.LblRes 18 160 170 24 $fBody $cCream))
+    $ui.Res = New-Combo ([string[]]$S.ResLabels) 200 156 380
+    $ui.AdvPanel.Controls.Add((New-Lbl $S.ResNote 200 184 626 20 $fSmall $cMuted))
+    $ui.AdvPanel.Controls.Add((New-Lbl $S.LblWin 18 208 170 24 $fBody $cCream))
+    $ui.Win = New-Combo ([string[]]$S.WinLabels) 200 204 380
+    foreach ($cb in @($ui.Res, $ui.Win)) {
+        $cb.SelectedIndex = 0
+        $cb.Add_SelectedIndexChanged({ Invoke-Safe { Update-Warnings } })
+        $ui.AdvPanel.Controls.Add($cb)
+    }
+
     $ui.Rt = New-Object Windows.Forms.CheckBox
     $ui.Rt.Text = $S.LblRt
     $ui.Rt.Appearance = 'Button'
     $ui.Rt.TextAlign = 'MiddleCenter'
-    $ui.Rt.Location = [Drawing.Point]::new(16, 156)
+    $ui.Rt.Location = [Drawing.Point]::new(16, 244)
     $ui.Rt.Size = [Drawing.Size]::new(808, 26)
     $ui.Rt.FlatStyle = 'Flat'
     $ui.Rt.FlatAppearance.BorderSize = 1
@@ -1436,7 +1462,7 @@ function New-MainForm {
 
     # группа «Оптимизации»: всё выключено или только для чтения, без сохранения между запусками
     $ui.OptToggle = New-Object Windows.Forms.Button
-    $ui.OptToggle.Location = [Drawing.Point]::new(12, 192)
+    $ui.OptToggle.Location = [Drawing.Point]::new(12, 280)
     $ui.OptToggle.Size = [Drawing.Size]::new(560, 30)
     $ui.OptToggle.FlatStyle = 'Flat'
     $ui.OptToggle.FlatAppearance.BorderSize = 0
@@ -1458,7 +1484,7 @@ function New-MainForm {
     $ui.AdvPanel.Controls.Add($ui.OptToggle)
 
     $ui.OptBox = New-Object Windows.Forms.Panel
-    $ui.OptBox.Location = [Drawing.Point]::new(0, 226)
+    $ui.OptBox.Location = [Drawing.Point]::new(0, 314)
     $ui.OptBox.Size = [Drawing.Size]::new(840, 218)
     $ui.OptBox.BackColor = $cPanel
     $ui.OptBox.Visible = $false
@@ -1659,6 +1685,9 @@ try {
         Write-Output ('COMMAND: ' + $plan.Line)
         foreach ($k in $plan.Env.Keys) { Write-Output ('ENV: ' + $k + '=' + $plan.Env[$k]) }
         # Оптимизации: выбранные по умолчанию значения и результаты проверок
+        $tc = Get-Choices; $tc.Res = '1080p'; $tc.Win = 'borderless'
+        $tp = New-LaunchPlan 'C:\Fake\test.exe' $tc
+        Write-Output ('ENV (выбрано 1080p + без рамки): LARP_RESOLUTION=' + $tp.Env['LARP_RESOLUTION'] + ' LARP_DISPLAY_MODE=' + $tp.Env['LARP_DISPLAY_MODE'])
         $oc = Get-OptChoices
         Write-Output ('OPT: priority=' + $oc.Priority + ' (default = AboveNormal, как раньше)')
         Write-Output ('OPT: affinity_physical_only=' + $oc.Affinity)
