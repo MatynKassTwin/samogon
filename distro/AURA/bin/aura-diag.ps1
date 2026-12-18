@@ -23,8 +23,11 @@ $script:redactRules = New-Object System.Collections.Generic.List[object]
 $script:forbidden = New-Object System.Collections.Generic.List[string]
 function Add-RedactToken([string]$tok, [string]$rep, [bool]$forbid = $true) {
     if ([string]::IsNullOrWhiteSpace($tok)) { return }
-    $t = $tok.Trim().TrimEnd('\', '/')
-    if ($t.Length -lt 3) { return }
+    $t = $tok.Trim().Trim('"', "'").Trim().TrimEnd('\', '/')
+    if ($t.Length -lt 3) {
+        if ($t.Length -gt 0 -and $rep -in '<user>', '<computer>', '<domain>') { Write-Warning "Name '$rep' is shorter than 3 characters and cannot be redacted safely; check the report before sending." }
+        return
+    }
     $forms = New-Object System.Collections.Generic.List[string]
     $forms.Add($t); $forms.Add($t.Replace('\', '/')); $forms.Add($t.Replace('/', '\'))
     $b = $t.Replace('/', '\')
@@ -59,8 +62,16 @@ try {
 $script:gameDirRaw = $null
 try { $script:gameDirRaw = (Get-Content -LiteralPath (Join-Path $PackageRoot 'bin\game-dir.txt') -TotalCount 1 -ErrorAction Stop).Trim() } catch { }
 if ($script:gameDirRaw) {
+    $script:gameDirRaw = $script:gameDirRaw.Trim().Trim('"', "'").Trim()
     Add-RedactToken $script:gameDirRaw '<game-folder>'
-    Add-RedactToken (Split-Path -Leaf $script:gameDirRaw.TrimEnd('\', '/')) '<game-folder>'
+    $gsp = Get-ShortPath $script:gameDirRaw
+    if ($gsp) { Add-RedactToken $gsp '<game-folder>' }
+    # every path component (parents too), except the drive letter and generic folder names
+    $generic = @('users','program files','program files (x86)','programdata','games','steam','steamapps','common','windows','appdata','local','roaming','temp','desktop','documents','downloads')
+    foreach ($comp in ($script:gameDirRaw -split '[\\/]+')) {
+        $c = $comp.Trim()
+        if ($c.Length -ge 3 -and $c -notmatch '^[A-Za-z]:$' -and ($generic -notcontains $c.ToLowerInvariant())) { Add-RedactToken $c '<game-folder>' }
+    }
 }
 foreach ($n in $script:gameExeNames) {
     Add-RedactToken $n '<game>'
