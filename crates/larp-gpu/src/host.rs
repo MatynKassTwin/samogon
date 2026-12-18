@@ -14642,7 +14642,8 @@ pub(crate) fn frames_generated() {
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    let tearing = if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 } else { 0 };
+    DXGI_SWAP_CHAIN_FLAG(tearing | crate::framelatency::flag_bits() as i32)
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -14662,6 +14663,9 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// With `LARP_MAX_FRAME_LATENCY` ([`crate::framelatency`]): the swap
+    /// chain's waitable object, waited on before each present.
+    waitable: Option<HANDLE>,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -17456,6 +17460,10 @@ impl Host {
                 }
                 crate::pace::before_present();
                 crate::xefg::before_present();
+                if let Some(h) = p.waitable {
+                    let _zone = larp_tracy::zone!("swap chain frame latency wait");
+                    WaitForSingleObject(h, crate::framelatency::WAIT_MS);
+                }
                 presented(p.swap_chain.Present(0, present_flags()));
                 crate::xefg::after_present();
                 if streamline {
@@ -17545,6 +17553,9 @@ impl Host {
                 !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
                 Ordering::Relaxed,
             );
+            crate::framelatency::set_made(crate::framelatency::applies(
+                !crate::slfg::ready() && !crate::xefg::on(),
+            ));
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -17622,6 +17633,17 @@ impl Host {
             }
             let copy = self.new_list()?;
             copy.close();
+            let waitable = match (crate::framelatency::flag_bits() != 0, crate::framelatency::wanted()) {
+                (true, Some(n)) => swap_chain.cast::<IDXGISwapChain2>().ok().and_then(|s2| {
+                    s2.SetMaximumFrameLatency(n).ok()?;
+                    let h = s2.GetFrameLatencyWaitableObject();
+                    (!h.is_invalid()).then_some(h)
+                }),
+                _ => None,
+            };
+            if waitable.is_some() {
+                tracing::info!(frames = crate::framelatency::wanted(), "swap chain: frame latency capped (LARP_MAX_FRAME_LATENCY)");
+            }
             tracing::info!(
                 width,
                 height,
@@ -17639,6 +17661,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                waitable,
             })
         }
     }

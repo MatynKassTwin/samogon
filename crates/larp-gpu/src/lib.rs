@@ -22,6 +22,7 @@ mod aftermath;
 mod allocators;
 mod ambient_rdna1;
 mod xefg;
+mod framelatency;
 mod pace;
 mod askwhy;
 mod texheap;
