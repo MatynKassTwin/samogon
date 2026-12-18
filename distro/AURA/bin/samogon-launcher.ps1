@@ -240,6 +240,8 @@ $here       = Split-Path -Parent $bin
 $logsDir    = Join-Path $here 'logs'
 $oldDir     = Join-Path $logsDir 'old'
 $playLog    = Join-Path $logsDir 'play.log'
+$script:PlayLogPos = 0
+$script:PlayLogTail = ''
 $launcherLog = Join-Path $logsDir 'launcher.log'
 $gameFile   = Join-Path $here 'game-dir.txt'
 $iniFile    = Join-Path $here 'options.ini'
@@ -301,7 +303,7 @@ function Get-CpuInfo {
         $cpu = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
         $r.Name = ([string]$cpu.Name).Trim(); $r.Vendor = [string]$cpu.Manufacturer
         $r.Cores = [int]$cpu.NumberOfCores; $r.Logical = [int]$cpu.NumberOfLogicalProcessors
-        $r.IsRyzen = (($r.Name -match 'Ryzen') -or ($r.Vendor -eq 'AuthenticAMD'))
+        $r.IsRyzen = ($r.Name -match 'Ryzen')
         $r.Smt = ($r.Cores -ge 1 -and $r.Logical -eq 2 * $r.Cores)
     } catch { }
     return $r
@@ -672,11 +674,23 @@ function Test-ShadersDone {
     try {
         $fs = [IO.File]::Open($playLog, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
         try {
-            $len = [Math]::Min([int64]$fs.Length, [int64]1MB)
-            $fs.Seek(-$len, [IO.SeekOrigin]::End) | Out-Null
-            $b = New-Object byte[] $len
-            $n = $fs.Read($b, 0, $len)
-            return ([Text.Encoding]::UTF8.GetString($b, 0, $n) -match 'every queued one is made')
+            # Читаем только новое с запомненного смещения (старый маркер прошлого запуска не считается),
+            # хвост между чтениями переносим, чтобы маркер на границе не потерялся.
+            if ([int64]$fs.Length -lt $script:PlayLogPos) { $script:PlayLogPos = 0 }
+            $needle = 'every queued one is made'
+            while ($script:PlayLogPos -lt [int64]$fs.Length) {
+                $len = [int][Math]::Min([int64]$fs.Length - $script:PlayLogPos, [int64]1MB)
+                $fs.Seek($script:PlayLogPos, [IO.SeekOrigin]::Begin) | Out-Null
+                $b = New-Object byte[] $len
+                $n = $fs.Read($b, 0, $len)
+                if ($n -le 0) { break }
+                $txt = [Text.Encoding]::UTF8.GetString($b, 0, $n)
+                $script:PlayLogPos += $n
+                if (($script:PlayLogTail + $txt).Contains($needle)) { return $true }
+                $keep = [Math]::Min($needle.Length, $txt.Length)
+                $script:PlayLogTail = $txt.Substring($txt.Length - $keep)
+            }
+            return $false
         } finally { $fs.Dispose() }
     } catch { return $false }
 }
@@ -1650,6 +1664,9 @@ function Start-Game {
     }
     $script:GamePid = 0
     $script:AffState = ''
+    $script:PlayLogPos = 0
+    $script:PlayLogTail = ''
+    try { if (Test-Path -LiteralPath $playLog) { $script:PlayLogPos = [int64](Get-Item -LiteralPath $playLog).Length } } catch { }
     Set-Progress -Marquee
     Set-Status $S.Starting 'info'
     Set-BusyState $true
