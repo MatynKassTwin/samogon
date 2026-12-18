@@ -16,7 +16,8 @@ import sys
 
 import numpy as np
 
-ROOT = pathlib.Path(r"C:/Users/matve/Documents/samogon-work")
+# Work folder with chancelm and models: env SAMOGON_WORK overrides the default.
+ROOT = pathlib.Path(os.environ.get("SAMOGON_WORK", r"C:/Users/matve/Documents/samogon-work"))
 sys.path.insert(0, str(ROOT / "chancelm" / "src"))
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "fastratio"))
