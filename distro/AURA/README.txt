@@ -37,7 +37,7 @@ o aura.cmd avisa se for menos.
 
 INSTALAR DO ZERO
 1. Extraia o zip inteiro numa pasta sua (nao abra os arquivos de dentro do WinRAR).
-2. Rode o configure.cmd e digite o caminho da pasta onde esta o game_scarlett_master.exe.
+2. Rode o configure.cmd e digite o caminho da pasta onde esta o o exe do jogo.
 3. Heap de shaders da NVIDIA (evita o crash 0x887A0005): o aura.cmd confere sozinho e, se precisar, pede administrador UMA vez (aceite). Se preferir: botao direito em fix-nvidia-crash-ADMIN.cmd > Executar como administrador.
 4. Se voce ja jogava por outro larp: copie a pasta data\7952987A\saves da pasta antiga para AURA\data\7952987A\saves. Nao copie a pasta cache.
 5. Abra o aura.cmd. Na primeira abertura o jogo compila as pipelines e os shaders para a sua placa (demora, e acontece uma vez so). Nao feche o jogo enquanto o contador nao chegar a 100%.
@@ -70,7 +70,7 @@ warns when it is less.
 
 FRESH INSTALL
 1. Extract the whole zip to a folder of yours (do not run files from inside WinRAR).
-2. Run configure.cmd and type the path of the folder with game_scarlett_master.exe.
+2. Run configure.cmd and type the path of the folder with the game exe.
 3. NVIDIA shader heap (prevents the 0x887A0005 crash): aura.cmd checks it and, if needed, asks for administrator ONCE (accept). Or: right click fix-nvidia-crash-ADMIN.cmd > Run as administrator.
 4. If you already played with another larp: copy data\7952987A\saves from the old folder to AURA\data\7952987A\saves. Do not copy the cache folder.
 5. Open aura.cmd. On the first start the game compiles pipelines and shaders for your card (slow, once). Do not close the game before the counter reaches 100%.

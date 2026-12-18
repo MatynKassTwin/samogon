@@ -143,6 +143,7 @@ $S = @{
     HelpText     = "1. Нажмите «Выбрать...» и укажите exe-файл игры. Программа запомнит его.`r`n2. Выберите режим. «Сбалансировано» рекомендуется. «Качество» даёт самую красивую картинку, FPS ниже. «Максимум FPS» даёт самый плавный ход, картинка чуть проще.`r`n3. Нажмите «Запустить». Первый запуск долго перегоняет шейдеры, это нормально.`r`n`r`nЕсли игра закрылась с ошибкой, нажмите «Собрать отчёт» и отправьте архив автору.`r`n«Исправить NVIDIA» нужно один раз и только на видеокарте NVIDIA. Программа попросит права администратора.`r`n«Открыть логи» показывает папку с журналами.`r`n`r`nСамогон — неофициальный форк AURA, основан на larp."
     ClrLinkSkip  = 'Пропущено папок кэша: {0}. Они оказались ссылками (junction/симлинк), по ссылкам лаунчер ничего не удаляет. Проверьте эти папки вручную.'
     FixHashWarn  = 'ВНИМАНИЕ: файл исправления изменился с прошлого запуска (хэш не совпадает с logs\fix-hash.txt). Если вы не обновляли пакет, не запускайте его.'
+    FixTofu      = 'Хэш запоминается при первом запуске (доверие при первом использовании); сверка идёт со следующего раза.'
     FixChanged   = 'Файлы изменились после подтверждения, запуск отменён. Проверьте пакет и попробуйте ещё раз.'
     FixBtn       = 'Исправить NVIDIA (администратор)'
     FixConfirm   = 'Программа попросит права администратора и поднимет лимит памяти шейдеров NVIDIA до 1024 МБ (один раз). Продолжить?'
@@ -293,8 +294,7 @@ function Get-ChanceScaleSupport {
     if (-not $r.Cached) {
         try {
             $r.InExe = Test-FileContainsAscii $auraExe 'LARP_CHANCESCALE_PATH'
-            if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null }
-            [IO.File]::WriteAllText($cacheFile, ($key + '|' + $(if ($r.InExe) { '1' } else { '0' })))
+            Write-LogFile $cacheFile ($key + '|' + $(if ($r.InExe) { '1' } else { '0' }))
         } catch { }
     }
     $r.Offered = ($r.Model -and $r.InExe)
@@ -517,6 +517,7 @@ function Start-HeapProbe {
     $script:HeapErr = Join-Path $logsDir 'heap-probe.err.txt'
     try {
         if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null }
+        Write-LogFile $script:HeapOut ''; Write-LogFile $script:HeapErr ''
         $script:HeapProc = Start-Process -FilePath $auraExe -ArgumentList 'nv-profile' -WorkingDirectory $bin -WindowStyle Hidden -RedirectStandardOutput $script:HeapOut -RedirectStandardError $script:HeapErr -PassThru
         $script:HeapStart = Get-Date
     } catch { Write-LauncherLog ('heap check: ' + $_.Exception.Message); $script:HeapProc = $null }
@@ -1823,35 +1824,81 @@ function Get-FileHash256([string]$path) {
     } finally { $sha.Dispose() }
 }
 
-function Invoke-Fix {
-    if (-not (Test-Path -LiteralPath $fixCmd)) { Set-Status $S.FixMissing 'err'; return }
-    $pin = Join-Path $logsDir 'fix-hash.txt'
+function Write-LogFile([string]$path, [string]$text) {
+    # пишем только внутри logs, всегда FileMode.Create (перезапись, без дозаписи в чужой файл)
+    $dir = [IO.Path]::GetFullPath($logsDir).TrimEnd('\') + '\'
+    $full = [IO.Path]::GetFullPath($path)
+    if (-not $full.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) { throw 'путь вне logs' }
+    if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null }
+    $fs = [IO.File]::Open($full, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try { $b = (New-Object Text.UTF8Encoding($false)).GetBytes($text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
+}
+
+function Get-StreamHash256([IO.Stream]$fs) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { [void]$fs.Seek(0, [IO.SeekOrigin]::Begin); return ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '') } finally { $sha.Dispose() }
+}
+
+# Ядро: файлы держатся открытыми (запись запрещена другим) до конца запуска от администратора (макс. 3 минуты).
+# $Ask: scriptblock(text, warn) -> bool; $Launch: scriptblock(cmdPath) -> Process. Возврат: missing|declined|changed|ok
+function Invoke-FixCore([string]$cmdPath, [string]$exePath, [string]$pinPath, [scriptblock]$Ask, [scriptblock]$Launch, [int]$MaxWaitSec = 180) {
+    if (-not (Test-Path -LiteralPath $cmdPath)) { return 'missing' }
+    $h1 = Get-FileHash256 $cmdPath
+    $hExe = 'файл не найден'
+    if (Test-Path -LiteralPath $exePath) { $hExe = Get-FileHash256 $exePath }
+    $warn = ''; $old = ''; $tofu = $false
+    if (Test-Path -LiteralPath $pinPath) { $old = ([IO.File]::ReadAllText($pinPath)).Trim() }
+    if ($old) { if ($old -ne $h1) { $warn = "`n`n" + $S.FixHashWarn } } else { $tofu = $true }
+    $txt = $S.FixConfirm + "`n`n" + $cmdPath + "`nSHA-256: " + $h1 + "`n`n" + $exePath + "`nSHA-256: " + $hExe + $warn
+    if ($tofu) { $txt += "`n`n" + $S.FixTofu }
+    if (-not (& $Ask $txt ([bool]$warn))) { return 'declined' }
+    $locks = New-Object Collections.Generic.List[IO.FileStream]
     try {
-        $h1 = Get-FileHash256 $fixCmd
-        $hExe = 'файл не найден'
-        if (Test-Path -LiteralPath $auraExe) { $hExe = Get-FileHash256 $auraExe }
-        $warn = ''
-        if (Test-Path -LiteralPath $pin) {
-            $old = ([IO.File]::ReadAllText($pin)).Trim()
-            if ($old -and $old -ne $h1) { $warn = "`n`n" + $S.FixHashWarn }
-        }
-        $txt = $S.FixConfirm + "`n`n" + $fixCmd + "`nSHA-256: " + $h1 + "`n`n" + $auraExe + "`nSHA-256: " + $hExe + $warn
-        $icon = [Windows.Forms.MessageBoxIcon]::Question
-        $def = [Windows.Forms.MessageBoxDefaultButton]::Button1
-        if ($warn) { $icon = [Windows.Forms.MessageBoxIcon]::Warning; $def = [Windows.Forms.MessageBoxDefaultButton]::Button2 }
-        $ans = [Windows.Forms.MessageBox]::Show($txt, $S.Title, [Windows.Forms.MessageBoxButtons]::YesNo, $icon, $def)
-        if ($ans -ne [Windows.Forms.DialogResult]::Yes) { return }
-        # хэши считаем заново ПОСЛЕ подтверждения и сверяем с показанными; сразу за этим идёт запуск
-        $h2 = Get-FileHash256 $fixCmd
+        $sC = [IO.File]::Open($cmdPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); $locks.Add($sC)
         $e2 = 'файл не найден'
-        if (Test-Path -LiteralPath $auraExe) { $e2 = Get-FileHash256 $auraExe }
-        if ($h2 -ne $h1 -or $e2 -ne $hExe) {
-            Write-LauncherLog 'fix nvidia: файлы изменились после подтверждения, отмена'
-            Set-Status $S.FixChanged 'err'; return
+        if (Test-Path -LiteralPath $exePath) {
+            $sE = [IO.File]::Open($exePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); $locks.Add($sE)
+            $e2 = Get-StreamHash256 $sE
         }
-        if (-not (Test-Path -LiteralPath $pin)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null; [IO.File]::WriteAllText($pin, $h1) }
-        Start-Process -FilePath $fixCmd -Verb RunAs
-        Write-LauncherLog ('fix nvidia: started (elevated), sha256 ' + $h1)
+        $h2 = Get-StreamHash256 $sC
+        if ($h2 -ne $h1 -or $e2 -ne $hExe) { return 'changed' }
+        # файл с хэшем: тоже под замком (запись другим запрещена), перечитываем уже из открытого потока
+        $dir = Split-Path -Parent $pinPath
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $sP = [IO.File]::Open($pinPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read); $locks.Add($sP)
+        $rd = New-Object IO.StreamReader($sP, (New-Object Text.UTF8Encoding($false)), $true, 256, $true)
+        $cur = $rd.ReadToEnd().Trim()
+        if ($cur -ne $old) { return 'changed' }
+        if (-not $cur) {
+            $b = (New-Object Text.UTF8Encoding($false)).GetBytes($h1)
+            [void]$sP.Seek(0, [IO.SeekOrigin]::Begin); $sP.SetLength(0); $sP.Write($b, 0, $b.Length); $sP.Flush()
+        }
+        $proc = & $Launch $cmdPath
+        if ($proc) {
+            $t0 = Get-Date
+            while (-not $proc.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt $MaxWaitSec) {
+                Start-Sleep -Milliseconds 200; [Windows.Forms.Application]::DoEvents()
+            }
+        }
+        return 'ok'
+    } finally { foreach ($l in $locks) { try { $l.Dispose() } catch { } } }
+}
+
+function Invoke-Fix {
+    try {
+        $ask = {
+            param($t, $w)
+            $icon = [Windows.Forms.MessageBoxIcon]::Question; $def = [Windows.Forms.MessageBoxDefaultButton]::Button1
+            if ($w) { $icon = [Windows.Forms.MessageBoxIcon]::Warning; $def = [Windows.Forms.MessageBoxDefaultButton]::Button2 }
+            return ([Windows.Forms.MessageBox]::Show($t, $S.Title, [Windows.Forms.MessageBoxButtons]::YesNo, $icon, $def) -eq [Windows.Forms.DialogResult]::Yes)
+        }
+        $launch = { param($c) Start-Process -FilePath $c -Verb RunAs -PassThru }
+        $r = Invoke-FixCore $fixCmd $auraExe (Join-Path $logsDir 'fix-hash.txt') $ask $launch
+        switch ($r) {
+            'missing' { Set-Status $S.FixMissing 'err' }
+            'changed' { Write-LauncherLog 'fix nvidia: файлы изменились после подтверждения, отмена'; Set-Status $S.FixChanged 'err' }
+            'ok' { Write-LauncherLog 'fix nvidia: finished (elevated run, files locked)' }
+        }
     } catch {
         Write-LauncherLog ('fix nvidia: ' + $_.Exception.Message)
         Set-Status ($S.FixFail -f $_.Exception.Message) 'err'
@@ -2304,6 +2351,20 @@ try {
     # папка без подходящего exe в поле не ставится: там должен быть файл, а не путь к папке
 
     if ($SelfTest) {
+        # тест замков запуска исправления: файлы-пустышки на D:, запуск БЕЗ повышения прав
+        $td = Join-Path 'D:\samogon-opt\_selftest' ('fix-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $td | Out-Null
+        [IO.File]::WriteAllText((Join-Path $td 'a.cmd'), 'echo x'); [IO.File]::WriteAllText((Join-Path $td 'b.exe'), 'dummy')
+        $probe = '$ErrorActionPreference=''Stop''; $n=0; foreach($f in @(''a.cmd'',''b.exe'',''p.txt'')){ try { $s=[IO.File]::Open((Join-Path $env:FT $f),[IO.FileMode]::Open,[IO.FileAccess]::Write,[IO.FileShare]::ReadWrite); $s.Dispose() } catch { $n++ } }; [IO.File]::WriteAllText((Join-Path $env:FT ''res.txt''), [string]$n)'
+        $env:FT = $td
+        $lch = { param($c) Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-Command', $probe) -WindowStyle Hidden -PassThru }.GetNewClosure()
+        $r = Invoke-FixCore (Join-Path $td 'a.cmd') (Join-Path $td 'b.exe') (Join-Path $td 'p.txt') { param($t, $w) $true } $lch 60
+        $after = 0
+        foreach ($f in 'a.cmd', 'b.exe', 'p.txt') { try { $x = [IO.File]::Open((Join-Path $td $f), [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); $x.Dispose() } catch { $after++ } }
+        $pinTxt = [IO.File]::ReadAllText((Join-Path $td 'p.txt')).Trim()
+        Write-Output ('SELFTEST fixlock: result=' + $r + ' pin_ok=' + ($pinTxt -eq (Get-FileHash256 (Join-Path $td 'a.cmd'))) + ' probe_blocked=' + ([IO.File]::ReadAllText((Join-Path $td 'res.txt'))) + '/3 locked_after=' + $after)
+        Remove-Item -LiteralPath $td -Recurse -Force -ErrorAction SilentlyContinue
+        $env:FT = $null
         # Проверка без интерфейса: фейковая конфигурация, снимок окна, команда и env
         # поле пути пустое: тестовый путь не выводится в снимок (запуск в самотесте всё равно не делается)
         Set-FormValues @{ Game = ''; Preset = 'balanced' }

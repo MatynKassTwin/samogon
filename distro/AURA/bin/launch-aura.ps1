@@ -146,7 +146,7 @@ if ($text) { $text = $text -replace '\x1b\[[0-9;]*m', '' }
 if ($text) {
     $why = $null
     if ($text -match '(?m)^build\s+unknown \(') {
-        $why = "A VERSAO DO SEU JOGO NAO E SUPORTADA: o AURA so funciona com a build b99f876b do game_scarlett_master.exe (veja a linha 'build' no log). Use os arquivos do jogo dessa build.`nYOUR GAME VERSION IS NOT SUPPORTED: AURA only runs build b99f876b of game_scarlett_master.exe (see the 'build' line in the log)."
+        $why = "A VERSAO DO SEU JOGO NAO E SUPORTADA: o AURA so funciona com a build b99f876b do exe do jogo (veja a linha 'build' no log). Use os arquivos do jogo dessa build.`nYOUR GAME VERSION IS NOT SUPPORTED: AURA only runs build b99f876b of the game exe (see the 'build' line in the log)."
     } elseif ($text -match '(?m)^gpu\s+[^\r\n]*vendor 0x1002' -or ($text -notmatch '(?m)^gpu\s' -and $text -match 'vendor=0x1002')) {
         $why = "ESTA E A VERSAO PARA NVIDIA E SUA PLACA E AMD. RX 6000 ou mais nova: baixe a release 'AURA AMD'. RX 580 / RX 570: baixe a release 'AURA RX 580'. RX 5000 e Vega nao funcionam.`nTHIS IS THE NVIDIA BUILD AND YOUR CARD IS AMD. RX 6000 and newer: get the 'AURA AMD' release. RX 580 / RX 570: get the 'AURA RX 580' release."
     } elseif ($text -match 'enhanced barriers|host device: unsupported GPU' -or $p.ExitCode -eq 78) {

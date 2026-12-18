@@ -1,4 +1,4 @@
-# Names the game's folder (the one holding game_scarlett_master.exe) in game-dir.txt, in the package's
+# Names the game's folder (the one holding the game exe) in game-dir.txt, in the package's
 # folder. Started by configure.cmd.
 #
 #   configure.cmd                 asks for the folder
@@ -7,10 +7,10 @@ param([string]$GameDir)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 
-if (-not $GameDir) { $GameDir = Read-Host 'Folder with game_scarlett_master.exe / pasta onde esta o game_scarlett_master.exe' }
+if (-not $GameDir) { $GameDir = Read-Host 'Folder with the game exe / pasta onde esta o the game exe' }
 $GameDir = $GameDir.Trim().Trim('"')
 if (-not (Test-Path (Join-Path $GameDir 'game_scarlett_master.exe'))) {
-    throw "no game_scarlett_master.exe in $GameDir"
+    throw "no the game exe in $GameDir"
 }
 $GameDir = (Resolve-Path $GameDir).Path
 
