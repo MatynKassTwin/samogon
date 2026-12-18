@@ -21,3 +21,6 @@ game-dir.txt
 /data/
 *.log
 *.zip
+
+__pycache__/
+*.pyc
