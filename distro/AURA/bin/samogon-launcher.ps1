@@ -1,4 +1,4 @@
-﻿# Самогон: простой лаунчер AURA. Файл игры, три режима, большая кнопка «Запустить».
+﻿# Самогон: простой лаунчер. Файл игры, три режима, большая кнопка «Запустить».
 # Все тексты интерфейса собраны в блоке $S ниже. Запуск: Samogon.cmd (в папке пакета).
 # Self-test без окна-диалога: -SelfTest -ScreenshotPath <файл.png>
 param(
@@ -17,6 +17,53 @@ public static class SamogonDpi {
 }
 '@
 [void][SamogonDpi]::SetProcessDPIAware()
+
+# Поиск байтовой строки в буфере и топология ядер (GetLogicalProcessorInformationEx)
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SamogonSearch {
+    public static int IndexOf(byte[] buf, int len, byte[] needle) {
+        int last = len - needle.Length;
+        for (int i = 0; i <= last; i++) {
+            if (buf[i] != needle[0]) continue;
+            int j = 1;
+            while (j < needle.Length && buf[i + j] == needle[j]) j++;
+            if (j == needle.Length) return i;
+        }
+        return -1;
+    }
+}
+public static class SamogonTopo {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetLogicalProcessorInformationEx(int rel, IntPtr buf, ref int len);
+    // Маска: по одному (младшему) логическому процессору от каждого физического ядра группы 0. 0 при ошибке.
+    public static long PhysicalMask() {
+        int len = 0;
+        GetLogicalProcessorInformationEx(0, IntPtr.Zero, ref len);
+        if (len <= 0) return 0;
+        IntPtr p = Marshal.AllocHGlobal(len);
+        try {
+            if (!GetLogicalProcessorInformationEx(0, p, ref len)) return 0;
+            long mask = 0; int off = 0;
+            while (off + 40 <= len) {
+                int rel = Marshal.ReadInt32(p, off);
+                int size = Marshal.ReadInt32(p, off + 4);
+                if (size <= 0) break;
+                if (rel == 0) {
+                    int groups = Marshal.ReadInt16(p, off + 30);
+                    if (groups >= 1 && Marshal.ReadInt16(p, off + 40) == 0) {
+                        long m = Marshal.ReadInt64(p, off + 32);
+                        if (m != 0) mask |= (m & -m);
+                    }
+                }
+                off += size;
+            }
+            return mask;
+        } finally { Marshal.FreeHGlobal(p); }
+    }
+}
+'@
 
 # Оперативная память: GlobalMemoryStatusEx (без запуска процессов и WMI)
 Add-Type -TypeDefinition @'
@@ -47,7 +94,7 @@ public static class SamogonMem {
 # ============================================================================
 $S = @{
     Title        = 'Самогон'
-    Subtitle     = 'Запуск AURA в одно нажатие: выберите файл игры и режим.'
+    Subtitle     = 'Запуск Самогона в одно нажатие: выберите файл игры и режим.'
     Step1        = '1. Файл игры'
     PickFile     = 'Выбрать...'
     FilePick     = 'Выберите exe-файл игры'
@@ -76,10 +123,11 @@ $S = @{
     LblWin       = 'Режим окна'
     WinLabels    = @('Окно', 'Без рамки')
     LblRt        = 'Трассировка лучей программно (включена по умолчанию, нужна видеокартам без DXR 1.1, например GTX 16xx)'
-    FgNote       = 'Генератор AURA и FSR-генерация работают с апскейлером FSR.'
+    FgNote       = 'Генератор Самогона и FSR-генерация работают с FSR.'
     ScaleLabels  = @('Нативный (1.0, самый тяжёлый)', '0.77 (ультра качество)', '0.67 (качество)', '0.58 (баланс)', '0.5 (производительность)')
     UpLabels     = @('Выключен', 'FSR', 'ChanceScale (нужна модель)')
-    FgLabels     = @('Выключена', 'Генератор AURA (MVFG)', 'XeSS (нужны файлы в bin\xess)')
+    ChanceFallback = 'ChanceScale в этом пакете не поддерживается (нет файла модели или движок без поддержки): выбран FSR.'
+    FgLabels     = @('Выключена', 'Генератор Самогона (MVFG)', 'XeSS (нужны файлы в bin\xess)')
     FpsLabels    = @('30 FPS', '40 FPS', '60 FPS')
     RunBtn       = 'Запустить'
     Starting     = 'Запускаю игру... Первый запуск может долго перегонять шейдеры.'
@@ -92,7 +140,7 @@ $S = @{
     LogsBtn      = 'Открыть логи'
     HelpBtn      = 'Справка'
     HelpTitle    = 'Как пользоваться Самогоном'
-    HelpText     = "1. Нажмите «Выбрать...» и укажите exe-файл игры. Программа запомнит его.`r`n2. Выберите режим. «Сбалансировано» рекомендуется. «Качество» даёт самую красивую картинку, FPS ниже. «Максимум FPS» даёт самый плавный ход, картинка чуть проще.`r`n3. Нажмите «Запустить». Первый запуск долго перегоняет шейдеры, это нормально.`r`n`r`nЕсли игра закрылась с ошибкой, нажмите «Собрать отчёт» и отправьте архив автору.`r`n«Исправить NVIDIA» нужно один раз и только на видеокарте NVIDIA. Программа попросит права администратора.`r`n«Открыть логи» показывает папку с журналами."
+    HelpText     = "1. Нажмите «Выбрать...» и укажите exe-файл игры. Программа запомнит его.`r`n2. Выберите режим. «Сбалансировано» рекомендуется. «Качество» даёт самую красивую картинку, FPS ниже. «Максимум FPS» даёт самый плавный ход, картинка чуть проще.`r`n3. Нажмите «Запустить». Первый запуск долго перегоняет шейдеры, это нормально.`r`n`r`nЕсли игра закрылась с ошибкой, нажмите «Собрать отчёт» и отправьте архив автору.`r`n«Исправить NVIDIA» нужно один раз и только на видеокарте NVIDIA. Программа попросит права администратора.`r`n«Открыть логи» показывает папку с журналами.`r`n`r`nСамогон — неофициальный форк AURA, основан на larp."
     ClrLinkSkip  = 'Пропущено папок кэша: {0}. Они оказались ссылками (junction/симлинк), по ссылкам лаунчер ничего не удаляет. Проверьте эти папки вручную.'
     FixHashWarn  = 'ВНИМАНИЕ: файл исправления изменился с прошлого запуска (хэш не совпадает с logs\fix-hash.txt). Если вы не обновляли пакет, не запускайте его.'
     FixChanged   = 'Файлы изменились после подтверждения, запуск отменён. Проверьте пакет и попробуйте ещё раз.'
@@ -111,7 +159,7 @@ $S = @{
     PkgWarn      = 'Не хватает файлов апскейлера: {0}. Скопируйте папки fsr, D3D12, xess из официального релиза AURA в bin.'
     WarnFgFsr    = 'Генерация кадров работает вместе с апскейлером FSR: выберите FSR.'
     WarnChance   = 'ChanceScale работает с масштабом 0.77 — 0.5; при нативном масштабе картинка будет растянута.'
-    KnownBuild   = 'Версия игры не поддерживается: AURA работает только с версией игры b99f876b. Возьмите файлы игры этой версии и выберите exe заново.'
+    KnownBuild   = 'Версия игры не поддерживается: Самогон работает только с версией игры b99f876b. Возьмите файлы игры этой версии и выберите exe заново.'
     KnownAmd     = 'Это версия для NVIDIA, а у вас видеокарта AMD. Нужна версия «AURA AMD» (RX 6000 и новее) или «AURA RX 580» (RX 580 / RX 570). RX 5000 и Vega не работают.'
     KnownNv      = 'Ваша видеокарта NVIDIA не поддерживается. Нужна GTX 16xx или RTX. Если карта подходит, обновите драйвер NVIDIA. GTX 10xx и старше не работают.'
     KnownDevice  = 'Видеокарта перестала отвечать (0x887A0005). Нажмите «Исправить NVIDIA (администратор)», обновите драйвер, выключите генерацию кадров. Если повторится, уменьшите stream_budget в options.ini (например, 1800).'
@@ -122,12 +170,17 @@ $S = @{
     KnownGeneric = 'Игра закрылась с ошибкой, причина не распознана. Нажмите «Собрать отчёт» и отправьте архив автору.'
     LaunchFail   = 'Не удалось запустить игру: {0}. Подробности записаны в logs\launcher.log.'
     ProblemTitle = 'Самогон'
-    OptToggleShow = 'Оптимизации (всё выключено по умолчанию)  ▼'
-    OptToggleHide = 'Оптимизации (всё выключено по умолчанию)  ▲'
+    OptToggleShow = 'Оптимизации (по умолчанию выключено, кроме подсказки для Ryzen)  ▼'
+    OptToggleHide = 'Оптимизации (по умолчанию выключено, кроме подсказки для Ryzen)  ▲'
     LblPrio      = 'Приоритет игры'
     PrioLabels   = @('Как у лаунчера (выше обычного)', 'Обычный', 'Высокий')
     PrioNote     = 'Ставится после старта игры.'
     ChkAffinity  = 'Только физические ядра (без SMT): подсказка для Ryzen, по умолчанию выключено'
+    ChkAffinityRyzen = 'Только физические ядра (без SMT): включено автоматически, найден процессор Ryzen'
+    AffWait      = 'Привязка к физическим ядрам включится после первой перегонки шейдеров.'
+    AffApplied   = 'Привязка к физическим ядрам включена.'
+    AffNow       = 'Привязка к физическим ядрам включена сразу (кэш шейдеров готов).'
+    AffLater     = 'Кэш шейдеров ещё не собран: привязка к физическим ядрам включится после перегонки шейдеров.'
     AffinityOff  = 'Только физические ядра: SMT не найден, настройка не применяется.'
     AffinityDone = 'Игра привязана к физическим ядрам (маска {0}).'
     AffinityFail = 'Не удалось привязать игру к ядрам: {0}.'
@@ -194,10 +247,73 @@ $auraExe    = Join-Path $bin 'aura.exe'
 $diagScript = Join-Path $bin 'aura-diag.ps1'
 $fixCmd     = Join-Path $here 'fix-nvidia-crash-ADMIN.cmd'
 
+# ChanceScale предлагается только если пакет его поддерживает: есть файл модели
+# и в aura.exe есть строка LARP_CHANCESCALE_PATH. Результат поиска по файлу кэшируется (размер + время изменения).
+function Test-FileContainsAscii([string]$path, [string]$needle) {
+    $nb = [Text.Encoding]::ASCII.GetBytes($needle)
+    $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $chunk = 4MB
+        $buf = New-Object byte[] ($chunk + $nb.Length)
+        $carry = 0
+        while ($true) {
+            $n = $fs.Read($buf, $carry, $chunk)
+            if ($n -le 0) { break }
+            $total = $carry + $n
+            $idx = [SamogonSearch]::IndexOf($buf, $total, $nb)
+            if ($idx -ge 0) { return $true }
+            $carry = [Math]::Min($nb.Length - 1, $total)
+            [Array]::Copy($buf, $total - $carry, $buf, 0, $carry)
+        }
+        return $false
+    } finally { $fs.Dispose() }
+}
+
+function Get-ChanceScaleSupport {
+    $r = @{ Offered = $false; Model = $false; InExe = $false; Cached = $false }
+    $d = Join-Path $bin 'chancescale'
+    $r.Model = ((Test-Path -LiteralPath (Join-Path $d 'chancescale_fast.csfr')) -or (Test-Path -LiteralPath (Join-Path $d 'chancescale.csm')))
+    if (-not (Test-Path -LiteralPath $auraExe)) { return $r }
+    $fi = Get-Item -LiteralPath $auraExe
+    $key = ('{0}|{1}' -f $fi.Length, $fi.LastWriteTimeUtc.Ticks)
+    $cacheFile = Join-Path $logsDir 'chancescale-probe.txt'
+    try {
+        if (Test-Path -LiteralPath $cacheFile) {
+            $parts = (Get-Content -LiteralPath $cacheFile -TotalCount 1) -split '\|'
+            if ($parts.Count -eq 3 -and (($parts[0] + '|' + $parts[1]) -eq $key)) { $r.InExe = ($parts[2] -eq '1'); $r.Cached = $true }
+        }
+    } catch { }
+    if (-not $r.Cached) {
+        try {
+            $r.InExe = Test-FileContainsAscii $auraExe 'LARP_CHANCESCALE_PATH'
+            if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null }
+            [IO.File]::WriteAllText($cacheFile, ($key + '|' + $(if ($r.InExe) { '1' } else { '0' })))
+        } catch { }
+    }
+    $r.Offered = ($r.Model -and $r.InExe)
+    return $r
+}
+
+# Процессор: Ryzen с SMT (логических вдвое больше физических)
+function Get-CpuInfo {
+    $r = @{ Name = ''; Vendor = ''; Cores = 0; Logical = 0; IsRyzen = $false; Smt = $false }
+    try {
+        $cpu = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
+        $r.Name = ([string]$cpu.Name).Trim(); $r.Vendor = [string]$cpu.Manufacturer
+        $r.Cores = [int]$cpu.NumberOfCores; $r.Logical = [int]$cpu.NumberOfLogicalProcessors
+        $r.IsRyzen = (($r.Name -match 'Ryzen') -or ($r.Vendor -eq 'AuthenticAMD'))
+        $r.Smt = ($r.Cores -ge 1 -and $r.Logical -eq 2 * $r.Cores)
+    } catch { }
+    return $r
+}
+
 # Варианты для списков (значение и подпись стоят в одном порядке)
 $FpsValues   = @('30', '40', '60')
 $ScaleValues = @('native', '0.77', '0.67', '0.58', '0.5')
-$UpValues    = @('off', 'fsr', 'chancescale')
+$script:ChanceInfo = Get-ChanceScaleSupport
+$UpValues    = @('off', 'fsr')
+if ($script:ChanceInfo.Offered) { $UpValues += 'chancescale' }
+$script:CpuInfo = Get-CpuInfo
 $FgValues    = @('off', 'mvfg', 'xess')
 $ResValues   = @('default', '720p', '936p', '1080p', '1440p', '2160p')
 $WinValues   = @('windowed', 'borderless')
@@ -211,6 +327,7 @@ $Presets = @{
 
 $script:Proc = $null
 $script:GamePid = 0
+$script:AffState = ''
 $script:DiagProc = $null
 $script:DiagStart = [datetime]::MinValue
 $script:Applying = $false
@@ -524,17 +641,55 @@ function Get-PowerPlan {
     return $r
 }
 
-# Маска физических ядер (без SMT): чётные логические процессоры; $null, если SMT не найден
+# Маска физических ядер (без SMT) по реальной топологии процессора; $null, если SMT не найден
 function Get-PhysicalCoreMask {
     try {
-        $cpu = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
-        $cores = [int]$cpu.NumberOfCores
-        $logical = [int]$cpu.NumberOfLogicalProcessors
-        if ($cores -lt 1 -or $logical -ne 2 * $cores -or $logical -gt 62) { return $null }
-        $mask = [int64]0
-        for ($i = 0; $i -lt $cores; $i++) { $mask = $mask -bor ([int64]1 -shl (2 * $i)) }
-        return $mask
+        $ci = $script:CpuInfo
+        if (-not $ci.Smt -or $ci.Logical -gt 62) { return $null }
+        $m = [SamogonTopo]::PhysicalMask()
+        if ($m -le 0) {
+            # запасной путь: чётные логические процессоры
+            $m = [int64]0
+            for ($k = 0; $k -lt $ci.Cores; $k++) { $m = $m -bor ([int64]1 -shl (2 * $k)) }
+        }
+        return [int64]$m
     } catch { return $null }
+}
+
+# Кэш шейдеров пакета «тёплый», если в cache не меньше 2000 файлов
+function Test-PipelineCacheWarm {
+    $d = Join-Path $here 'cache'
+    if (-not (Test-Path -LiteralPath $d -PathType Container)) { return $false }
+    $n = 0
+    try {
+        foreach ($f in (New-Object IO.DirectoryInfo($d)).EnumerateFiles('*', [IO.SearchOption]::AllDirectories)) { $n++; if ($n -ge 2000) { return $true } }
+    } catch { }
+    return $false
+}
+
+function Test-ShadersDone {
+    if (-not (Test-Path -LiteralPath $playLog)) { return $false }
+    try {
+        $fs = [IO.File]::Open($playLog, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $len = [Math]::Min([int64]$fs.Length, [int64]1MB)
+            $fs.Seek(-$len, [IO.SeekOrigin]::End) | Out-Null
+            $b = New-Object byte[] $len
+            $n = $fs.Read($b, 0, $len)
+            return ([Text.Encoding]::UTF8.GetString($b, 0, $n) -match 'every queued one is made')
+        } finally { $fs.Dispose() }
+    } catch { return $false }
+}
+
+function Set-GameAffinity([int]$gamePid) {
+    $mask = Get-PhysicalCoreMask
+    if ($null -eq $mask) { Write-LauncherLog $S.AffinityOff; return $false }
+    try {
+        $proc = Get-Process -Id $gamePid -ErrorAction Stop
+        $proc.ProcessorAffinity = [IntPtr]$mask
+        Write-LauncherLog ($S.AffinityDone -f ('0x{0:X}' -f $mask))
+        return $true
+    } catch { Write-LauncherLog ($S.AffinityFail -f $_.Exception.Message); return $false }
 }
 
 function Get-OptChoices {
@@ -554,14 +709,13 @@ function Set-GameTuning([int]$gamePid) {
     if ($o.Priority -eq 'High') { $cls = [Diagnostics.ProcessPriorityClass]::High }
     try { $proc.PriorityClass = $cls; Write-LauncherLog ('priority: ' + $cls) } catch { Write-LauncherLog ('priority failed: ' + $_.Exception.Message) }
     if ($o.Affinity) {
-        $mask = Get-PhysicalCoreMask
-        if ($null -eq $mask) { Write-LauncherLog $S.AffinityOff }
-        else {
-            try {
-                $proc.ProcessorAffinity = [IntPtr]$mask
-                $txt = '0x{0:X}' -f $mask
-                Write-LauncherLog ($S.AffinityDone -f $txt)
-            } catch { Write-LauncherLog ($S.AffinityFail -f $_.Exception.Message) }
+        if ($null -eq (Get-PhysicalCoreMask)) { Write-LauncherLog $S.AffinityOff }
+        elseif (Test-PipelineCacheWarm) {
+            if (Set-GameAffinity $gamePid) { $script:AffState = 'applied'; Write-LauncherLog $S.AffNow }
+        } else {
+            # первая перегонка шейдеров использует все потоки: маску включим после неё
+            $script:AffState = 'pending'
+            Write-LauncherLog $S.AffLater
         }
     }
 }
@@ -668,7 +822,14 @@ function Get-Choices {
 function Set-Choices([hashtable]$c) {
     $ui.Fps.SelectedIndex = [Math]::Max(0, [array]::IndexOf($FpsValues, $c.Fps))
     $ui.Scale.SelectedIndex = [Math]::Max(0, [array]::IndexOf($ScaleValues, $c.Scale))
-    $ui.Up.SelectedIndex = [Math]::Max(0, [array]::IndexOf($UpValues, $c.Upscaler))
+    $upIdx = [array]::IndexOf($UpValues, $c.Upscaler)
+    if ($upIdx -lt 0 -and $c.Upscaler -eq 'chancescale') {
+        # сохранённый выбор ChanceScale, а пакет его не поддерживает: берём FSR
+        $upIdx = [array]::IndexOf($UpValues, 'fsr')
+        Write-LauncherLog $S.ChanceFallback
+        Set-Status $S.ChanceFallback 'warn'
+    }
+    $ui.Up.SelectedIndex = [Math]::Max(0, $upIdx)
     $ui.Fg.SelectedIndex = [Math]::Max(0, [array]::IndexOf($FgValues, $c.FrameGen))
     $ui.Rt.Checked = [bool]$c.SoftRt
     $ui.Res.SelectedIndex = [Math]::Max(0, [array]::IndexOf($ResValues, $c.Res))
@@ -1488,6 +1649,7 @@ function Start-Game {
         return
     }
     $script:GamePid = 0
+    $script:AffState = ''
     Set-Progress -Marquee
     Set-Status $S.Starting 'info'
     Set-BusyState $true
@@ -1499,6 +1661,7 @@ function Finish-Game {
     try { $code = $script:Proc.ExitCode } catch { Write-LauncherLog ('exit code: ' + $_.Exception.Message) }
     $script:Proc = $null
     $script:GamePid = 0
+    $script:AffState = ''
     $kept = Join-Path $oldDir ('play-samogon-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
     $text = ''
     try {
@@ -1557,13 +1720,19 @@ function Update-Progress {
                     }
                 } catch { }
             }
+            if ($script:AffState -eq 'pending' -and $script:GamePid -ne 0 -and (Test-ShadersDone)) {
+                if (Set-GameAffinity $script:GamePid) { $script:AffState = 'applied' } else { $script:AffState = 'failed' }
+            }
+            $affNote = ''
+            if ($script:AffState -eq 'pending') { $affNote = ' ' + $S.AffWait }
+            elseif ($script:AffState -eq 'applied') { $affNote = ' ' + $S.AffApplied }
             $pct = Read-LogPercent
             if ($null -ne $pct -and $pct -lt 100) {
                 Set-Progress ([int][Math]::Round($pct * 10))
-                Set-Status ($S.Compiling -f ([Math]::Round($pct, 1))) 'info'
+                Set-Status (($S.Compiling -f ([Math]::Round($pct, 1))) + $affNote) 'info'
             } elseif ($script:GamePid -ne 0) {
                 Set-Progress 1000
-                Set-Status $S.Running 'ok'
+                Set-Status ($S.Running + $affNote) 'ok'
             } else {
                 Set-Progress -Marquee
                 Set-Status $S.Starting 'info'
@@ -1661,7 +1830,7 @@ function New-MainForm {
     $ui.Lower = @()
 
     $form = New-Object Windows.Forms.Form
-    $form.Text = $S.Title + ' — AURA'
+    $form.Text = $S.Title
     $form.StartPosition = 'CenterScreen'
     $form.FormBorderStyle = 'FixedSingle'
     $form.MaximizeBox = $false
@@ -1813,7 +1982,7 @@ function New-MainForm {
     }
     $ui.Fps = New-Combo ([string[]]$S.FpsLabels) 200 $rowY[0] 180
     $ui.Scale = New-Combo ([string[]]$S.ScaleLabels) 200 $rowY[1] 380
-    $ui.Up = New-Combo ([string[]]$S.UpLabels) 200 $rowY[2] 380
+    $ui.Up = New-Combo ([string[]]@($S.UpLabels | Select-Object -First $UpValues.Count)) 200 $rowY[2] 380
     $ui.Fg = New-Combo ([string[]]$S.FgLabels) 200 $rowY[3] 380
     foreach ($cb in @($ui.Fps, $ui.Scale, $ui.Up, $ui.Fg)) {
         $cb.Add_SelectedIndexChanged({ Invoke-Safe { Update-Warnings } })
@@ -1896,6 +2065,10 @@ function New-MainForm {
     $ui.OptBox.Controls.Add((New-Lbl $S.PrioNote 600 4 226 24 $fSmall $cMuted))
 
     $ui.Aff = New-Toggle $S.ChkAffinity 16 34 808 26 $fSmall
+    if ($script:CpuInfo.IsRyzen -and $script:CpuInfo.Smt) {
+        $ui.Aff.Text = $S.ChkAffinityRyzen
+        $ui.Aff.Checked = $true
+    }
     $ui.OptBox.Controls.Add($ui.Aff)
 
     $ui.PowerLbl = New-Lbl '' 18 68 560 40 $fSmall $cMuted
@@ -2130,6 +2303,11 @@ try {
         Write-Output ('OPT: priority=' + $oc.Priority + ' (default = AboveNormal, как раньше)')
         Write-Output ('OPT: affinity_physical_only=' + $oc.Affinity)
         Write-Output ('OPT: frame_hints_log=' + $oc.Hints)
+        $ci = $script:CpuInfo
+        Write-Output ('CPU: name=' + $ci.Name + ' vendor=' + $ci.Vendor + ' cores=' + $ci.Cores + ' logical=' + $ci.Logical + ' ryzen=' + $ci.IsRyzen + ' smt=' + $ci.Smt)
+        Write-Output ('CPU: affinity option default on = ' + $oc.Affinity + '; pipeline cache warm = ' + (Test-PipelineCacheWarm) + ' (mask applies ' + $(if (Test-PipelineCacheWarm) { 'immediately' } else { 'after the shaders are made' }) + ')')
+        $ci2 = $script:ChanceInfo
+        Write-Output ('CHANCESCALE: model_file=' + $ci2.Model + ' LARP_CHANCESCALE_PATH_in_exe=' + $ci2.InExe + ' cached=' + $ci2.Cached + ' offered=' + $ci2.Offered + ' upscaler_items=' + ($UpValues -join ','))
         $mk = Get-PhysicalCoreMask
         if ($null -eq $mk) { Write-Output 'OPT: physical_core_mask=none (SMT not found)' } else { Write-Output ('OPT: physical_core_mask=0x{0:X}' -f $mk) }
         $pp = Get-PowerPlan
