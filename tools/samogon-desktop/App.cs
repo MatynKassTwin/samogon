@@ -41,9 +41,9 @@ internal sealed class App {
         bool test=args.Length==2&&args[0]=="--preview";
         try {
             var application=new Application();
-            // This process only hosts the static launcher. The game has its own process.
+            // This process only hosts the launcher. The game has its own process.
             RenderOptions.ProcessRenderMode=RenderMode.SoftwareOnly;
-            using (var mutex = new Mutex(false,@"Local\Samogon.Desktop.v1")) {
+            using (var mutex = new Mutex(false,@"Local\Samogon.Desktop.v2."+Session.PackageKey(PackageFolder()))) {
                 bool acquired=test;
                 try {if(!test)acquired=mutex.WaitOne(0);}catch(AbandonedMutexException){acquired=true;}
                 if(!acquired) {
@@ -70,11 +70,81 @@ internal sealed class App {
     void Error(Exception e) {MessageBox.Show(w,e.GetBaseException().Message,"Samogon Launcher",MessageBoxButton.OK,MessageBoxImage.Warning);}
     void ActionFor(string button,Action a){B(button).Click+=(o,e)=>{try {a();}catch(Exception x){Error(x);}};}
     static string Read(string name){return Session.ReadResource(name+".xaml");}
-    void Init(bool test) {
-        preview=test; updating=true;
+    static string PackageFolder(){
         string folder=AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
         string local=Session.ReadResource("Package").Trim();
         if(!File.Exists(Path.Combine(folder,@"bin\perf720\aura.exe")) && Directory.Exists(local))folder=local;
+        return folder;
+    }
+    Harbor harbor;
+    bool keys;
+    static readonly int MenuIndex=Array.FindIndex(Tuning.All,d=>d.Key=="SAMOGON_MENU");
+    void Motion(){
+        if(harbor==null)return;
+        var scroll=Find<ScrollViewer>("Scroll");
+        harbor.Update(Harbor.Visible(s.Effects, w.IsActive && !keys, w.WindowState!=WindowState.Minimized,
+            Find<StackPanel>("Home").IsVisible && scroll.VerticalOffset<Find<Border>("Hero").ActualHeight,
+            running,SystemParameters.ClientAreaAnimation && !SystemParameters.HighContrast,preview));
+    }
+    void Layout(){
+        bool small=((FrameworkElement)w.Content).ActualHeight<654;
+        Find<Border>("Hero").Height=running?(small?116:148):(small?125:190);
+        T("HeroSize").FontSize=small?31:37;
+        foreach(var p in profiles)if(p!=null)p.Height=small?73:90;
+        Find<FrameworkElement>("ProfileHeading").Margin=small?new Thickness(0,9,0,8):new Thickness(0,19,0,12);
+        var game=Find<Border>("GameBox");
+        game.Padding=new Thickness(17,small?8:14,17,small?8:14);
+        game.Margin=new Thickness(0,small?10:18,0,0);
+        Motion();
+    }
+    void KeySheet(bool open){
+        keys=open;
+        Find<Grid>("KeySheet").Visibility=open?Visibility.Visible:Visibility.Collapsed;
+        Find<Grid>("PageHeader").IsEnabled=Find<ScrollViewer>("Scroll").IsEnabled=Find<Border>("ControlBox").IsEnabled=Find<Border>("Sidebar").IsEnabled=!open;
+        if(open){
+            KeyText();
+            B("KeysClose").Focus();
+        }else B("KeysHelp").Focus();
+        Motion();
+    }
+    void KeyText(){
+        bool editable=s.Tune.Pick[MenuIndex]==0;
+        C("MenuEdit").IsChecked=editable;
+        C("MenuEdit").IsEnabled=!running;
+        T("KeyNote").Text=(editable?"Если вкладок нет, переключите стиль меню с классического на новый.":"Часть параметров закреплена профилем лаунчера.")+
+            (running?" Настройки запуска доступны после выхода из игры.":" Переключатель действует со следующего запуска.");
+    }
+    void SetupHarbor(){
+        harbor=new Harbor(Find<Panel>("Illustration"));
+        w.Activated+=delegate{Motion();};w.Deactivated+=delegate{Motion();};
+        w.StateChanged+=delegate{Motion();};
+        w.SizeChanged+=delegate{Layout();};
+        w.Closed+=delegate{harbor.Dispose();};
+        Find<ScrollViewer>("Scroll").ScrollChanged+=delegate{Motion();};
+        Find<StackPanel>("Home").IsVisibleChanged+=delegate{Motion();};
+        ActionFor("KeysHelp",()=>KeySheet(true));ActionFor("KeysClose",()=>KeySheet(false));
+        w.PreviewKeyDown+=(o,e)=>{
+            var key=e.Key==System.Windows.Input.Key.System?e.SystemKey:e.Key;
+            if(System.Windows.Input.Keyboard.Modifiers!=System.Windows.Input.ModifierKeys.None)return;
+            if(key==System.Windows.Input.Key.F10 || (keys && key==System.Windows.Input.Key.Escape)){
+                if(!e.IsRepeat)KeySheet(!keys);
+                e.Handled=true;
+            }
+        };
+        C("Effects").Click+=delegate{
+            if(updating)return;
+            s.Effects=C("Effects").IsChecked==true;
+            Motion();if(!preview)s.Save();
+        };
+        C("MenuEdit").Click+=delegate{
+            if(running||updating)return;
+            s.Tune.Pick[MenuIndex]=C("MenuEdit").IsChecked==true?0:1;
+            ShowGroup(category);Refresh(true);
+        };
+    }
+    void Init(bool test) {
+        preview=test; updating=true;
+        string folder=PackageFolder();
         s=new Session(folder);s.Load();
         w=(Window)XamlReader.Parse(Read("Shell").Replace("THEME_RESOURCES",Read("Theme")));
         var icon=(DrawingImage)XamlReader.Parse(Read("Still"));icon.Freeze();
@@ -153,6 +223,7 @@ internal sealed class App {
         w.Closing+=(o,e)=>{
             if(running && MessageBox.Show(w,"Игра продолжит работу. Автоматический отчёт за этот сеанс не будет создан. Закрыть лаунчер?","Samogon",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)e.Cancel=true;
         };
+        SetupHarbor();
         updating=false;Show(0);Refresh(false);
         if(test)Hardware(true); else ThreadPool.QueueUserWorkItem(delegate{Hardware(false);});
     }
@@ -255,13 +326,16 @@ internal sealed class App {
             T("GamePath").Text=preview?"Выбран 64-разрядный файл игры":(String.IsNullOrWhiteSpace(s.Game)?"Укажите основной EXE-файл":s.Game);
             T("GamePath").ToolTip=preview?null:s.Game;
             var err=s.Problem();
+            T("State").ToolTip=err;
             T("State").Text=running?"Игра запущена":(err??"Всё готово");
             Find<System.Windows.Shapes.Ellipse>("StateDot").Fill=Color(err==null?"#68DAB2":"#FFB36B");
             T("FooterTitle").Text=running?"Игра запущена":(err??mode+"   ·   "+Session.Sizes[scale]);
             T("FooterText").Text=running?live.Summary:(err==null?gen+"    /    "+(s.Reserve?"Резерв для системы":"Цель "+Session.Options[6][s.Pick[6]])+"    /    "+Session.Options[2][s.Pick[2]]:"Проверьте папку Samogon и путь к игре.");
             Find<Border>("LivePanel").Visibility=running?Visibility.Visible:Visibility.Collapsed;
             Find<StackPanel>("LaunchOptions").Visibility=running?Visibility.Collapsed:Visibility.Visible;
-            Find<Border>("Hero").Height=running?148:190;
+            C("Effects").IsChecked=s.Effects;
+            if(keys)KeyText();
+            Layout();
             B("Run").IsEnabled=running||err==null;
             T("PlayLabel").Text=running?"Закрыть игру":"Запустить";
             Find<System.Windows.Shapes.Path>("PlayIcon").Visibility=running?Visibility.Collapsed:Visibility.Visible;
@@ -381,6 +455,10 @@ internal sealed class App {
     void Preview(string dest){
         Directory.CreateDirectory(dest);
         w.ShowInTaskbar=false;w.ShowActivated=false;w.WindowStartupLocation=WindowStartupLocation.Manual;w.Left=-12000;w.Top=-12000;w.Show();
+        for(int i=0;i<128;i++){
+            bool active=Harbor.Visible((i&1)!=0,(i&2)!=0,(i&4)!=0,(i&8)!=0,(i&16)!=0,(i&32)!=0,(i&64)!=0);
+            if(active!=(i==47))throw new Exception("Animation visibility mismatch");
+        }
         for(int j=0;j<2;j++){
             w.Width=j==0?1150:878; w.Height=j==0?785:610;
             for(int i=0;i<pages.Length+2;i++) {
@@ -388,12 +466,27 @@ internal sealed class App {
                 if(i==2||i>=pages.Length)ShowGroup(i==2?0:i-pages.Length+1);
                 string page=i<pages.Length?pages[i]:(i==pages.Length?"Memory":"Input");
                 Snapshot(dest,page+j);
+                if(i==0){
+                    harbor.Paint(14.1);Snapshot(dest,"Lights"+j);
+                    B("KeysHelp").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    if(!keys || harbor.Active)throw new Exception("Launcher help");
+                    Snapshot(dest,"F10-"+j);
+                    bool edit=C("MenuEdit").IsChecked==true;
+                    for(int t=0;t<2;t++){
+                        C("MenuEdit").IsChecked=t==0?!edit:edit;
+                        C("MenuEdit").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        if(s.Plan().EnvironmentVariables["SAMOGON_MENU"]!=(C("MenuEdit").IsChecked==true?"1":"0"))throw new Exception("Menu choice");
+                    }
+                    B("KeysClose").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    if(keys)throw new Exception("Launcher help close");
+                }
             }
             // Synthetic snapshots exercise both widths without launching the title.
             live=new LiveProgress();running=true;Refresh(false);Show(0);
             live.Feed("in earlier runs are queued listed=12000 queued=12000 quad_mask_variants=200\n"+
                 "host: 30.0 fps, 33.3 ms/frame (copies), 14 draws/frame (4700 being made)\n",0);
             ShowLive();Snapshot(dest,"Warmup"+j);
+            if(harbor.Active || C("MenuEdit").IsEnabled && keys)throw new Exception("Running state");
             live.Feed("every queued one is made, the title gets its input made=12200\n"+
                 "host: 30.0 fps, 33.3 ms/frame (copies), 14 draws/frame (2500 being made)\n",0);
             ShowLive();Snapshot(dest,"World"+j);

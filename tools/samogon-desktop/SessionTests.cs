@@ -173,10 +173,13 @@ internal static class SessionTests {
         old=new Session(s.Root);old.Load();
         Check(old.Game==missing && old.Problem()!=null,"missing saved EXE never launches the legacy copy");
         File.WriteAllLines(legacy,new[]{s.Root,Path.Combine(s.Root,"old.exe")},Encoding.UTF8);
-        s.Preset(2);s.Detailed=true;s.Pick[0]=5;s.Save();
+        Check(s.Effects,"idle effects default");
+        s.Preset(2);s.Detailed=true;s.Pick[0]=5;s.Effects=false;s.Save();
         var read=new Session(s.Root);read.Load();
         Check(read.Game==s.Game && read.Data==s.Data && read.Pick.SequenceEqual(s.Pick) && read.Matching==-1 && read.Detailed && read.Reserve,"profile read");
-        s.Preset(1);s.Save(); read.Load();
+        Check(!read.Effects,"idle effects stored");
+        s.Preset(1);s.Effects=true;s.Save(); read.Load();
+        Check(read.Effects,"idle effects restored");
         Check(read.Matching==1 && !read.Detailed && !read.Reserve,"profile replacement");
         File.WriteAllText(s.Config,"profile_v1=0,0,3,-2,0,0,0,0\r\nprofile_v1=0,0",Encoding.UTF8);
         read=new Session(s.Root);read.Load(); Check(read.Matching==0,"invalid profile");

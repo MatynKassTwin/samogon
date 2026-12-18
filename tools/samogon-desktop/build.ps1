@@ -22,6 +22,6 @@ if($PackageRoot){
     [IO.File]::WriteAllText("$OutDir\local-path.txt",[IO.Path]::GetFullPath($PackageRoot))
     $flags+="/resource:$OutDir\local-path.txt,Package"
 }
-& "$fx\csc.exe" @flags "$PSScriptRoot\Tuning.cs" "$PSScriptRoot\Session.cs" "$PSScriptRoot\LiveProgress.cs" "$PSScriptRoot\App.cs"
+& "$fx\csc.exe" @flags "$PSScriptRoot\Tuning.cs" "$PSScriptRoot\Session.cs" "$PSScriptRoot\LiveProgress.cs" "$PSScriptRoot\Harbor.cs" "$PSScriptRoot\App.cs"
 if($LASTEXITCODE){throw 'Samogon build failed'}
 Write-Output "$OutDir\Samogon.exe"

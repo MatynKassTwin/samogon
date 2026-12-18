@@ -14,6 +14,7 @@ internal sealed class Session {
     internal string Data {get {return Path.Combine(Root,"data",TitleId().ToString("X8",CultureInfo.InvariantCulture));}}
     internal string Game = "";
     internal bool Reserve, Detailed, Stripes;
+    internal bool Effects=true;
     internal readonly Tuning Tune=new Tuning();
     internal int[] Pick = new int[8];
     internal static readonly string[] Names = {"Баланс", "Качество", "Лёгкий"};
@@ -126,6 +127,7 @@ internal sealed class Session {
             if(key=="reserve")Reserve=v=="1";
             if(key=="details")Detailed=v=="1";
             if(key=="stripes")Stripes=v=="1";
+            if(key=="effects")Effects=v!="0";
             Tune.Read(key,v);
             if(key=="profile_v1") {
                 string[] vals=v.Split(',');
@@ -144,7 +146,7 @@ internal sealed class Session {
     internal void Save() {
         string tmp=Config+"."+Guid.NewGuid().ToString("N")+".tmp";
         File.WriteAllLines(tmp,new[]{"profile_v1="+string.Join(",",Pick),"reserve="+(Reserve?"1":"0"),
-            "details="+(Detailed?"1":"0"),"stripes="+(Stripes?"1":"0"),"game="+Game}.Concat(Tune.Lines()),Encoding.UTF8);
+            "details="+(Detailed?"1":"0"),"stripes="+(Stripes?"1":"0"),"effects="+(Effects?"1":"0"),"game="+Game}.Concat(Tune.Lines()),Encoding.UTF8);
         if(File.Exists(Config)) File.Replace(tmp,Config,null); else File.Move(tmp,Config);
     }
     static bool ExeName(string file) {
@@ -186,12 +188,15 @@ internal sealed class Session {
         } catch(System.Threading.WaitHandleCannotBeOpenedException){} catch(UnauthorizedAccessException){} catch(IOException){}
         return false;
     }
-    internal static string ShaderFolder(string appData,string installation) {
+    internal static string PackageKey(string installation) {
         string full=Path.GetFullPath(installation).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar).ToUpperInvariant();
         using(var sha=System.Security.Cryptography.SHA256.Create()){
             string key=BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(full)),0,12).Replace("-","");
-            return Path.Combine(appData,"Samogon","Warm",key,"shaders");
+            return key;
         }
+    }
+    internal static string ShaderFolder(string appData,string installation) {
+        return Path.Combine(appData,"Samogon","Warm",PackageKey(installation),"shaders");
     }
     internal ProcessStartInfo Plan() {
         // The command is constant apart from an enumerated budget. Paths only
