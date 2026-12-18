@@ -4352,7 +4352,7 @@ impl State {
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient_rdna1::on()
+            && crate::ambient_rdna1::interested(role)
         {
             self.add_indirect_light(list, role);
         }
@@ -7199,7 +7199,7 @@ impl State {
             // reflect full outdoor sky without RT (from Larp-Fall v3.0.0).
             if let Some(role @ (crate::ambient_rdna1::Role::Reflect | crate::ambient_rdna1::Role::Alpha)) =
                 p.stages.first().and_then(|s| s.shader.ambient)
-                && crate::ambient_rdna1::on()
+                && crate::ambient_rdna1::interested(role)
             {
                 self.add_indirect_light(list, role);
             }

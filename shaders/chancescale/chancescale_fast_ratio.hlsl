@@ -66,9 +66,9 @@ float Kc(float x)
 {
     x = abs(x);
     const float a = -0.5;
-    if (x <= 1.0) return (a + 2.0) * x * x * x - (a + 3.0) * x * x + 1.0;
-    if (x < 2.0)  return a * x * x * x - 5.0 * a * x * x + 8.0 * a * x - 4.0 * a;
-    return 0.0;
+    float inner = (a + 2.0) * x * x * x - (a + 3.0) * x * x + 1.0;
+    float outer = a * x * x * x - 5.0 * a * x * x + 8.0 * a * x - 4.0 * a;
+    return x <= 1.0 ? inner : (x < 2.0 ? outer : 0.0);
 }
 
 float3 SrgbEnc(float3 c)
@@ -117,8 +117,11 @@ uint TensorBucket(float3 J)
     float tr = J.x + J.y;
     float dif = sqrt((J.x - J.y) * (J.x - J.y) + 4.0 * J.z * J.z);
     float l1 = (tr + dif) * 0.5, l2 = (tr - dif) * 0.5;
-    float ang = 0.5 * atan2(2.0 * J.z, J.x - J.y);
-    int a = (int)floor((ang + 0.5 * PI) / PI * (float)NA) % (int)NA;
+    // A flat or perfectly isotropic patch has no dominant direction.
+    // Avoid atan2(0,0) and a negative table index at the -PI endpoint.
+    float ang = dif > 1e-10 ? 0.5 * atan2(2.0 * J.z, J.x - J.y) : 0.0;
+    int bin = max(0, (int)floor((ang + 0.5 * PI) / PI * (float)NA));
+    int a = bin >= (int)NA ? 0 : bin;
     float sq1 = sqrt(max(l1, 0.0)), sq2 = sqrt(max(l2, 0.0));
     int st = 0;
     float se[4] = { StrEdges.x, StrEdges.y, StrEdges.z, StrEdges.w };
@@ -172,7 +175,11 @@ void CSFR(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     {
         int x = clamp(lx0 + (int)(i % LT_N), 0, w - 1);
         int y = clamp(ly0 + (int)(i / LT_N), 0, h - 1);
+#ifdef SAMOGON_CLEAN_HDR
+        float3 c = ReadScene(InColor, int2(x, y), int2(w - 1, h - 1));
+#else
         float3 c = InColor.Load(int3(x, y, 0)).rgb;
+#endif
 #ifdef SAMOGON_HDR_FAST
         if (InMode == 2)
         {
@@ -189,10 +196,10 @@ void CSFR(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     GroupMemoryBarrierWithGroupSync();
 
     // gradient products of input pixels lx0+1 .. lx0+18 (edge padded, np.gradient at the border)
-    for (uint i = f; i < JT_N * JT_N; i += 256)
+    for (uint grad = f; grad < JT_N * JT_N; grad += 256)
     {
-        int cx = clamp(lx0 + 1 + (int)(i % JT_N), 0, w - 1);
-        int cy = clamp(ly0 + 1 + (int)(i / JT_N), 0, h - 1);
+        int cx = clamp(lx0 + 1 + (int)(grad % JT_N), 0, w - 1);
+        int cy = clamp(ly0 + 1 + (int)(grad / JT_N), 0, h - 1);
         int lx = cx - lx0, ly = cy - ly0;
 #define LYT(yy, xx) LY[(yy) * LT_N + (xx)]
         float gy = (cy == 0) ? LYT(ly + 1, lx) - LYT(ly, lx)
@@ -201,15 +208,15 @@ void CSFR(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
         float gx = (cx == 0) ? LYT(ly, lx + 1) - LYT(ly, lx)
                  : (cx == w - 1) ? LYT(ly, lx) - LYT(ly, lx - 1)
                  : 0.5 * (LYT(ly, lx + 1) - LYT(ly, lx - 1));
-        JX[i] = gx * gx; JY[i] = gy * gy; JZ[i] = gx * gy;
+        JX[grad] = gx * gx; JY[grad] = gy * gy; JZ[grad] = gx * gy;
     }
     // horizontal cubic of the luma for the 18 halo columns
-    for (uint i = f; i < LT_N * CT_N; i += 256)
+    for (uint hTap = f; hTap < LT_N * CT_N; hTap += 256)
     {
-        int r = (int)(i / CT_N), c = (int)(i % CT_N);
+        int r = (int)(hTap / CT_N), c = (int)(hTap % CT_N);
         int l0 = r * LT_N + WXb[c];
         float4 wx = WXw[c];
-        HL[i] = wx.x * LY[l0] + wx.y * LY[l0 + 1] + wx.z * LY[l0 + 2] + wx.w * LY[l0 + 3];
+        HL[hTap] = wx.x * LY[l0] + wx.y * LY[l0 + 1] + wx.z * LY[l0 + 2] + wx.w * LY[l0 + 3];
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -223,12 +230,12 @@ void CSFR(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
             }
         BK[f] = min(TensorBucket(J), (uint)(NB_MAX - 1));
     }
-    for (uint i = f; i < CT_N * CT_N; i += 256)
+    for (uint vTap = f; vTap < CT_N * CT_N; vTap += 256)
     {
-        int r = (int)(i / CT_N), c = (int)(i % CT_N);
+        int r = (int)(vTap / CT_N), c = (int)(vTap % CT_N);
         int r0 = WYb[r] * CT_N + c;
         float4 wy = WYw[r];
-        CL[i] = wy.x * HL[r0] + wy.y * HL[r0 + CT_N] + wy.z * HL[r0 + 2 * CT_N] + wy.w * HL[r0 + 3 * CT_N];
+        CL[vTap] = wy.x * HL[r0] + wy.y * HL[r0 + CT_N] + wy.z * HL[r0 + 2 * CT_N] + wy.w * HL[r0 + 3 * CT_N];
     }
     GroupMemoryBarrierWithGroupSync();
 

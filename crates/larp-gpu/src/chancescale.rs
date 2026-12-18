@@ -572,6 +572,15 @@ const CUBIC_PASSES: [Pass; 2] = [
     (include_str!("chancescale_cubic.hlsl"), windows::core::s!("CSCubic")),
     (SOURCE, windows::core::s!("CSBlit")),
 ];
+const CLEAN_FAST: [Pass; 2] = [
+    (concat!(include_str!("samogon_hdr.hlsl"), "\n#define SAMOGON_HDR_FAST 1\n",
+        include_str!("../../../shaders/chancescale/chancescale_fast_ratio.hlsl")), windows::core::s!("CSFR")),
+    FAST_HDR_PASSES[1],
+];
+const CLEAN_CUBIC: [Pass; 2] = [
+    (concat!(include_str!("samogon_hdr.hlsl"), "\n", include_str!("chancescale_cubic.hlsl")), windows::core::s!("CSCubic")),
+    CUBIC_PASSES[1],
+];
 /// `numthreads` of all the entries.
 const GROUP: u32 = 16;
 
@@ -1015,7 +1024,10 @@ impl Shared {
 fn pipelines(device: &ID3D12Device, model: &Loaded) -> Result<Arc<Shared>, String> {
     static PIPELINES: OnceLock<Result<Arc<Shared>, String>> = OnceLock::new();
     PIPELINES.get_or_init(|| {
+        let clean = desktop_fast() && std::env::var("SAMOGON_HDR_GUARD").as_deref() == Ok("1");
         let passes: &[Pass] = match model {
+            Loaded::Fast(_) if clean => &CLEAN_FAST,
+            Loaded::Cubic if clean => &CLEAN_CUBIC,
             Loaded::Fast(_) if desktop_fast() => &FAST_HDR_PASSES,
             Loaded::Fast(_) => &FAST_PASSES,
             Loaded::High(_) => &HIGH_PASSES,
@@ -1920,7 +1932,7 @@ mod tests {
     /// The compiler the pass uses at run time (`crate::host::compile`, `D3DCompile`), on the shader as embedded.
     #[test]
     fn the_shader_compiles_for_all_entries_at_cs_5_1() {
-        for (source, entry) in HIGH_PASSES.into_iter().chain(FAST_PASSES).chain(FAST_HDR_PASSES).chain(CUBIC_PASSES) {
+        for (source, entry) in HIGH_PASSES.into_iter().chain(FAST_PASSES).chain(FAST_HDR_PASSES).chain(CUBIC_PASSES).chain(CLEAN_FAST).chain(CLEAN_CUBIC) {
             let code = crate::host::compile(source, entry, windows::core::s!("cs_5_1"));
             let name = unsafe { entry.to_string() }.unwrap();
             let code = code.unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1939,7 +1951,7 @@ mod tests {
             return;
         }
         let device = device.unwrap();
-        for passes in [&HIGH_PASSES[..], &FAST_PASSES[..], &FAST_HDR_PASSES[..], &CUBIC_PASSES[..]] {
+        for passes in [&HIGH_PASSES[..], &FAST_PASSES[..], &FAST_HDR_PASSES[..], &CUBIC_PASSES[..], &CLEAN_FAST[..], &CLEAN_CUBIC[..]] {
             let shared = Shared::new(&device, passes).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(shared.pipelines.len(), passes.len());
             assert_eq!(shared.blit, passes.len() - 1);
