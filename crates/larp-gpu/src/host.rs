@@ -14812,6 +14812,18 @@ impl Headline {
     }
 }
 
+/// The report already sorts its title-frame intervals (in microseconds).
+/// Count actual late frames, including a frame exactly on a boundary.
+fn late_frame_counts(sorted: &[u32]) -> [usize; 3] {
+    [100_000, 250_000, 1_000_000].map(|us| sorted.len() - sorted.partition_point(|&dt| dt < us))
+}
+
+#[test]
+fn late_frames_include_boundaries_and_are_nested() {
+    assert_eq!(late_frame_counts(&[]), [0; 3]);
+    assert_eq!(late_frame_counts(&[16_667, 99_999, 100_000, 249_999, 250_000, 1_000_000]), [4, 2, 1]);
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -14866,12 +14878,14 @@ impl Meter {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
             steps.sort_unstable();
+            let [late, stalled, frozen] = late_frame_counts(&times);
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
+                 ge100ms={late} ge250ms={stalled} ge1000ms={frozen}",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -15222,6 +15236,10 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            if crate::gpuprofile::enabled() {
+                crate::hostmem::profile();
+                crate::pipeline::profile();
+            }
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

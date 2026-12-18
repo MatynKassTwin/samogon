@@ -1808,6 +1808,13 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// Optional sample for the release GPU profiler. Never hold up a present
+/// on the texture streaming workers for a diagnostic.
+pub(crate) fn try_kept_bytes() -> Option<u64> {
+    let m = MIPS.try_lock().ok()?;
+    Some(m.as_ref().map_or(0, |m| m.store.kept_bytes))
+}
+
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {

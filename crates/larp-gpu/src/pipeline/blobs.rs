@@ -741,6 +741,22 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
     (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
 }
 
+/// Cumulative worker times, including jobs other threads wait for. A sum
+/// across workers is not elapsed wall time. Reading includes validation.
+pub(super) fn profile(blocked_ms: f64) {
+    let total_ms = |timings: &[Timed]| {
+        timings.iter().map(|t| t.0[1].load(Relaxed)).sum::<u64>() as f64 / 1e3
+    };
+    let reads = &COUNTS.read;
+    tracing::info!(
+        "Samogon PSO: reads={} read_ms={:.2} read_worst_ms={:.2} cached={} cached_ms={:.2} \
+         compiled={} compiled_ms={:.2} wait_ms={blocked_ms:.2}",
+        reads.n(), total_ms(std::slice::from_ref(reads)), reads.0[2].load(Relaxed) as f64 / 1e3,
+        COUNTS.with_blob.iter().map(Timed::n).sum::<u64>(), total_ms(&COUNTS.with_blob),
+        COUNTS.without.iter().map(Timed::n).sum::<u64>(), total_ms(&COUNTS.without),
+    );
+}
+
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 

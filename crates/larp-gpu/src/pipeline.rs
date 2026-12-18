@@ -978,6 +978,11 @@ pub(crate) fn save_lists_soon() {
     blobs::save_soon();
 }
 
+/// Snapshot disk, driver and waiting counters alongside the GPU profile.
+pub(crate) fn profile() {
+    blobs::profile(make::blocked_ms());
+}
+
 /// The pipelines' part of the report when the host device is removed
 /// (`blobs::removal_note`).
 pub(crate) fn removal_note() -> String {

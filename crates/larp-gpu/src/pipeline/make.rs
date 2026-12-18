@@ -890,7 +890,7 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 
 /// [`BLOCKED_US`] in ms, for the log.
-fn blocked_ms() -> f64 {
+pub(super) fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
 

@@ -342,6 +342,26 @@ pub(crate) fn now() -> Account {
     Account { pools, free, streamed_free }
 }
 
+/// A low-frequency sample for the same interval as the GPU profile.
+/// Free space belongs to existing heaps. Kept mips are a subset of
+/// streamed textures, not additional allocations. -1 means lock busy.
+pub(crate) fn profile() {
+    let snap = now();
+    let card = Place::Card as usize;
+    let mb = |b: u64| b >> 20;
+    let pool = |p: Pool| mb(snap.pools[p as usize][card]);
+    let kept = crate::mips::try_kept_bytes().map_or(-1, |b| mb(b) as i64);
+    tracing::info!(
+        "Samogon memory: card_mib={} stream_mib={} textures_mib={} geometry_mib={} copies_mib={} \
+         bind_mib={} ray_mib={} alias_mib={} framegen_mib={} fed_mib={} free_card={} free_stream={} \
+         kept_mips={kept} copies_pc_mib={}",
+        mb(snap.total(Place::Card)), pool(Pool::Streamed), pool(Pool::Textures), pool(Pool::Geometry),
+        pool(Pool::Copies), pool(Pool::Bind), pool(Pool::RayTracing), pool(Pool::AliasPool),
+        pool(Pool::FrameGen), pool(Pool::FedHeap), mb(snap.free[card]), mb(snap.streamed_free),
+        mb(snap.pools[Pool::Copies as usize][Place::Pc as usize]),
+    );
+}
+
 /// The title's write-combined heap's allocator object, 0 until named
 /// ([`title_wc_heap`]).
 static TITLE_WC_HEAP: AtomicU64 = AtomicU64::new(0);
