@@ -373,11 +373,25 @@ function Get-DriverCacheDirs {
     return @($dirs | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
 }
 
+# true, если между $dir и корнем $root есть reparse point (junction/симлинк)
+function Test-InsideReparse([string]$dir, [string]$root) {
+    $rootFull = $root.TrimEnd('\')
+    $d = $dir
+    while ($d -and $d.Length -gt $rootFull.Length) {
+        try { if ((Get-Item -LiteralPath $d -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $true } } catch { return $true }
+        $d = Split-Path -Parent $d
+    }
+    return $false
+}
+
 # Удаляет файлы в папке, оставляя $keepNewest самых новых; возвращает число удалённых, байты и число отказов
-function Remove-FolderFiles([string]$path, [int]$keepNewest, [string]$filter) {
+function Remove-FolderFiles([string]$path, [int]$keepNewest, [string]$filter, [switch]$NoRecurse) {
     $res = @{ Removed = 0; Bytes = [int64]0; Failed = 0 }
     if (-not (Test-Path -LiteralPath $path -PathType Container)) { return $res }
-    $files = @(Get-ChildItem -LiteralPath $path -File -Recurse -Filter $filter -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    # junction/симлинки не обходим: файлы по ту сторону ссылки не трогаем
+    $files = @(Get-ChildItem -LiteralPath $path -File -Recurse:(-not $NoRecurse) -Filter $filter -Force -ErrorAction SilentlyContinue |
+        Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not (Test-InsideReparse $_.DirectoryName $path) } |
+        Sort-Object LastWriteTime -Descending)
     if ($files.Count -le $keepNewest) { return $res }
     foreach ($f in @($files | Select-Object -Skip $keepNewest)) {
         try { $len = $f.Length; Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $res.Removed++; $res.Bytes += $len }
@@ -456,12 +470,12 @@ function Set-GameTuning([int]$gamePid) {
 function Get-FrameHints([string]$text) {
     $ms = @(); $fps = @()
     foreach ($m in [regex]::Matches($text, '(?im)frame\s*[-_ ]?time\D{0,12}(\d+(?:[.,]\d+)?)\s*ms')) { $ms += [double]($m.Groups[1].Value -replace ',', '.') }
-    foreach ($m in [regex]::Matches($text, '(?im)(\d+(?:[.,]\d+)?)\s*fps')) { $fps += [double]($m.Groups[1].Value -replace ',', '.') }
+    foreach ($m in [regex]::Matches($text, '(?im)(?:^|[\s:=\[(,;])(?<!target\s)(?<!cap\s)(?<!limit\s)(\d+(?:[.,]\d+)?)\s*fps\b')) { $fps += [double]($m.Groups[1].Value -replace ',', '.') }
     $res = @{ MsCount = $ms.Count; FpsCount = $fps.Count; Text = '' }
     $parts = @()
     if ($ms.Count -gt 0) { $a = $ms | Measure-Object -Average -Minimum -Maximum; $parts += ('время кадра, мс: мин {0:N1} / средн {1:N1} / макс {2:N1} ({3} замеров)' -f $a.Minimum, $a.Average, $a.Maximum, $ms.Count) }
     if ($fps.Count -gt 0) { $a = $fps | Measure-Object -Average -Minimum -Maximum; $parts += ('FPS: мин {0:N1} / средн {1:N1} / макс {2:N1} ({3} замеров)' -f $a.Minimum, $a.Average, $a.Maximum, $fps.Count) }
-    if ($parts.Count -eq 0) { $res.Text = $S.HintsNone } else { $res.Text = ($parts -join '; ') }
+    if ($parts.Count -eq 0) { $res.Text = $S.HintsNone } else { $res.Text = ('по найденным строкам, формат play.log не проверен: ' + ($parts -join '; ')) }
     return $res
 }
 
@@ -514,7 +528,7 @@ function Invoke-ClearLogs {
     foreach ($f in $files) { $sum += $f.Length }
     $ans = [Windows.Forms.MessageBox]::Show(($S.ClrLogsAsk -f $files.Count, (Format-Size $sum)), $S.Title, [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Question, [Windows.Forms.MessageBoxDefaultButton]::Button2)
     if ($ans -ne [Windows.Forms.DialogResult]::Yes) { return }
-    $r = Remove-FolderFiles $oldDir 3 '*.log'
+    $r = Remove-FolderFiles $oldDir 3 '*.log' -NoRecurse
     Write-LauncherLog ('old logs cleared by click: ' + $r.Removed + ' files, ' + $r.Bytes + ' bytes')
     Set-Status ($S.ClrLogsDone -f $r.Removed, (Format-Size $r.Bytes)) 'ok'
     Update-OptInfo $true
