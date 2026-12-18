@@ -17,18 +17,27 @@ param(
 $ErrorActionPreference = 'Stop'
 
 function Test-CacheFolderAllowed([string]$full) {
-    $allowedHelp = 'Разрешена только папка, имя которой содержит "cache" или "pipelines" (например D:\Games\larp\cache), ' +
-        'либо папка внутри папки пакета. Не допускаются: диск целиком, Windows, Program Files, ProgramData, ' +
-        'профиль пользователя, Рабочий стол, Документы, Загрузки, их родительские папки, ссылки (reparse point) ' +
-        'и пути короче трёх уровней под диском.'
-    $refuse = { param($why) throw ("Отказ: $why. $allowedHelp") }
+    $allowedHelp = 'Allowed: a folder named exactly cache, pipelines, pipelinecache or pipeline_cache (for example D:\Games\larp\cache), ' +
+        'or a folder inside the package folder. Not allowed: a whole drive, Windows, Program Files, ProgramData, ' +
+        'the Users tree, Startup / Start Menu folders, System Volume Information, the recycle bin, the user profile, ' +
+        'Desktop, Documents, Downloads, their parent folders, links (reparse points), names ending in a space or dot, ' +
+        'device names (CON, NUL, ...) and paths shorter than three levels under the drive.'
+    $refuse = { param($why) throw ("Refused: $why. $allowedHelp") }
     $root = [IO.Path]::GetPathRoot($full).TrimEnd('\')
-    if ($full -eq $root) { & $refuse 'это корень диска' }
+    if ($full -eq $root) { & $refuse 'this is a drive root' }
     $parts = @($full.Substring($root.Length).Split('\', [StringSplitOptions]::RemoveEmptyEntries))
-    if ($parts.Count -lt 3) { & $refuse 'путь короче трёх уровней под диском' }
+    if ($parts.Count -lt 3) { & $refuse 'the path is shorter than three levels under the drive' }
+
+    # Odd path segments: trailing space or dot, and DOS device names.
+    foreach ($seg in $parts) {
+        if ($seg -match '[ .]$') { & $refuse "segment '$seg' ends with a space or a dot" }
+        if ($seg -match '(?i)^(con|prn|aux|nul|conin\$|conout\$|com[0-9]|lpt[0-9])(\..*)?$') { & $refuse "segment '$seg' is a device name" }
+        if ($seg -match '(?i)^(startup|start menu|system volume information|\$recycle\.bin)$') { & $refuse "segment '$seg' is a protected folder" }
+    }
 
     $prof = $env:USERPROFILE
-    $protectedList = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:SystemDrive + '\Users')
+    $usersDir = $env:SystemDrive + '\Users'
+    $protectedList = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $usersDir)
     if ($prof) {
         $protectedList += $prof
         foreach ($n in 'Desktop', 'Documents', 'Downloads') { $protectedList += (Join-Path $prof $n) }
@@ -41,29 +50,36 @@ function Test-CacheFolderAllowed([string]$full) {
         if ([string]::IsNullOrWhiteSpace($q)) { continue }
         $qq = [IO.Path]::GetFullPath($q).TrimEnd('\')
         if ($full -eq $qq -or $qq.StartsWith($full + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            & $refuse "папка совпадает с системной/пользовательской папкой или является её родителем ($qq)"
+            & $refuse "the folder is, or contains, a system/user folder ($qq)"
         }
     }
-    # Inside Windows or Program Files is never allowed either.
-    foreach ($q in @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+    # Inside Windows, Program Files, ProgramData, System Volume Information or the recycle bin is never allowed.
+    $denyTrees = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData,
+        ($env:SystemDrive + '\System Volume Information'), ($env:SystemDrive + '\$Recycle.Bin'))
+    foreach ($q in $denyTrees) {
         if ([string]::IsNullOrWhiteSpace($q)) { continue }
         $qq = [IO.Path]::GetFullPath($q).TrimEnd('\')
-        if ($full.StartsWith($qq + '\', [StringComparison]::OrdinalIgnoreCase)) { & $refuse "папка внутри $qq" }
+        if ($full.StartsWith($qq + '\', [StringComparison]::OrdinalIgnoreCase)) { & $refuse "the folder is inside $qq" }
+    }
+    $pkg = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
+    $inPkg = $full.StartsWith($pkg + '\', [StringComparison]::OrdinalIgnoreCase)
+    # The Users tree (other profiles, Public, Default) is refused unless inside the package folder.
+    $uu = [IO.Path]::GetFullPath($usersDir).TrimEnd('\')
+    if ($full.StartsWith($uu + '\', [StringComparison]::OrdinalIgnoreCase) -and -not $inPkg) {
+        & $refuse "the folder is inside $uu"
     }
     # Reparse point on the folder or any existing parent below the drive.
     $cur = $full
     while ($cur -and $cur.Length -gt $root.Length + 1) {
         if (Test-Path -LiteralPath $cur) {
             $item = Get-Item -LiteralPath $cur -Force
-            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { & $refuse "$cur является ссылкой (reparse point)" }
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { & $refuse "$cur is a link (reparse point)" }
         }
         $cur = Split-Path -Parent $cur
     }
     $last = $parts[$parts.Count - 1]
-    $nameOk = $last -match '(?i)cache|pipelines'
-    $pkg = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
-    $inPkg = $full.StartsWith($pkg + '\', [StringComparison]::OrdinalIgnoreCase)
-    if (-not ($nameOk -or $inPkg)) { & $refuse 'имя папки не похоже на кэш и она не внутри папки пакета' }
+    $nameOk = $last -match '(?i)^(cache|pipelines|pipelinecache|pipeline_cache)$'
+    if (-not ($nameOk -or $inPkg)) { & $refuse 'the folder name is not an exact cache name and the folder is not inside the package folder' }
 }
 
 function Get-CacheFolder {
