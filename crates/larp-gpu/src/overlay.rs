@@ -14,6 +14,7 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+mod alt_fade;
 mod font;
 pub mod perf;
 mod painted;
@@ -732,8 +733,8 @@ mod blend {
     use crate::host::{Host, transition};
 
     const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
-cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
+#define RS "RootConstants(num32BitConstants=9, b0), SRV(t0)"
+cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; float opacity; };
 ByteAddressBuffer picture : register(t0);
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
@@ -753,6 +754,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
     uint word = picture.Load(p.y * pitch + p.x * 4);
     float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
+    c.a *= opacity;
     if (linear_light != 0) {
         float3 lo = c.rgb / 12.92;
         float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
@@ -864,6 +866,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         pitch: u32,
         at: (u32, u32),
         size: (u32, u32),
+        opacity: f32,
     ) -> bool {
         if !takes(format) || at.0 >= width || at.1 >= height {
             return false;
@@ -873,7 +876,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits(), opacity.to_bits()];
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
@@ -927,6 +930,9 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// The corner panel again as RGBA8 with full alpha, for the fade while Alt is held (the
+        /// copy path cannot blend): made with the panel, not at each present.
+        alt: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -971,10 +977,13 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
+        let shown = |place: Place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire);
+        // Read once per present, and only while the corner panel shows.
+        let fade = if shown(Place::Corner) { super::alt_fade::multiplier() } else { 1.0 };
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter(|&&place| shown(place))
+            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place, fade))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -990,6 +999,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        fade: f32,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
@@ -997,7 +1007,7 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, alt: None });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1035,9 +1045,32 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
+                return blended(host, list, back, format, width, height, d, place, if place == Place::Corner { fade } else { 1.0 });
             }
             d.blend = false;
+            d.alt = None;
+            if place == Place::Corner {
+                let apitch = u64::from(picture.width) * 4;
+                if let Some((resource, data)) =
+                    host.upload_buffer(crate::hostmem::Pool::Upload, apitch * u64::from(picture.height))
+                {
+                    for (i, &[r, g, b]) in picture.pixels.iter().enumerate() {
+                        // SAFETY: the new buffer, mapped, holds `width * height` RGBA texels.
+                        unsafe { data.add(4 * i).cast::<[u8; 4]>().write_unaligned([r, g, b, 255]) };
+                    }
+                    let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: picture.width,
+                            Height: picture.height,
+                            Depth: 1,
+                            RowPitch: apitch as u32,
+                        },
+                    };
+                    d.alt = Some((resource, footprint));
+                }
+            }
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1059,7 +1092,18 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
+            return blended(host, list, back, format, width, height, d, place, if place == Place::Corner { fade } else { 1.0 });
+        }
+        if fade < 1.0 && place == Place::Corner && super::blend::ready(host, format) {
+            if let Some((buffer, footprint)) = d.alt.as_ref() {
+                let f = footprint.Footprint;
+                if f.Width + d.inset <= width && f.Height + d.inset <= height {
+                    let at = super::panels::place((f.Width, f.Height), (width, height), d.inset);
+                    if super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height), fade) {
+                        return Some(buffer.clone());
+                    }
+                }
+            }
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1101,6 +1145,7 @@ mod copy {
         height: u32,
         d: &Drawn,
         place: Place,
+        opacity: f32,
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1111,7 +1156,7 @@ mod copy {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
+        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height), opacity)
             .then(|| buffer.clone())
     }
 
