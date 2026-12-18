@@ -15234,7 +15234,13 @@ impl Meter {
             } else {
                 Vec::new()
             };
-            self.caption = Some(window_title(setting.as_deref(), &own));
+            let game_mode = window_title_is_game(setting.as_deref());
+            let title = window_title(setting.as_deref(), &own);
+            // In `game` mode the game may not have set its caption yet: keep
+            // reading until it is non-empty instead of caching an empty one.
+            if !(game_mode && title.is_empty()) {
+                self.caption = Some(title);
+            }
         }
         let Some(caption) = &self.caption else { return };
         let text = format!(" | Самогон {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
@@ -15291,7 +15297,7 @@ pub fn window_title(setting: Option<&str>, game_caption: &[u16]) -> Vec<u16> {
         return game_caption.to_vec();
     }
     let mut out: Vec<u16> = Vec::new();
-    for c in text.chars().filter(|c| !c.is_control()) {
+    for c in text.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')) {
         if out.len() + c.len_utf16() > MAX_TITLE_UNITS {
             break;
         }
@@ -19046,6 +19052,9 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
         let mut initial_title = window_title(std::env::var("LARP_WINDOW_TITLE").ok().as_deref(), &[]);
+        if initial_title.is_empty() {
+            initial_title = PRODUCT_TITLE.encode_utf16().collect();
+        }
         initial_title.push(0);
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -19785,6 +19794,13 @@ mod window_title_tests {
 
     fn u(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn game_setting_is_trimmed_and_format_chars_are_dropped() {
+        assert_eq!(window_title(Some("  game  "), &u("Orig")), u("Orig"));
+        assert_eq!(window_title(Some("a\u{202E}b\u{200B}c\u{FEFF}"), &[]), u("abc"));
+        assert_eq!(window_title(Some("\u{202E}\u{200B}"), &[]), u("Самогон"));
     }
 
     #[test]
