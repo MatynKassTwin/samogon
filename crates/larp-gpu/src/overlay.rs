@@ -1181,4 +1181,52 @@ mod tests {
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
     }
+
+    fn titled(title: bool) -> Panel {
+        let head = Row {
+            band: Band::Head,
+            spans: vec![
+                Span { column: 0, text: "60".into(), tone: Tone::Heading },
+                Span { column: 5, text: "fps".into(), tone: Tone::Dim },
+                Span { column: 22, text: "16.7 ms".into(), tone: Tone::Value },
+            ],
+        };
+        let mut rows = vec![head];
+        if title {
+            let t = Span { column: 0, text: "Самогон Лаунчер".into(), tone: Tone::Rgb([255, 179, 71]) };
+            rows.insert(0, Row { band: Band::Plain, spans: vec![t] });
+        }
+        Panel { columns: 30, rows }.fit(30)
+    }
+
+    #[test]
+    fn the_title_row_grows_the_panel_by_one_row_and_does_not_widen_it() {
+        let (with, without) = (titled(true), titled(false));
+        assert_eq!(with.columns, without.columns);
+        let look = super::Look::corner(1.0);
+        let (w1, h1) = super::size(&with, &look);
+        let (w0, h0) = super::size(&without, &look);
+        assert_eq!(w1, w0);
+        assert_eq!(h1, h0 + look.row);
+    }
+
+    #[test]
+    fn the_title_is_painted_in_its_colour_above_the_head_row() {
+        let look = super::Look::corner(1.0);
+        let pic = super::raster(&titled(true), look);
+        let orange = |p: &[u8; 3]| p[0] > 200 && p[1] > 120 && p[2] < 140 && p[0] > p[2] + 100;
+        let rows: Vec<u32> = (0..pic.height)
+            .filter(|&y| (0..pic.width).any(|x| orange(&pic.pixels[(y * pic.width + x) as usize])))
+            .collect();
+        if cfg!(windows) {
+            assert!(!rows.is_empty(), "no title pixels");
+            // All of them inside the title row, over the head row.
+            assert!(rows.iter().all(|&y| y < look.margin + look.row), "{rows:?}");
+        }
+        if let Ok(path) = std::env::var("LARP_DUMP_PANEL") {
+            let mut ppm = format!("P6\n{} {}\n255\n", pic.width, pic.height).into_bytes();
+            ppm.extend(pic.pixels.iter().flatten());
+            std::fs::write(path, ppm).unwrap();
+        }
+    }
 }

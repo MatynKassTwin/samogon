@@ -226,6 +226,12 @@ mod sampler {
     /// translated label needs more. The graph has a bar for each three
     /// pixels of the width before scaling ([`graph`] frames).
     const COLUMNS: u16 = 30;
+
+    /// The name shown at the top of the panel (Cyrillic: drawn by the
+    /// system font fallback, as every non-ASCII text of the panels is).
+    pub(super) const PANEL_TITLE: &str = "Самогон Лаунчер";
+    /// Its colour: the launcher's amber, lighter.
+    pub(super) const PANEL_TITLE_COLOUR: [u8; 3] = [255, 179, 71];
     /// The frames the graph has bars for at a panel `columns` wide.
     fn graph(columns: u16) -> usize {
         usize::from(columns) * 4
@@ -483,7 +489,12 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            // The panel's name above the frames: one row, normal size, in
+            // the launcher's light orange.
+            let mut rows = vec![
+                Row { band: Band::Plain, spans: vec![span(0, PANEL_TITLE, Tone::Rgb(PANEL_TITLE_COLOUR))] },
+                Row { band: Band::Head, spans: head },
+            ];
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
