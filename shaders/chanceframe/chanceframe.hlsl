@@ -30,6 +30,10 @@ cbuffer C : register(b0)
     uint NEED;
     uint RAD;   // growing radius
     float FS;   // fast variant: full size / analysis size
+    uint ITER;  // final sampling: how often the vector is read again where the moving thing will be (1 = old behaviour)
+    uint STRIDE; // CSMoved: every STRIDE-th pixel in x and y is looked at
+    float FRAC; // CSMoved: share of looked-at pixels that must have changed for the picture to count as moving
+    uint PAD0;
 };
 
 RWStructuredBuffer<float> A0 : register(u0);
@@ -244,9 +248,10 @@ float2 cand(int k, int y, int x)
     if (id.x >= W || id.y >= H) return;
     int i = int(id.y * W + id.x);
     float2 t = TURN == 1u ? turned(float(id.y), float(id.x), DY) : float2(float(id.y), float(id.x));
-    float fy = samp_a3_2(0, t.x, t.y), fx = samp_a3_2(1, t.x, t.y);
-    float sy = t.x - PART * fy, sx = t.y - PART * fx;
-    for (int c = 0; c < 3; c++) A4[i * 3 + c] = A1[i] > 0.5 ? A2[i * 3 + c] : samp_a0_3(c, sy, sx);
+    float2 q = t; // the vector is read where the moving thing will be: q = t - PART * field(q), ITER times
+    for (uint it = 0; it < max(ITER, 1u); it++)
+        q = float2(t.x - PART * samp_a3_2(0, q.x, q.y), t.y - PART * samp_a3_2(1, q.x, q.y));
+    for (int c = 0; c < 3; c++) A4[i * 3 + c] = A1[i] > 0.5 ? A2[i * 3 + c] : samp_a0_3(c, q.x, q.y);
 }
 
 // ---- 8. the interface mask (flow.HudMask): u0 older picture, u1 newer, u2 score (H x W, kept between frames),
@@ -257,6 +262,45 @@ float2 cand(int k, int y, int x)
     int i = int(id.y * W + id.x);
     float s = A2[i];
     if (MOVED == 1u)
+    {
+        float lp = A0[i * 3] * 0.299 + A0[i * 3 + 1] * 0.587 + A0[i * 3 + 2] * 0.114;
+        float lc = A1[i * 3] * 0.299 + A1[i * 3 + 1] * 0.587 + A1[i * 3 + 2] * 0.114;
+        s = abs(lc - lp) < TOL ? min(s + 1.0, 3.0 * float(NEED)) : s - 2.0;
+        s = max(s, 0.0);
+        A2[i] = s;
+    }
+    A3[i] = s >= float(NEED) ? 1.0 : 0.0;
+}
+// ---- 8b. did the picture move? u0 older picture, u1 newer, u2 out (1 float: 1 / 0). One group of 256 threads over
+// every STRIDE-th pixel; moving = at least FRAC of them changed brightness by TOL or more (improve.HudMask2).
+groupshared float gs_moved[256];
+[numthreads(256, 1, 1)] void CSMoved(uint3 tid : SV_GroupThreadID)
+{
+    uint cols = (W + STRIDE - 1) / STRIDE, rows = (H + STRIDE - 1) / STRIDE, n = rows * cols;
+    float cnt = 0.0;
+    for (uint k = tid.x; k < n; k += 256)
+    {
+        int i = int((k / cols) * STRIDE * W + (k % cols) * STRIDE);
+        float lp = A0[i * 3] * 0.299 + A0[i * 3 + 1] * 0.587 + A0[i * 3 + 2] * 0.114;
+        float lc = A1[i * 3] * 0.299 + A1[i * 3 + 1] * 0.587 + A1[i * 3 + 2] * 0.114;
+        cnt += abs(lc - lp) >= TOL ? 1.0 : 0.0;
+    }
+    gs_moved[tid.x] = cnt;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint st = 128; st > 0; st >>= 1)
+    {
+        if (tid.x < st) gs_moved[tid.x] += gs_moved[tid.x + st];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid.x == 0) A2[0] = gs_moved[0] >= FRAC * float(n) ? 1.0 : 0.0;
+}
+// u0 older, u1 newer, u2 score, u3 mask before growing, u4 moved flag (CSMoved): CSHud with the picture's own idea of "moved"
+[numthreads(16, 16, 1)] void CSHud2(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= W || id.y >= H) return;
+    int i = int(id.y * W + id.x);
+    float s = A2[i];
+    if (A4[0] > 0.5)
     {
         float lp = A0[i * 3] * 0.299 + A0[i * 3 + 1] * 0.587 + A0[i * 3 + 2] * 0.114;
         float lc = A1[i * 3] * 0.299 + A1[i * 3 + 1] * 0.587 + A1[i * 3 + 2] * 0.114;

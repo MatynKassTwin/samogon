@@ -20,11 +20,11 @@ U, S = wgpu.BufferUsage, wgpu.ShaderStage
 CB_FIELDS = (
     ("H", "I"), ("W", "I"), ("BS", "I"), ("R", "i"), ("LAM", "f"), ("FIRST", "I"), ("PH", "I"), ("PW", "I"),
     ("SUB", "I"), ("WIN", "I"), ("TURN", "I"), ("MOVED", "I"), ("ANG", "f"), ("DY", "f"), ("F", "f"), ("PART", "f"),
-    ("TOL", "f"), ("NEED", "I"), ("RAD", "I"), ("FS", "f"),
+    ("TOL", "f"), ("NEED", "I"), ("RAD", "I"), ("FS", "f"), ("ITER", "I"), ("STRIDE", "I"), ("FRAC", "f"), ("PAD0", "I"),
 )  # fmt: skip
 CB_FMT = "<" + "".join(t for _, t in CB_FIELDS)
 CB_SIZE = struct.calcsize(CB_FMT)
-assert CB_SIZE == 80
+assert CB_SIZE == 96
 
 
 def pack_cb(**kw) -> bytes:

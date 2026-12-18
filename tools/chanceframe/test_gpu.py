@@ -25,11 +25,13 @@ def main() -> int:
     ap.add_argument("--evals", default="30,40,50,60,66", help="real frame ticks (even) to predict")
     ap.add_argument("--bench", type=int, default=0)
     ap.add_argument("--sizes", default="1280x720,1920x1080", help="sizes timed after the gate (needs --bench)")
+    ap.add_argument("--legacy", action="store_true", help="the original passes (mouse-turn flag, tolerance 3, one vector read)")
     ap.add_argument("--variant", default="literal", choices=["literal", "fast", "half"])
     a = ap.parse_args()
     sys.path.insert(0, a.chancelm)
     from chancelm.framegen import flow
     from cf_gpu import Dev
+    import improve
     from cf_pipeline import LITERAL, Fast, Literal
 
     z = np.load(a.scene)
@@ -39,14 +41,15 @@ def main() -> int:
     n, h, w, _ = F.shape
     dev = Dev(a.dxc)
     print("GPU:", dev.name, f"{w}x{h}")
-    pipe = {"literal": lambda: Literal(dev, h, w, focal, shader=a.shader or LITERAL), "fast": lambda: Fast(dev, h, w, focal),
-            "half": lambda: Fast(dev, h, w, focal, half=True)}[a.variant]()
-    hm = flow.HudMask((h, w))
+    imp = not a.legacy
+    pipe = {"literal": lambda: Literal(dev, h, w, focal, shader=a.shader or LITERAL, improved=imp),
+            "fast": lambda: Fast(dev, h, w, focal, improved=imp), "half": lambda: Fast(dev, h, w, focal, half=True, improved=imp)}[a.variant]()
+    hm = flow.HudMask((h, w)) if a.legacy else improve.HudMask2(flow, (h, w))
     evals = {int(x) for x in a.evals.split(",")}
     rows, ok = [], True
     for i in range(2, max(evals) + 1, 2):
         moved = abs(mx[i - 1] + mx[i]) * focal + abs(hor[i] - hor[i - 2])
-        m = hm.update(F[i - 2], F[i], moved)
+        m = hm.update(F[i - 2], F[i], moved) if a.legacy else hm.update(F[i - 2], F[i])
         tp, tn = (mx[i - 1] + mx[i], hor[i] - hor[i - 2]), (mx[i + 1], hor[i + 1] - hor[i])
         pipe.upload(F[i - 2], F[i])
         pipe.set_frame(tp, tn, moved)
@@ -54,7 +57,10 @@ def main() -> int:
         if i not in evals:
             continue
         got, gm = pipe.result()
-        ref = flow.predict_pixels(F[i - 2], F[i], 0.5, flow.camera(focal, *tp), None, m, turn_next=tn, focal=focal)
+        if a.legacy:
+            ref = flow.predict_pixels(F[i - 2], F[i], 0.5, flow.camera(focal, *tp), None, m, turn_next=tn, focal=focal)
+        else:
+            ref = improve.predict(flow, F[i - 2], F[i], m, tp, tn, focal)
         d = np.abs(got - ref).mean()
         t = F[i + 1]
         rows.append((i, d, (gm != m).sum(), np.abs(got - t).mean(), np.abs(ref - t).mean(), np.abs(F[i] - t).mean()))
@@ -88,8 +94,10 @@ def bench_size(dev, a, W, H):
     base = rng.random((H // 8 + 2, W // 8 + 2, 3)) * 255
     img = np.kron(base, np.ones((8, 8, 1)))[: H + 5, : W + 5]
     prev, cur = img[:H, :W], img[2 : H + 2, 5 : W + 5]
-    p = {"literal": lambda: Literal(dev, H, W, 0.8 * W, levels=levels), "fast": lambda: Fast(dev, H, W, 0.8 * W, levels=levels),
-         "half": lambda: Fast(dev, H, W, 0.8 * W, half=True, levels=levels)}[a.variant]()
+    imp = not a.legacy
+    p = {"literal": lambda: Literal(dev, H, W, 0.8 * W, levels=levels, improved=imp),
+         "fast": lambda: Fast(dev, H, W, 0.8 * W, levels=levels, improved=imp),
+         "half": lambda: Fast(dev, H, W, 0.8 * W, half=True, levels=levels, improved=imp)}[a.variant]()
     p.upload(prev, cur)
     p.set_frame((0.01, 1.0), (0.005, 0.5), 5.0)
     t = p.plan.timed(5)

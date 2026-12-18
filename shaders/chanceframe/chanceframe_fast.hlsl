@@ -42,6 +42,10 @@ cbuffer C : register(b0)
     uint NEED;
     uint RAD;   // growing radius
     float FS;   // fast variant: full size / analysis size
+    uint ITER;  // final sampling: vector read again where the moving thing will be (1 = old behaviour)
+    uint STRIDE;
+    float FRAC;
+    uint PAD0;
 };
 
 RWStructuredBuffer<float> A0 : register(u0);
@@ -290,7 +294,8 @@ float sampfield(int ch, float y, float x)
     if (id.x >= W || id.y >= H) return;
     int i = int(id.y * W + id.x);
     float2 t = TURN == 1u ? turned(float(id.y), float(id.x), DY) : float2(float(id.y), float(id.x));
-    float fy = sampfield(0, t.x, t.y), fx = sampfield(1, t.x, t.y);
-    float sy = t.x - PART * fy, sx = t.y - PART * fx;
-    for (int c = 0; c < 3; c++) A4[i * 3 + c] = A1[i] > 0.5 ? A2[i * 3 + c] : samp_a0_3(c, sy, sx);
+    float2 q = t;
+    for (uint it = 0; it < max(ITER, 1u); it++)
+        q = float2(t.x - PART * sampfield(0, q.x, q.y), t.y - PART * sampfield(1, q.x, q.y));
+    for (int c = 0; c < 3; c++) A4[i * 3 + c] = A1[i] > 0.5 ? A2[i * 3 + c] : samp_a0_3(c, q.x, q.y);
 }
