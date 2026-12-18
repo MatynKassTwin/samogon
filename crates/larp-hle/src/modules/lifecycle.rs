@@ -309,6 +309,53 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+// No PID or title matching. The launcher gives only this child an opaque
+// launch ID. Accept a 32-digit hex GUID, never an arbitrary object path.
+#[cfg(windows)]
+fn close_event(id: &str) -> Option<Vec<u16>> {
+    if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("Local\\Samogon.Close.{id}\0").encode_utf16().collect())
+}
+
+/// WM_CLOSE may never reach the main window while it is being recreated
+/// or blocked by shader work. Use the same one-shot suspend path. Only
+/// desktop launches request this waiter. It consumes no polling time.
+#[cfg(windows)]
+pub(crate) fn listen_for_launcher() {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    let Some(name) = std::env::var("SAMOGON_CLOSE_ID").ok().and_then(|id| close_event(&id)) else {
+        return;
+    };
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let start = std::thread::Builder::new().name("Samogon close".into()).spawn(move || {
+            // SAFETY: name is NUL terminated, null attributes select default
+            // access and a non-inheritable handle. The waiter owns that handle.
+            let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+            if event.is_null() {
+                tracing::warn!("Samogon: close signal unavailable, use the window");
+                return;
+            }
+            tracing::info!("Samogon: launcher close signal ready");
+            // SAFETY: no other thread owns this handle. End only on a signal.
+            let signalled = unsafe {
+                let status = WaitForSingleObject(event, INFINITE);
+                CloseHandle(event);
+                status == WAIT_OBJECT_0
+            };
+            if signalled {
+                end_title("launcher close request", Box::new(|| {}));
+            }
+        });
+        if let Err(e) = start {
+            tracing::warn!("Samogon: close listener unavailable: {e}");
+        }
+    });
+}
+
 // Destruction alone may be a swap-chain transition. Only explicit requests
 // should suspend the title. Bit 29 records Alt at the time of the key event.
 fn close_request(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
@@ -517,6 +564,16 @@ mod wndproc_tests {
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
     use windows_sys::core::w;
+
+    #[test]
+    fn launcher_close_names_are_local_and_per_launch() {
+        let token = "baba55aa01ff04dd99999999000111ee";
+        let name = String::from_utf16(&close_event(token).unwrap()).unwrap();
+        assert_eq!(name, format!("Local\\Samogon.Close.{token}\0"));
+        for bad in ["", "hi", &token[1..], "Global\\C000000000000000000000000", "0000000000000000000000000000000\0"] {
+            assert!(close_event(bad).is_none());
+        }
+    }
 
     #[test]
     fn explicit_close_does_not_include_window_recreation_or_other_shortcuts() {

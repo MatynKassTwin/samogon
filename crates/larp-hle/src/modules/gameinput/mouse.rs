@@ -16,6 +16,9 @@
 //!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
 //!   zooms and the buttons press what they press in play
 
+#[path = "keyboard_guide.rs"]
+pub(super) mod guide;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1136,7 +1139,6 @@ fn store() -> &'static Mutex<LiveStore> {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
         let profile = load_profile(&mut raw_text, &mut custom);
-        let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
             on_off(v)
         } else if let Ok(v) = std::env::var("LARP_KEYBOARD_DRIVING") {
@@ -1173,10 +1175,11 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("LARP_WALK_SCALE"))
             .unwrap_or(DEFAULT_WALK_SCALE)
             .clamp(0.1, 0.95);
-        let flight_mouse = custom
-            .get("flight_mouse")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+        let flight_mouse = flight_mouse_setting(
+            custom.get("flight_mouse").map(String::as_str),
+            std::env::var("LARP_FLIGHT_MOUSE").ok().as_deref(),
+            std::env::var_os("SAMOGON_MENU").is_some(),
+        );
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -3131,6 +3134,26 @@ static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
+// A named Samogon choice overrides the INI for this launch only. Leaving
+// it unset keeps the normal file and command-line order.
+fn on_off(v: &str) -> bool {
+    v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+}
+
+fn flight_mouse_setting(ini: Option<&str>, env: Option<&str>, launcher: bool) -> bool {
+    let v = if launcher { env.or(ini) } else { ini.or(env) };
+    v.is_some_and(|s| on_off(s.trim()))
+}
+
+#[test]
+fn flight_mouse_override_is_local_to_a_launcher_choice() {
+    assert!(!flight_mouse_setting(Some("0"), Some("1"), false));
+    assert!(flight_mouse_setting(Some("0"), Some("1"), true));
+    assert!(!flight_mouse_setting(Some("1"), Some("0"), true));
+    assert!(flight_mouse_setting(Some("1"), None, true));
+    assert!(!flight_mouse_setting(None, None, true));
+}
+
 /// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DragSticks {
@@ -3313,6 +3336,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
+    guide::note(driving, flying);
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing

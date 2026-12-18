@@ -80,6 +80,10 @@
             <TextBlock Style="{StaticResource HelpText}">Первый запуск после обновления может занять больше времени. Движок заново готовит кэш. Сохраните его для следующих запусков.</TextBlock>
             <WrapPanel Margin="0,4,0,0">
                 <StackPanel Orientation="Horizontal" Margin="0,0,22,6">
+                    <Border Style="{StaticResource HelpKey}"><TextBlock Text="F1"/></Border>
+                    <TextBlock VerticalAlignment="Center" Text="Клавиши"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,0,22,6">
                     <Border Style="{StaticResource HelpKey}"><TextBlock Text="F9"/></Border>
                     <TextBlock VerticalAlignment="Center" Text="Статистика"/>
                 </StackPanel>
@@ -92,6 +96,15 @@
                     <TextBlock VerticalAlignment="Center" Text="Режим окна"/>
                 </StackPanel>
             </WrapPanel>
+        </StackPanel>
+    </Expander>
+
+    <Expander Style="{StaticResource HelpSection}" Header="Клавиатура, мышь и взлёт" IsExpanded="True">
+        <StackPanel>
+            <TextBlock Style="{StaticResource HelpText}">В разделе «Параметры → Управление» выберите клавиатуру и мышь. Оставьте автоматические значки. Игра выбирает их при запуске. Когда телефон работает как геймпад, такой режим сохраняет клавиатурное управление.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">В классической раскладке удерживайте W для разгона. Набрав скорость, приподнимите нос клавишей K. После отрыва нажмите G, чтобы убрать шасси. J и L управляют креном, A и D поворачивают самолёт, I опускает нос. S снижает тягу.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">Нажмите F1 для подсказки с текущими клавишами. При смене транспорта она обновится. Нажмите F1 ещё раз, чтобы её убрать. Если назначить F1 на действие в F10, приоритет получит действие. В режиме геймпада памятка недоступна.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">F9 переключает компактную статистику, подробную и скрытую. Для выхода сохранитесь и нажмите Alt + F4 или вернитесь в Samogon через Alt + Tab и выберите «Закрыть игру».</TextBlock>
         </StackPanel>
     </Expander>
 

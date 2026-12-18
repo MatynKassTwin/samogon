@@ -807,6 +807,7 @@ pub fn load(path: PathBuf) {
     #[cfg(windows)]
     {
         larp_gpu::on_presenter_message(Some(crate::modules::lifecycle::handle_presenter_message));
+        crate::modules::lifecycle::listen_for_launcher();
     }
 }
 

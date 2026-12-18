@@ -20,7 +20,7 @@
      <TextBlock Name="GpuName" Text="Видеокарта" TextWrapping="Wrap" FontWeight="SemiBold" FontSize="13.5"/>
      <TextBlock Name="CpuName" Text="Процессор" TextWrapping="Wrap" Margin="0,5,0,0" FontSize="12.5" Foreground="#B1BAC9"/>
      <TextBlock Name="Ram" TextWrapping="Wrap" FontSize="12.5" Foreground="#B1BAC9" Margin="0,3,0,0"/>
-     <TextBlock Text="v0.5  ·  Локальная сборка" FontSize="11.5" Foreground="#8791A3" Margin="0,12,0,0"/>
+     <TextBlock Text="v0.6  ·  Локальная сборка" FontSize="11.5" Foreground="#8791A3" Margin="0,12,0,0"/>
     </StackPanel>
     <Grid/>
    </DockPanel>
@@ -91,7 +91,7 @@
        </Grid>
       </Border>
       <DockPanel Margin="2,16,2,0">
-       <TextBlock DockPanel.Dock="Right" Foreground="#8792A2" Text="F9   Статистика     ·     F10   Меню" FontSize="12.5" VerticalAlignment="Center"/>
+       <TextBlock DockPanel.Dock="Right" Foreground="#8792A2" Text="F1   Клавиши    ·    F9   FPS    ·    F10   Меню" FontSize="12.5" VerticalAlignment="Center"/>
        <CheckBox Name="Reserve" Content="Резерв для системы" ToolTip="Снижает число потоков в автоматическом режиме. Регулирует базовый FPS от 10 до 30 по нагрузке на GPU. Строгого лимита загрузки нет."/>
       </DockPanel>
       </StackPanel>
@@ -118,6 +118,20 @@
      </StackPanel>
      <StackPanel Name="Advanced" Visibility="Collapsed">
       <UniformGrid Columns="3" Name="TuningGroups" Margin="0,0,0,14"/>
+      <Border Name="PilotCard" Visibility="Collapsed" CornerRadius="12" Background="#1E232C" BorderBrush="#343D4C" BorderThickness="1" Padding="18,13" Margin="0,0,0,12">
+       <StackPanel>
+        <DockPanel LastChildFill="True">
+         <TextBlock DockPanel.Dock="Right" FontSize="12" Foreground="#A6B3C5" VerticalAlignment="Center">Классическая раскладка</TextBlock>
+         <TextBlock FontSize="15" FontWeight="SemiBold" Foreground="#FF986F">Взлёт без NumPad</TextBlock>
+        </DockPanel>
+        <WrapPanel Margin="0,10,0,0">
+         <StackPanel Orientation="Horizontal" Margin="0,0,22,4"><Border Background="#353F51" CornerRadius="4" Padding="9,3"><TextBlock FontWeight="SemiBold" Text="W"/></Border><TextBlock VerticalAlignment="Center" Margin="8,0,0,0" Text="Разогнаться"/></StackPanel>
+         <StackPanel Orientation="Horizontal" Margin="0,0,22,4"><Border Background="#353F51" CornerRadius="4" Padding="9,3"><TextBlock FontWeight="SemiBold" Text="K"/></Border><TextBlock VerticalAlignment="Center" Margin="8,0,0,0" Text="Поднять нос"/></StackPanel>
+         <StackPanel Orientation="Horizontal" Margin="0,0,0,4"><Border Background="#353F51" CornerRadius="4" Padding="9,3"><TextBlock FontWeight="SemiBold" Text="G"/></Border><TextBlock VerticalAlignment="Center" Margin="8,0,0,0" Text="Убрать шасси"/></StackPanel>
+        </WrapPanel>
+        <TextBlock TextWrapping="Wrap" Foreground="#B6C2D3" FontSize="13" Margin="0,5,0,0">A / D  поворот     ·     J / L  крен     ·     I  нос вниз     ·     S  тормоз</TextBlock>
+       </StackPanel>
+      </Border>
       <Border CornerRadius="12" Background="#191C23" Padding="18,6,18,18">
        <StackPanel>
         <UniformGrid Name="Details" Columns="2" Margin="-7,0,-7,0"/>

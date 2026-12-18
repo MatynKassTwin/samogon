@@ -237,6 +237,14 @@ internal static class SessionTests {
             string test=Path.Combine(Path.GetDirectoryName(self),Guid.NewGuid().ToString("N").Substring(0,12),"Проба ! & %TEMP% 33%");
             Session s=new Session(test);
             var start=DateTime.UtcNow;
+            var close=s.Plan().EnvironmentVariables[Session.CloseId];
+            var other=s.Plan().EnvironmentVariables[Session.CloseId];
+            Check(close!=other && close.Length==32 && !Session.SignalClose(null),"unique close token");
+            using(var signal=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,@"Local\Samogon.Close."+close)) {
+                Check(!Session.SignalClose(other) && !signal.WaitOne(0),"different launch untouched");
+                Check(Session.SignalClose(close) && signal.WaitOne(1000) && !signal.WaitOne(0),"one request for this launch");
+            }
+            Check(!Session.SignalClose(close),"old engine fallback");
             Check(s.IsGameChild(42,42,start,start,start,s.Engine),"current game");
             Check(!s.IsGameChild(42,43,start,start,start,s.Engine),"different session");
             Check(!s.IsGameChild(42,42,start,start.AddSeconds(-1),start,s.Engine),"reused shell PID");

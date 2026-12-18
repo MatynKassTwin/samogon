@@ -148,7 +148,15 @@ fn untested_tab(key: &str) -> usize {
     }
 }
 
-/// The tabs with the options there are, every option in one of them.
+/// Shortcuts to the same options as their full tabs. Keeping Item indices
+/// shared makes live changes, locks and the reset dialog work identically.
+const QUICK: &[(&str, &[&str])] = &[
+    ("look.section.upscaler", &["upscaler_mode", "upscaler", "upscaler_sharpening"]),
+    ("look.section.generation", &["frame_generation", "frame_generator", "frame_rate"]),
+    ("look.section.detail", &["motion_blur", "texture_detail", "+sdr_stripes", "+panel_shown"]),
+];
+
+/// Every option has a home in the full layout, independent of shortcuts.
 fn tabs(s: &State) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     let mut placed = vec![false; s.opts.len()];
@@ -216,6 +224,22 @@ fn tabs(s: &State) -> Vec<Tab> {
     }
     for (name, items) in UNTESTED_TABS.iter().zip(untested) {
         tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
+    }
+    if std::env::var_os("SAMOGON_MENU").is_some() {
+        let sections = QUICK
+            .iter()
+            .map(|(title, keys)| Section {
+                title,
+                items: keys
+                    .iter()
+                    .filter_map(|&key| match key.strip_prefix('+') {
+                        Some(start) => super::extra::start(start).map(Item::Start),
+                        None => find(key).filter(|&o| s.opts[o].def.page == Page::Picture).map(Item::Opt),
+                    })
+                    .collect(),
+            })
+            .collect();
+        tabs.insert(0, Tab { name: "look.tab.samogon", sections });
     }
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
@@ -1754,6 +1778,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_quick_shortcut_has_one_home_and_resolves() {
+        let mut used = std::collections::HashSet::new();
+        for key in QUICK.iter().flat_map(|(_, keys)| keys.iter().copied()) {
+            assert!(used.insert(key), "duplicate {key}");
+            assert_eq!(
+                LAYOUT.iter().flat_map(|(_, ss)| ss.iter()).filter(|(_, ks)| ks.contains(&key)).count(),
+                1,
+                "{key}",
+            );
+            if let Some(start) = key.strip_prefix('+') {
+                assert!(super::super::extra::start(start).is_some(), "{start}");
+            } else {
+                assert!(larp_game::settings::SETTINGS.iter().any(|d| d.key == key && d.page == Page::Picture), "{key}");
+            }
+        }
+    }
+
+    #[test]
     fn untested_tabs() {
         assert_eq!(untested_tab("shadow_soft_shadows"), 1);
         assert_eq!(untested_tab("rt_local_shadows"), 1);
@@ -1808,7 +1850,11 @@ mod tests {
         assert!(larp_gpu::dlss::chance_selected());
         assert_eq!(larp_gpu::cardmem::texture_drop(), 1);
         press(TOGGLE);
-        for _ in 0..4 { press(NEXT_PAGE); }
+        screenshot("samogon.ppm");
+        press(LEFT);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("upscaler_mode = ultra quality"));
+        press(RIGHT);
+        for _ in 0..5 { press(NEXT_PAGE); }
         press(DOWN);
         press(DOWN);
         press(LEFT);

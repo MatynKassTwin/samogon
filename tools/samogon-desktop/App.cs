@@ -17,7 +17,7 @@ using System.Windows.Threading;
 using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("Samogon Launcher")]
 [assembly: System.Reflection.AssemblyProduct("Samogon")]
-[assembly: System.Reflection.AssemblyVersion("0.5.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.6.0.0")]
 
 namespace Samogon {
 internal sealed class App {
@@ -29,6 +29,7 @@ internal sealed class App {
     readonly string[] pages={"Home","Graphics","Advanced","Data","Guide"}, labels={"Запуск","Графика","Параметры","Данные","Справка"};
     int category;
     Process proc;
+    string closeId;
     readonly DispatcherTimer timer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(1.5)};
     LiveProgress live;
     readonly Stopwatch elapsed=new Stopwatch();
@@ -157,6 +158,7 @@ internal sealed class App {
     }
     void ShowGroup(int group){
         category=group;
+        Find<Border>("PilotCard").Visibility=group==2?Visibility.Visible:Visibility.Collapsed;
         var panel=Find<Panel>("Details");
         panel.Children.Clear();
         for(int i=0;i<tabs.Length;i++)tabs[i].Tag=i==group?"active":"";
@@ -266,9 +268,10 @@ internal sealed class App {
             if(persist&&!preview)s.Save();
         }finally{updating=false;}
     }
-    // Plan starts cmd.exe for log redirection. Only its own direct AURA child
-    // may receive WM_CLOSE, and only on the presenter's "larp" window.
+    // Prefer the launch-specific suspend signal. Older engines fall back
+    // to WM_CLOSE on the direct AURA child's presenter window only.
     bool RequestClose(Process shell){
+        if(!shell.HasExited && Session.SignalClose(closeId))return true;
         const uint WM_CLOSE=0x0010;
         var beforeQuery=DateTime.UtcNow;
         using(var query=new ManagementObjectSearcher("SELECT ProcessId,ParentProcessId FROM Win32_Process WHERE Name='aura.exe' AND ParentProcessId="+shell.Id))
@@ -309,7 +312,9 @@ internal sealed class App {
             File.Copy(s.Log,old);
         }
         s.Save();
-        proc=Process.Start(s.Plan());
+        var plan=s.Plan();
+        proc=Process.Start(plan);
+        closeId=plan.EnvironmentVariables[Session.CloseId];
         live=new LiveProgress();elapsed.Restart();running=true;
         Refresh(false);Show(0);timer.Start();w.WindowState=WindowState.Minimized;
     }
@@ -341,7 +346,7 @@ internal sealed class App {
     void Poll(){
         if(!running)return;
         if(proc.HasExited){
-            timer.Stop();int exit=proc.ExitCode;proc.Dispose();proc=null;
+            timer.Stop();int exit=proc.ExitCode;proc.Dispose();proc=null;closeId=null;
             running=false;elapsed.Stop();live=null;Refresh(false);
             if(w.WindowState==WindowState.Minimized)w.WindowState=WindowState.Normal;
             T("FooterTitle").Text=exit==0?"Игра закрыта":"Игра завершилась с кодом "+exit;

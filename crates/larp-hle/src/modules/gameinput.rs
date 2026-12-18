@@ -949,11 +949,17 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let keys = perf_key(keys);
+        let mut keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let guide = mouse::guide::key(&mut keys, blocked);
+        let (events, mapped) = {
+            let mut state = self.state();
+            let events = state.poll(&self.devices, pads, keys, blocked);
+            (events, state.mapped)
+        };
+        mouse::guide::refresh(guide, mapped, blocked);
         stats::polled();
         self.deliver(events);
     }

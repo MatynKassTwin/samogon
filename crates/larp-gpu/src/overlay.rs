@@ -145,20 +145,22 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// (performance), the middle of its top (prewarm), and an independent
+/// keyboard hint opposite the performance panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Help = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Help];
 
 // The painted settings page occupies the whole frame. Keep the corner
 // panel's selection, but skip its upload and draw until the menu closes.
 fn panel_visible(place: Place, enabled: bool, menu: bool) -> bool {
-    enabled && !(menu && place == Place::Corner)
+    enabled && !(menu && matches!(place, Place::Corner | Place::Help))
 }
 
 #[test]
@@ -168,6 +170,8 @@ fn menu_covers_the_fps_panel_without_toggling_it() {
     assert!(!panel_visible(Place::Corner, false, false));
     assert!(panel_visible(Place::Middle, true, true));
     assert!(panel_visible(Place::Top, true, true));
+    assert!(!panel_visible(Place::Help, true, true));
+    assert!(panel_visible(Place::Help, true, false));
 }
 
 /// A place's panel: whether it shows, and the panel with its number (one
@@ -189,7 +193,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; PLACES.len()] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; PLACES.len()];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -231,6 +235,16 @@ pub fn show_painted(painter: Painter) {
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
+}
+
+/// The keyboard guide is independent of performance, prewarm and settings.
+/// Its upload is cached like other text panels until its contents change.
+pub fn keyboard_guide(panel: Option<Panel>) {
+    if let Some(panel) = panel {
+        put(Place::Help, panel);
+    } else {
+        take_away(Place::Help);
+    }
 }
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
@@ -966,7 +980,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; PLACES.len()] = [const { Mutex::new(None) }; PLACES.len()];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1033,7 +1047,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Help => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1132,6 +1146,11 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Help => {
+                let (right, bottom) = super::panels::sides();
+                let x = if right && !bottom { inset } else { (width - f.Width - inset).max(inset) };
+                (x.min(width - f.Width), inset)
+            }
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

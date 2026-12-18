@@ -176,6 +176,16 @@ internal sealed class Session {
     }
     internal string Log {get {return Path.Combine(Logs,"play.log");}}
     internal string Report {get {return Path.Combine(Logs,"samogon-report.txt");}}
+    internal const string CloseId = "SAMOGON_CLOSE_ID";
+    internal static bool SignalClose(string id) {
+        Guid guid;
+        if(!Guid.TryParseExact(id,"N",out guid))return false;
+        try {
+            using(var signal=System.Threading.EventWaitHandle.OpenExisting(@"Local\Samogon.Close."+guid.ToString("N"),
+                System.Security.AccessControl.EventWaitHandleRights.Modify))return signal.Set();
+        } catch(System.Threading.WaitHandleCannotBeOpenedException){} catch(UnauthorizedAccessException){} catch(IOException){}
+        return false;
+    }
     internal ProcessStartInfo Plan() {
         // The command is constant apart from an enumerated budget. Paths only
         // travel in environment variables, quoted and with delayed expansion off.
@@ -184,6 +194,7 @@ internal sealed class Session {
             " -- -skipToIIS > \"%SAMOGON_PLAYLOG%\" 2>&1";
         var ps=Hidden(Path.Combine(Environment.SystemDirectory,"cmd.exe"),"/d /v:off /s /c \""+command+"\"");
         var e=ps.EnvironmentVariables;
+        e[CloseId]=Guid.NewGuid().ToString("N");
         e["SAMOGON_AURA"]=Engine;e["SAMOGON_GAME"]=Game;e["SAMOGON_PLAYLOG"]=Log;
         e["LARP_CACHE_DIR"]=Path.Combine(Root,"cache");e["LARP_DATA_DIR"]=Path.Combine(Root,"data");
         e["LARP_CHANCESCALE_PATH"]=Path.Combine(Root,@"bin\chancescale");

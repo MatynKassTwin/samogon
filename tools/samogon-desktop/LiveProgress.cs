@@ -174,7 +174,7 @@ internal sealed class LiveProgress {
                 case Stage.Menu:return "Прогрев завершён. Можно продолжить в окне игры.";
                 case Stage.World:return "Новые объекты добавляются по мере загрузки мира.";
                 case Stage.Scene:return "Очередь мира обработана. Ждём кадры сцены.";
-                case Stage.Playing:return "F9   Статистика     ·     F10   Меню";
+                case Stage.Playing:return "F1   Клавиши    ·    F9   FPS    ·    F10   Меню";
                 case Stage.Idle:return "Показатели появятся при возвращении к игре.";
                 case Stage.Stopping:return "Ожидаем закрытия игры.";
                 default:return "Ожидаем данные движка…";

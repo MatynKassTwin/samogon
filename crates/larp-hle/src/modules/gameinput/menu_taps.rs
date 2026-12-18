@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var_os("SAMOGON_MENU").is_some());
-const VK: [u8; 13] = [0x79, 0x0d, 0x1b, 0x20, 0x08, 0x25, 0x26, 0x27, 0x28, b'Q', b'E', 0x21, 0x22];
+const VK: [u8; 14] = [0x79, 0x0d, 0x1b, 0x20, 0x08, 0x70, 0x25, 0x26, 0x27, 0x28, b'Q', b'E', 0x21, 0x22];
 static PENDING: [AtomicU64; VK.len()] = [const { AtomicU64::new(0) }; VK.len()];
 const AGE_US: u64 = 100_000;
 
@@ -15,7 +15,7 @@ pub(super) fn enabled() -> bool {
 }
 
 fn index(key: usize, open: bool) -> Option<usize> {
-    VK.iter().position(|&k| usize::from(k) == key).filter(|i| open || *i < 5)
+    VK.iter().position(|&k| usize::from(k) == key).filter(|i| open || *i < 6)
 }
 
 pub(super) fn note(key: usize, open: bool, now: u64) {
@@ -58,6 +58,7 @@ pub(super) fn merge(keys: &mut Vec<KeyState>, now: u64) {
 #[test]
 fn navigation_edge_reaches_a_single_poll_in_the_same_menu() {
     assert_eq!(index(0x79, false), Some(0));
+    assert_eq!(index(0x70, false), Some(5));
     assert_eq!(index(b'Q' as usize, false), None);
     assert!(index(b'Q' as usize, true).is_some());
     assert_eq!(index(b'W' as usize, true), None);
