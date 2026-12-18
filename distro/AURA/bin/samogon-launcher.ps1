@@ -91,6 +91,10 @@ $S = @{
     KnownNv      = 'Ваша видеокарта NVIDIA не поддерживается. Нужна GTX 16xx или RTX. Если карта подходит, обновите драйвер NVIDIA. GTX 10xx и старше не работают.'
     KnownDevice  = 'Видеокарта перестала отвечать (0x887A0005). Нажмите «Исправить NVIDIA (администратор)», обновите драйвер, выключите генерацию кадров. Если повторится, уменьшите stream_budget в options.ini (например, 1800).'
     KnownTitle   = 'Игра не запустилась'
+    PeBad        = 'Это 32-битный файл (похоже на установщик). Нужен основной 64-битный exe игры из папки установки.'
+    KnownImage   = 'Выбран не тот файл: это не основной 64-битный exe игры (возможно, установщик). Выберите главный exe из папки установки игры и запустите снова.'
+    KnownOom     = 'Не хватило памяти. Закройте другие программы, увеличьте файл подкачки (нужно ОЗУ + подкачка от 32 ГБ) и запустите снова.'
+    KnownGeneric = 'Игра закрылась с ошибкой, причина не распознана. Нажмите «Собрать отчёт» и отправьте архив автору.'
     LaunchFail   = 'Не удалось запустить игру: {0}. Подробности записаны в logs\launcher.log.'
     ProblemTitle = 'Самогон'
     OptToggleShow = 'Оптимизации (всё выключено по умолчанию)  ▼'
@@ -259,6 +263,39 @@ function Test-ExeFile([string]$p) {
     if (-not $p) { return $false }
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $false }
     return ([IO.Path]::GetExtension($p) -ieq '.exe')
+}
+
+function Get-PeKind([string]$p) {
+    # Читает только заголовок, файл не запускается. Возвращает x64 (PE32+ x64), x86 (PE32) или bad.
+    try {
+        $fs = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $br = New-Object IO.BinaryReader($fs)
+            if ($fs.Length -lt 64) { return 'bad' }
+            if ($br.ReadUInt16() -ne 0x5A4D) { return 'bad' }
+            $fs.Seek(0x3C, [IO.SeekOrigin]::Begin) | Out-Null
+            $lfa = $br.ReadUInt32()
+            if ($lfa -lt 64 -or ([int64]$lfa + 26) -gt $fs.Length) { return 'bad' }
+            $fs.Seek([int64]$lfa, [IO.SeekOrigin]::Begin) | Out-Null
+            if ($br.ReadUInt32() -ne 0x00004550) { return 'bad' }
+            $machine = $br.ReadUInt16()
+            $fs.Seek(18, [IO.SeekOrigin]::Current) | Out-Null
+            $magic = $br.ReadUInt16()
+            if ($magic -eq 0x20B -and $machine -eq 0x8664) { return 'x64' }
+            if ($magic -eq 0x10B) { return 'x86' }
+            return 'bad'
+        } finally { $fs.Dispose() }
+    } catch { return 'bad' }
+}
+
+function Get-FailureKind([string]$text, [int]$code) {
+    # Причина по хвосту play.log, по порядку: неверный файл, GPU, память, иначе общая.
+    $lines = @(($text -split "`r?`n") | Where-Object { $_.Trim() -ne '' })
+    $tail = ($lines | Select-Object -Last 40) -join "`n"
+    if ($tail -match '(?i)unsupported image') { return 'image' }
+    if ($tail -match '(?i)0x887A0005|Device Lost|DXGI_ERROR_DEVICE') { return 'gpu' }
+    if ($tail -match '(?i)out of memory|OutOfMemory|bad_alloc|VK_ERROR_OUT_OF_(HOST|DEVICE)_MEMORY|E_OUTOFMEMORY') { return 'oom' }
+    return 'other'
 }
 
 function Get-ExpectedExeName {
@@ -672,10 +709,15 @@ function Set-GameEnv($envMap) {
 # Понятные причины ошибок / known problems, in plain Russian
 # ============================================================================
 function Get-KnownProblem([string]$text, [int]$code) {
+    if ((Get-FailureKind $text $code) -eq 'image') { return $S.KnownImage }
     if ($text -match '(?m)^build\s+unknown \(') { return $S.KnownBuild }
     if ($text -match '(?m)^gpu\s+[^\r\n]*vendor 0x1002' -or ($text -notmatch '(?m)^gpu\s' -and $text -match 'vendor=0x1002')) { return $S.KnownAmd }
     if ($text -match 'enhanced barriers|host device: unsupported GPU' -or $code -eq 78) { return $S.KnownNv }
-    if ($text -match '0x887A0005|device removed') { return $S.KnownDevice }
+    $k = Get-FailureKind $text $code
+    if ($k -eq 'image') { return $S.KnownImage }
+    if ($k -eq 'gpu') { return $S.KnownDevice }
+    if ($k -eq 'oom') { return $S.KnownOom }
+    if ($code -ne 0) { return $S.KnownGeneric }
     return $null
 }
 
@@ -995,7 +1037,7 @@ function Get-ExePath {
 
 function Set-BusyState([bool]$on) {
     $script:Busy = $on
-    Set-RunEnabled ((-not $on) -and $script:PackageOk -and (Test-ExeFile (Get-ExePath)))
+    Set-RunEnabled ((-not $on) -and $script:PackageOk -and (Test-ExeFile (Get-ExePath)) -and ((Get-PeKind (Get-ExePath)) -eq 'x64'))
     $ui.Pick.Enabled = (-not $on)
     $ui.Progress.Visible = $on
     # во время работы игры настройки не меняем: игра уже получила свои значения
@@ -1024,7 +1066,11 @@ function Update-Warnings {
     $msgs = @()
     $exe = Get-ExePath
     $okFile = Test-ExeFile $exe
-    if (-not $okFile) {
+    $peBad = $false
+    if ($okFile -and (Get-PeKind $exe) -ne 'x64') { $peBad = $true; $okFile = $false }
+    if ($peBad) {
+        $msgs += $S.PeBad
+    } elseif (-not $okFile) {
         if ($exe -eq '') { $msgs += $S.NoFile } else { $msgs += $S.NotExe }
     } elseif ($script:Expected -and ([IO.Path]::GetFileName($exe) -ine $script:Expected)) {
         $msgs += $S.NameWarn
@@ -1034,7 +1080,7 @@ function Update-Warnings {
     if ($c.FrameGen -ne 'off' -and $c.Upscaler -ne 'fsr' -and $c.FrameGen -ne 'xess') { $msgs += $S.WarnFgFsr }
     if ($c.Upscaler -eq 'chancescale' -and $c.Scale -eq 'native') { $msgs += $S.WarnChance }
     $ui.Warn.Text = ($msgs -join ' ')
-    $ui.Warn.ForeColor = $cWarn
+    $ui.Warn.ForeColor = $(if ($peBad) { $cErr } else { $cWarn })
     Set-RunEnabled ($okFile -and (-not $script:Busy) -and $script:PackageOk)
     Sync-PresetRadio
 }
@@ -1081,6 +1127,7 @@ function Start-Game {
     if ($script:Busy) { return }
     $exe = Get-ExePath
     if (-not (Test-ExeFile $exe)) { Set-Status $S.NotExe 'err'; return }
+    if ((Get-PeKind $exe) -ne 'x64') { Set-Status $S.PeBad 'err'; return }
     if (-not $script:PackageOk) { Set-Status $S.MissingAura 'err'; return }
     $script:RunWarns = @()
     $pw = Save-ForPackage $exe
@@ -1652,7 +1699,7 @@ try {
 
     $saved = Read-SavedGame
     $pre = ''
-    if ($saved.Exe -and (Test-ExeFile $saved.Exe)) { $pre = $saved.Exe }
+    if ($saved.Exe -and (Test-ExeFile $saved.Exe)) { $pre = $saved.Exe }  # 32-битный файл тоже ставим в поле: красное сообщение скажет, что не так
     elseif ($saved.Folder -and $script:Expected -and (Test-ExeFile (Join-Path $saved.Folder $script:Expected))) { $pre = Join-Path $saved.Folder $script:Expected }
     # папка без подходящего exe в поле не ставится: там должен быть файл, а не путь к папке
 
@@ -1715,7 +1762,44 @@ try {
         $fh = Get-FrameHints ("frame time: 16.6 ms`nframe time = 33.3 ms`n58 fps`n61 fps")
         Write-Output ('OPT: selftest_frame_hints (synthetic text) ' + $fh.Text)
         Write-Output ('OPT: selftest_frame_hints_empty ' + (Get-FrameHints 'nothing here').Text)
+        # проверка PE-заголовка на трёх файлах во временной папке на D:
+        $peDir = 'D:\samogon-opt\selftest-pe'
+        New-Item -ItemType Directory -Force -Path $peDir | Out-Null
+        $pe64 = Join-Path $peDir 'x64.exe'; $pe32 = Join-Path $peDir 'x86.exe'; $peTxt = Join-Path $peDir 'text.exe'
+        $src64 = 'D:\samogon-opt\packages\candidate\AURA\bin\aura.exe'
+        if (-not (Test-Path -LiteralPath $src64)) { $src64 = Join-Path $env:SystemRoot 'System32\notepad.exe' }
+        Copy-Item -LiteralPath $src64 -Destination $pe64 -Force
+        Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'SysWOW64\notepad.exe') -Destination $pe32 -Force
+        [IO.File]::WriteAllText($peTxt, 'this is plain text, not a program')
+        Write-Output ('PE: x64 real  -> ' + (Get-PeKind $pe64) + ' (expected x64)')
+        Write-Output ('PE: 32-bit    -> ' + (Get-PeKind $pe32) + ' (expected x86)')
+        Write-Output ('PE: text .exe -> ' + (Get-PeKind $peTxt) + ' (expected bad)')
+        $pass = ((Get-PeKind $pe64) -eq 'x64') -and ((Get-PeKind $pe32) -eq 'x86') -and ((Get-PeKind $peTxt) -eq 'bad')
+        # классификатор лога на трёх синтетических хвостах
+        $l1 = "start`nError: unsupported image: expected PE32+, found Pe32`n"
+        $l2 = "frame 100`nDXGI_ERROR_DEVICE_REMOVED (0x887A0005)`n"
+        $l3 = "loading`nfatal: out of memory`n"
+        $l4 = "something odd happened`n"
+        Write-Output ('LOG: unsupported image -> ' + (Get-FailureKind $l1 1) + ' (expected image)')
+        Write-Output ('LOG: device lost       -> ' + (Get-FailureKind $l2 1) + ' (expected gpu)')
+        Write-Output ('LOG: out of memory     -> ' + (Get-FailureKind $l3 1) + ' (expected oom)')
+        Write-Output ('LOG: other             -> ' + (Get-FailureKind $l4 1) + ' (expected other)')
+        Write-Output ('LOG: message for image does not mention 0x887A0005: ' + ((Get-KnownProblem $l1 1) -notmatch '0x887A0005'))
+        Write-Output ('LOG: generic message: ' + (Get-KnownProblem $l4 1))
+        # снимок красного состояния: в поле выбран «32-битный» файл
+        $ui.File.Text = $pe32
+        Update-Warnings
+        $form.Show(); $form.Refresh(); [Windows.Forms.Application]::DoEvents()
+        $peShot = Join-Path (Split-Path -Parent $shot) 'res-pe.png'
+        $bmp2 = New-Object Drawing.Bitmap($w, $h)
+        $form.DrawToBitmap($bmp2, [Drawing.Rectangle]::new(0, 0, $w, $h))
+        $bmp2.Save($peShot, [Drawing.Imaging.ImageFormat]::Png)
+        $bmp2.Dispose()
+        Write-Output ('PE: Run ready for 32-bit file = ' + $script:RunReady + ' (expected False); screenshot ' + $peShot)
+        Remove-Item -LiteralPath $peDir -Recurse -Force
+        $form.Hide()
         $form.Dispose()
+        if (-not $pass) { Write-Output 'SELFTEST PE FAILED'; exit 1 }
         exit 0
     }
 
