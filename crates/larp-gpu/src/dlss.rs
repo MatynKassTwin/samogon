@@ -17,6 +17,13 @@
 //! DittoSR ([`DITTO`]) is a third answer, on the FSR path with its own
 //! FidelityFX runtime ([`crate::ffx::Library::Ditto`]).
 //!
+//! ChanceScale ([`CHANCE`]) is a fourth, the layer's own: a spatial pass of
+//! compute shaders ([`crate::chancescale`]) in place of an evaluation. It
+//! has no history and no jitter: the title is told one phase and a jitter of
+//! 0. Where its model is missing, its pass is given up, or the render scale
+//! makes a ratio it was not trained for, FSR (or the title's own) answers
+//! instead, from the next frame reset ([`asked_upscaler`]).
+//!
 //! Which upscaler answers (the title's own, DLSS or FSR), and at what part
 //! of the output size the title renders for DLSS or FSR, is asked for at any
 //! time ([`ask_upscaler`], [`ask_scale`]: the layer's settings) and taken up
@@ -87,11 +94,12 @@ mod wanted_tests {
     }
 }
 
-/// The upscalers: the title's own (TAA2), DLSS, FSR.
+/// The upscalers: the title's own (TAA2), DLSS, FSR, DittoSR, ChanceScale.
 pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const DITTO: u32 = 3;
+pub const CHANCE: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -106,8 +114,8 @@ static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
-/// Why DLSS and FSR, by their number less one, cannot answer in this run.
-static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+/// Why DLSS, FSR, DittoSR and ChanceScale, by their number less one, cannot answer in this run.
+static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -132,6 +140,7 @@ fn ready(upscaler: u32) -> bool {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
+        CHANCE => crate::chancescale::ready(),
         _ => true,
     }
 }
@@ -141,6 +150,7 @@ fn name(upscaler: u32) -> &'static str {
         DLSS => "DLSS",
         FSR => "FSR",
         DITTO => "DittoSR",
+        CHANCE => "ChanceScale",
         _ => "the title's own",
     }
 }
@@ -152,12 +162,48 @@ fn upscaler_of(taken: u64) -> u32 {
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
 /// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
+/// not ready leaves the title's own ([`status`] says why). ChanceScale, not
+/// ready or not for the render scale asked, leaves FSR where that is ready.
 fn asked_upscaler() -> u32 {
     match ASKED_UPSCALER.load(Relaxed) {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+        CHANCE => match chance_refused() {
+            None => CHANCE,
+            Some(why) => {
+                let instead = if ready(FSR) { FSR } else { OWN };
+                chance_falls_back(&why, instead);
+                instead
+            }
+        },
         u if ready(u) => u,
         _ => OWN,
+    }
+}
+
+/// Why ChanceScale cannot answer with what is asked now: its model or pass
+/// ([`crate::chancescale::ready`]), or the render scale's ratio
+/// ([`crate::chancescale::scale_refused`]); None where it can.
+fn chance_refused() -> Option<String> {
+    if !ready(CHANCE) {
+        let why = crate::chancescale::given_up()
+            .or_else(|| MISSING[CHANCE as usize - 1].get().map(String::as_str))
+            .unwrap_or_else(|| larp_core::i18n::text("status.not_readied"));
+        return Some(why.to_owned());
+    }
+    crate::chancescale::scale_refused(f64::from(f32::from_bits(ASKED_SCALE.load(Relaxed))))
+}
+
+/// Said once for each reason: what is asked is ChanceScale and `instead` answers.
+fn chance_falls_back(why: &str, instead: u32) {
+    static SAID: Mutex<Option<String>> = Mutex::new(None);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.as_deref() != Some(why) {
+        tracing::warn!(
+            instead = name(instead),
+            "upscaler: ChanceScale cannot answer ({why}); {} answers instead",
+            name(instead)
+        );
+        *said = Some(why.to_owned());
     }
 }
 
@@ -165,15 +211,15 @@ fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
-/// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
-/// number) for the default. From any thread, taken at the title's frame
+/// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`], [`DITTO`] or [`CHANCE`];
+/// `None` (or any other number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | CHANCE)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
-/// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
+/// `upscaler` ([`DLSS`], [`FSR`], [`DITTO`] or [`CHANCE`]) cannot answer in this run: why, for
 /// [`status`].
 pub fn missing(upscaler: u32, why: &str) {
     if let Some(slot) = upscaler.checked_sub(1).and_then(|i| MISSING.get(i as usize)) {
@@ -224,7 +270,11 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
+    if asked == CHANCE {
+        if let Some(why) = chance_refused() {
+            said.push(larp_core::i18n::format("status.upscaler_missing", &[&name(CHANCE), &why]));
+        }
+    } else if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
             .map(String::as_str)
@@ -238,6 +288,7 @@ pub fn status() -> String {
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
             DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
+            CHANCE => said.push(larp_core::i18n::text("status.chancescale_answers").to_owned()),
             DITTO => said.push(match crate::fsr::version(crate::ffx::Library::Ditto) {
                 Some(v) => larp_core::i18n::format("status.ditto_version_answers", &[&v]),
                 None => larp_core::i18n::text("status.ditto_answers").to_owned(),
@@ -1142,6 +1193,8 @@ struct Context {
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
+    /// The upscaler this context was made for ([`DLSS`], [`FSR`], [`DITTO`], [`CHANCE`]).
+    upscaler: u32,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1271,6 +1324,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
         fsr,
+        upscaler,
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -1325,6 +1379,13 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
     }
     // SAFETY: the title's slot, holding what `create_context` wrote.
     let ctx = if context.is_null() { std::ptr::null_mut() } else { unsafe { context.read() } };
+    // ChanceScale is spatial: one phase, no jitter (a query with no context goes by what is taken).
+    let spatial = if ctx.is_null() {
+        upscaler_of(taken()) == CHANCE
+    } else {
+        // SAFETY: made by `create_context`, alive until the title destroys it.
+        unsafe { &*ctx.cast::<Context>() }.upscaler == CHANCE
+    };
     if !ctx.is_null() {
         // SAFETY: made by `create_context`, alive until the title destroys
         // it.
@@ -1351,8 +1412,8 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // As FSR: 8 times the ratio of pixel areas; a spatial upscaler has the one.
+            let count = if spatial { 1 } else { (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32 };
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1366,10 +1427,11 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
                 return FFX_PARAMETER;
             }
             let i = index.rem_euclid(count) + 1;
+            let (jx, jy) = if spatial { (0.0, 0.0) } else { (halton(i, 2) - 0.5, halton(i, 3) - 0.5) };
             // SAFETY: the title's out pointers.
             unsafe {
-                x.write(halton(i, 2) - 0.5);
-                y.write(halton(i, 3) - 0.5);
+                x.write(jx);
+                y.write(jy);
             }
             FFX_OK
         }
@@ -1562,6 +1624,101 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
+/// What a dispatch of the title's names that ChanceScale takes.
+struct ChanceInputs {
+    color: This,
+    depth: This,
+    vectors: This,
+    out: This,
+    render: [u32; 2],
+    upscale: [u32; 2],
+    scale: [f32; 2],
+    /// The title's jitter of this frame, as its description has it (0x168, 0x16C), not negated.
+    jitter: [f32; 2],
+    reset: bool,
+}
+
+/// Said once: the title's jitter is not zero on a ChanceScale context, though the title was told a jitter of none; frame
+/// generation is given what the description says.
+fn chance_jitter_said(jitter: [f32; 2]) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if jitter != [0.0, 0.0] && !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            jitter = format_args!("{} {}", jitter[0], jitter[1]),
+            "ChanceScale: the title's dispatch has a jitter that is not zero; frame generation is given it (said once)"
+        );
+    }
+}
+
+/// A dispatch on a ChanceScale context ([`crate::chancescale::record`]) where the title's list stands, then what
+/// follows DLSS's evaluation: the layer's sharpening and the copies for frame generation, with the jitter the title's
+/// description has (zero while the title is told one phase of none, [`chance_jitter_said`] says once when it is not).
+fn dispatch_chance(ctx: &Context, desc: *const u8, title_list: This, d: &ChanceInputs) -> u32 {
+    let mut code = FFX_ERROR;
+    let mut ran = false;
+    crate::list::with_state(title_list, |list, state| {
+        ran = true;
+        let (Some(color), Some(out)) = (input_resource(list, d.color), output_resource(list, d.out)) else {
+            SKIPPED.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    "ChanceScale: a dispatch recorded nothing; the input or the output the title named has no host \
+                     copy, and the output keeps what it had (said once; counted)"
+                );
+            }
+            return;
+        };
+        crate::cardzones::own(list, crate::chancescale::CARD_UPSCALING);
+        let hdr = ctx.flags & FFX_HDR != 0;
+        chance_jitter_said(d.jitter);
+        let result = crate::chancescale::record(list, color, out, d.render, d.upscale, hdr);
+        // The pass set a root signature, a heap and a pipeline of ours: the title's next draw or dispatch sets its own.
+        state.after_foreign(list);
+        match result {
+            Ok(()) => {
+                code = FFX_OK;
+                crate::sharpen::record(list, state, out.as_raw(), hdr);
+                crate::dlssfg::dispatched(
+                    list,
+                    title_list,
+                    &crate::dlssfg::Dispatched {
+                        depth: d.depth,
+                        vectors: d.vectors,
+                        render: d.render,
+                        upscale: d.upscale,
+                        vectors_scale: d.scale,
+                        jitter: d.jitter,
+                        reset: d.reset,
+                        planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+                        fov: read(desc, 0x1A4),
+                        depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                        vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                        vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    },
+                );
+            }
+            Err(why) => {
+                FAILED.fetch_add(1, Relaxed);
+                crate::chancescale::failed(&why);
+            }
+        }
+        crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+    });
+    if !ran {
+        SKIPPED.fetch_add(1, Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                list = format_args!("{:#x}", title_list as usize),
+                "ChanceScale: a dispatch recorded nothing; the list the title named has no host list, and the output \
+                 keeps what it had (said once; counted)"
+            );
+        }
+    }
+    code
+}
+
 /// What the card's time in the feature's making and evaluation goes under
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
@@ -1627,7 +1784,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
                 exposure_given = !exposure.is_null(),
-                upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
+                upscaler = if ctx.upscaler == CHANCE {
+                    "ChanceScale"
+                } else if ctx.fsr.is_some() {
+                    "FSR"
+                } else {
+                    "DLSS"
+                },
                 "upscaler: the title's first upscaler dispatch"
             );
         }
@@ -1645,6 +1808,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     );
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+    }
+    if ctx.upscaler == CHANCE {
+        let raw_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+        let inputs = ChanceInputs { color, depth, vectors, out, render, upscale, scale, jitter: raw_jitter, reset };
+        return dispatch_chance(ctx, desc, title_list, &inputs);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
@@ -1890,7 +2058,11 @@ mod tests {
 /// The report's line (diagnostics builds): what was counted since the last.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    if NGX.get().is_none() && !crate::fsr::ready(crate::ffx::Library::Amd) && !crate::fsr::ready(crate::ffx::Library::Ditto) {
+    if NGX.get().is_none()
+        && !crate::fsr::ready(crate::ffx::Library::Amd)
+        && !crate::fsr::ready(crate::ffx::Library::Ditto)
+        && !crate::chancescale::ready()
+    {
         return;
     }
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
