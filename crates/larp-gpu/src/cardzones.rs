@@ -130,7 +130,14 @@ pub(crate) fn times() -> bool {
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || crate::gpuprofile::enabled()
+}
+
+/// Whether the stretches between marks are summed by name: the sums of
+/// `LARP_CARD_TIMES`, or the compact profile (`LARP_GPU_PROFILE`).
+#[inline(always)]
+fn summing() -> bool {
+    times() || crate::gpuprofile::enabled()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -156,7 +163,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
-    if times() {
+    if summing() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -311,10 +318,13 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = summing() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
+            if !m.on && crate::gpuprofile::enabled() {
+                crate::gpuprofile::give_up("the query heap or its read-back buffer could not be made");
+            }
         }
     }
     if !m.on {
@@ -750,8 +760,10 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
-    if times() {
+    if summing() {
         sum(queue, &m.marks, t);
+    }
+    if times() {
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -950,6 +962,7 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// heaviest thirty.
 pub(crate) fn report() {
     if !times() {
+        profile_report();
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
@@ -1056,6 +1069,46 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// The compact line of `LARP_GPU_PROFILE` ([`crate::gpuprofile`]), when
+/// the full sums are not on: the top groups of both queues.
+fn profile_report() {
+    if !crate::gpuprofile::enabled() {
+        return;
+    }
+    let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let mut groups: Vec<crate::gpuprofile::Group> = Vec::new();
+    for queue in 0..2 {
+        let sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
+        let hz = crate::host::host_if_initialized().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
+        let (Some(sums), Some(hz)) = (sums, hz) else {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("LARP_GPU_PROFILE: a queue's clock is not available, its timed groups are dropped"));
+            continue;
+        };
+        let tag = ["", " (compute queue)"][queue];
+        crate::gpuprofile::merge(
+            &mut groups,
+            sums.into_iter().map(|(name, s)| crate::gpuprofile::Group {
+                name: format!("{name}{tag}"),
+                ms: s.ticks as f64 * 1e3 / hz as f64 / frames,
+                stretches: s.stretches as f64 / frames,
+            }),
+        );
+    }
+    let dropped = FULL.swap(0, Ordering::Relaxed);
+    if groups.is_empty() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!("LARP_GPU_PROFILE: no timed lists in this report yet"));
+        return;
+    }
+    let (top, total, rest) = crate::gpuprofile::top(groups, crate::gpuprofile::TOP);
+    let mut text = crate::gpuprofile::line(frames, &top, total, rest);
+    if dropped > 0 {
+        text.push_str(&format!(" ({dropped} marks dropped, lists full)"));
+    }
+    tracing::info!("{}", text);
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];

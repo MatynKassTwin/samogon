@@ -84,6 +84,7 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+pub(crate) mod gpuprofile;
 mod fillclose;
 mod formatviews;
 mod halves;
