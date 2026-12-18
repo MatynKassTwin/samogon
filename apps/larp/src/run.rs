@@ -462,25 +462,34 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         return Ok(());
     }
     // Each upscaler readied by itself: one missing leaves the other.
-    let mut ready = false;
     let (amd, ditto) = (larp_hle::ffx::Library::Amd, larp_hle::ffx::Library::Ditto);
+    let chance_selected = dlss::chance_selected();
+    let mut others_ready = false;
+    let mut chance_model = false;
     for (upscaler, name, prepared) in [
-        (dlss::DLSS, "DLSS", dlss::prepare()),
-        (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
-        (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
-        (dlss::CHANCE, "ChanceScale", larp_hle::chancescale::prepare()),
+        (dlss::DLSS, "DLSS", Some(dlss::prepare())),
+        (dlss::FSR, "FSR", Some(larp_hle::fsr::prepare(amd))),
+        (dlss::DITTO, "DittoSR", Some(larp_hle::fsr::prepare(ditto))),
+        // Not selected: the model file is not even read.
+        (dlss::CHANCE, "ChanceScale", chance_selected.then(larp_hle::chancescale::prepare)),
     ] {
         match prepared {
-            Ok(line) => {
+            Some(Ok(line)) => {
                 println!("dlss           {name}: {line}");
-                ready = true;
+                if upscaler == dlss::CHANCE {
+                    chance_model = true;
+                } else {
+                    others_ready = true;
+                }
             }
-            Err(why) => {
+            Some(Err(why)) => {
                 println!("dlss           {name} not there: {why}");
                 dlss::missing(upscaler, &why);
             }
+            None => {}
         }
     }
+    let ready = upscaler_ready(chance_selected, chance_model, others_ready, false);
     if !ready {
         not_used("none of DLSS, FSR, DittoSR and ChanceScale is there");
         // #4191: frame generation goes by the layer's upscaler, and the menu
@@ -508,6 +517,28 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether any upscaler is ready to answer: DLSS, FSR (DittoSR counts with
+/// the FSR flag) or ChanceScale, which counts ONLY where it is the selected
+/// one and its model is there; unselected, its model does not matter.
+fn upscaler_ready(chance_selected: bool, chance_model: bool, dlss_ready: bool, fsr_ready: bool) -> bool {
+    dlss_ready || fsr_ready || (chance_selected && chance_model)
+}
+
+#[cfg(test)]
+mod upscaler_ready_tests {
+    #[test]
+    fn chancescale_counts_only_when_selected_all_16() {
+        for bits in 0..16u8 {
+            let (sel, model, dlss, fsr) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            let want = dlss || fsr || (sel && model);
+            assert_eq!(super::upscaler_ready(sel, model, dlss, fsr), want, "{bits:04b}");
+        }
+        // The regression: model beside larp.exe, nothing selected, no DLSS/FSR.
+        assert!(!super::upscaler_ready(false, true, false, false));
+        assert!(super::upscaler_ready(true, true, false, false));
+    }
 }
 
 /// What to say where neither the `fsr` nor the `dlss` folder is in

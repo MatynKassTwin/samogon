@@ -211,6 +211,14 @@ fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
+/// Whether ChanceScale is the upscaler asked for (the settings file or
+/// `LARP_UPSCALER`, applied by `larp_hle::settings::load` before the title
+/// starts); the default and every other pick are not it. Reads only the
+/// request, not whether ChanceScale is ready.
+pub fn chance_selected() -> bool {
+    ASKED_UPSCALER.load(Relaxed) == CHANCE
+}
+
 /// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`], [`DITTO`] or [`CHANCE`];
 /// `None` (or any other number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
