@@ -122,7 +122,13 @@ $S = @{
     ResNote      = 'Размер картинки на экране. Масштаб рендера ниже задаёт, из какого разрешения игра рисует внутри.'
     LblWin       = 'Режим окна'
     WinLabels    = @('Окно', 'Без рамки')
-    LblRt        = 'Трассировка лучей программно (включена по умолчанию, нужна видеокартам без DXR 1.1, например GTX 16xx)'
+    LblLight     = 'Освещение (трассировка лучей)'
+    LightLabels  = @('Без трассировки (чисто)', 'Только замены шейдеров (старый режим)', 'Программная: все лучи мимо', 'Программная: настоящая (медленнее)')
+    LightHints   = @('Без замен шейдеров: свет темнее, зато без шума. Если картинка в пурпурных полосах или шум, попробуйте другой режим.',
+                     'Только замены шейдеров. Если картинка в пурпурных полосах или шум, попробуйте другой режим.',
+                     'Лучи считаются промахом: быстро, свет проще. Если картинка в пурпурных полосах или шум, попробуйте другой режим.',
+                     'Настоящие лучи: свет точнее, FPS ниже. Если картинка в пурпурных полосах или шум, попробуйте другой режим.')
+    LightNoFiles = 'Нет папки замен шейдеров (bin\shader-replace-softrt): выбранный режим освещения может не сработать.'
     FgNote       = 'Генератор Самогона и FSR-генерация работают с FSR.'
     ScaleLabels  = @('Нативный (1.0, самый тяжёлый)', '0.77 (ультра качество)', '0.67 (качество)', '0.58 (баланс)', '0.5 (производительность)')
     UpLabels     = @('Выключен', 'FSR', 'ChanceScale (нужна модель)')
@@ -345,9 +351,9 @@ $WinValues   = @('windowed', 'borderless')
 
 # Пресеты: значения расширенных настроек / preset values
 $Presets = @{
-    balanced = @{ Fps = '40'; Scale = '0.58'; Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $true; Res = 'default'; Win = 'windowed' }
-    quality  = @{ Fps = '30'; Scale = '0.77'; Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $true; Res = 'default'; Win = 'windowed' }
-    max      = @{ Fps = '60'; Scale = '0.5';  Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $true; Res = 'default'; Win = 'windowed' }
+    balanced = @{ Fps = '40'; Scale = '0.58'; Upscaler = 'fsr'; FrameGen = 'off'; Res = 'default'; Win = 'windowed' }
+    quality  = @{ Fps = '30'; Scale = '0.77'; Upscaler = 'fsr'; FrameGen = 'off'; Res = 'default'; Win = 'windowed' }
+    max      = @{ Fps = '60'; Scale = '0.5';  Upscaler = 'fsr'; FrameGen = 'off'; Res = 'default'; Win = 'windowed' }
 }
 
 $script:Proc = $null
@@ -867,7 +873,7 @@ function Get-Choices {
     $c.Scale    = $ScaleValues[$ui.Scale.SelectedIndex]
     $c.Upscaler = $UpValues[$ui.Up.SelectedIndex]
     $c.FrameGen = $FgValues[$ui.Fg.SelectedIndex]
-    $c.SoftRt   = [bool]$ui.Rt.Checked
+    $c.Light    = [Math]::Max(0, $ui.Rt.SelectedIndex)
     $c.Res      = $ResValues[$ui.Res.SelectedIndex]
     $c.Win      = $WinValues[$ui.Win.SelectedIndex]
     $c.Overlay  = $OvlValues[[Math]::Max(0, $ui.Ovl.SelectedIndex)]
@@ -887,7 +893,8 @@ function Set-Choices([hashtable]$c) {
     }
     $ui.Up.SelectedIndex = [Math]::Max(0, $upIdx)
     $ui.Fg.SelectedIndex = [Math]::Max(0, [array]::IndexOf($FgValues, $c.FrameGen))
-    $ui.Rt.Checked = [bool]$c.SoftRt
+    # режим освещения пресетами не меняется: ключ Light есть только у явного вызова
+    if ($c.ContainsKey('Light')) { $ui.Rt.SelectedIndex = [Math]::Max(0, [Math]::Min(3, [int]$c.Light)) }
     $ui.Res.SelectedIndex = [Math]::Max(0, [array]::IndexOf($ResValues, $c.Res))
     $ui.Win.SelectedIndex = [Math]::Max(0, [array]::IndexOf($WinValues, $c.Win))
     Update-FgState
@@ -942,11 +949,12 @@ function New-LaunchPlan([string]$gameExe, [hashtable]$c) {
     $e['LARP_ALLOW_NO_RT'] = '1'
     # Папка замен шейдеров и программный RT идут только вместе: без программного RT
     # замены (64 шейдера с аппаратными ray query) драйвер на DXR 1.0 отклоняет, и свет ломается.
-    if ($c.SoftRt) {
-        $e['LARP_SOFT_RT'] = '1'
-        $e['LARP_SOFT_RT_MISS'] = '1'
-        $e['LARP_SHADER_REPLACE'] = Join-Path $bin 'shader-replace-softrt'
-    }
+    # Режим освещения: 0 чисто; 1 только замены; 2 программный RT, все лучи мимо; 3 программный RT настоящий
+    $lm = 0
+    if ($null -ne $c.Light) { $lm = [int]$c.Light }
+    if ($lm -ge 2) { $e['LARP_SOFT_RT'] = '1' }
+    if ($lm -eq 2) { $e['LARP_SOFT_RT_MISS'] = '1' }
+    if ($lm -ge 1) { $e['LARP_SHADER_REPLACE'] = Join-Path $bin 'shader-replace-softrt' }
 
     # Пути не вписываем в строку команды: cmd раскрывает %ИМЯ% внутри пути (например, в папке игры).
     # Вместо этого путь лежит в переменной окружения, а в строке стоит ссылка %SAMOGON_...%:
@@ -1614,7 +1622,7 @@ function Sync-PresetRadio {
     $match = ''
     foreach ($n in @('balanced', 'quality', 'max')) {
         $p = $Presets[$n]
-        if ($p.Fps -eq $c.Fps -and $p.Scale -eq $c.Scale -and $p.Upscaler -eq $c.Upscaler -and $p.FrameGen -eq $c.FrameGen -and ([bool]$p.SoftRt -eq [bool]$c.SoftRt) -and $c.Res -eq $p.Res -and $c.Win -eq $p.Win) { $match = $n; break }
+        if ($p.Fps -eq $c.Fps -and $p.Scale -eq $c.Scale -and $p.Upscaler -eq $c.Upscaler -and $p.FrameGen -eq $c.FrameGen -and $c.Res -eq $p.Res -and $c.Win -eq $p.Win) { $match = $n; break }
     }
     $script:SyncingRadio = $true
     try {
@@ -1643,6 +1651,7 @@ function Update-Warnings {
     $c = Get-Choices
     if ($c.FrameGen -ne 'off' -and $c.Upscaler -ne 'fsr' -and $c.FrameGen -ne 'xess') { $msgs += $S.WarnFgFsr }
     if ($c.Upscaler -eq 'chancescale' -and $c.Scale -eq 'native') { $msgs += $S.WarnChance }
+    if ($c.Light -ge 1 -and -not (Test-Path -LiteralPath (Join-Path $bin 'shader-replace-softrt'))) { $msgs += $S.LightNoFiles }
     $ui.Warn.Text = ($msgs -join ' ')
     $ui.Warn.ForeColor = $(if ($peBad) { $cErr } else { $cWarn })
     Set-RunEnabled ($okFile -and (-not $script:Busy) -and $script:PackageOk)
@@ -1651,7 +1660,7 @@ function Update-Warnings {
 
 function Set-Preset([string]$name) {
     $p = $Presets[$name]
-    $c = @{ Fps = $p.Fps; Scale = $p.Scale; Upscaler = $p.Upscaler; FrameGen = $p.FrameGen; SoftRt = $p.SoftRt; Res = $p.Res; Win = $p.Win }
+    $c = @{ Fps = $p.Fps; Scale = $p.Scale; Upscaler = $p.Upscaler; FrameGen = $p.FrameGen; Res = $p.Res; Win = $p.Win }
     $script:Applying = $true
     try { Set-Choices $c } finally { $script:Applying = $false }
     Update-Warnings
@@ -1661,7 +1670,7 @@ function Update-Layout {
     # высота окна подстраивается под видимые строки; ничего не обрезается
     $expanded = $script:AdvOpen
     $ui.OptBox.Visible = $script:OptOpen
-    if ($script:OptOpen) { $ui.AdvPanel.Height = 190 + 88 + 36 + 302 } else { $ui.AdvPanel.Height = 190 + 88 + 36 }
+    if ($script:OptOpen) { $ui.AdvPanel.Height = 190 + 88 + 36 + 38 + 302 } else { $ui.AdvPanel.Height = 190 + 88 + 36 + 38 }
     Set-Round $ui.AdvPanel 14
     if ($script:OptOpen) { $ui.OptToggle.Text = $S.OptToggleHide } else { $ui.OptToggle.Text = $S.OptToggleShow }
     if ($expanded) { $base = $ui.AdvPanel.Bottom + 14 } else { $base = $ui.Adv.Bottom + 14 }
@@ -1702,6 +1711,7 @@ function Start-Game {
     $plan = New-LaunchPlan $exe $c
     if (-not (Test-Path -LiteralPath $oldDir)) { New-Item -ItemType Directory -Force -Path $oldDir | Out-Null }
     Set-GameEnv $plan.Env
+    Write-LauncherLog ('lighting mode: ' + $c.Light + ' ' + $S.LightLabels[[int]$c.Light])
     Write-LauncherLog ('start: ' + $plan.Line)
     Start-HeapProbe
     try {
@@ -2113,35 +2123,23 @@ function New-MainForm {
         $ui.AdvPanel.Controls.Add($cb)
     }
 
-    $ui.Rt = New-Object Windows.Forms.CheckBox
-    $ui.Rt.Text = $S.LblRt
-    $ui.Rt.Appearance = 'Button'
-    $ui.Rt.TextAlign = 'MiddleCenter'
-    $ui.Rt.Location = [Drawing.Point]::new(16, 244)
-    $ui.Rt.Size = [Drawing.Size]::new(808, 26)
-    $ui.Rt.FlatStyle = 'Flat'
-    $ui.Rt.FlatAppearance.BorderSize = 1
-    $ui.Rt.FlatAppearance.BorderColor = $cBorder
-    $ui.Rt.FlatAppearance.CheckedBackColor = $cAmber
-    $ui.Rt.FlatAppearance.MouseOverBackColor = $cPanelHi
-    $ui.Rt.FlatAppearance.MouseDownBackColor = $cPanelDn
-    $ui.Rt.BackColor = $cPanel
-    $ui.Rt.ForeColor = $cCream
-    $ui.Rt.Font = $fSmall
-    $ui.Rt.Cursor = [Windows.Forms.Cursors]::Hand
-    $ui.Rt.Checked = $true
-    $ui.Rt.Add_CheckedChanged({
-        param($snd, $ea)
+    $ui.AdvPanel.Controls.Add((New-Lbl $S.LblLight 18 244 176 44 $fBody $cCream))
+    $ui.Rt = New-Combo ([string[]]$S.LightLabels) 200 248 380
+    $ui.Rt.SelectedIndex = 0
+    $ui.LightHint = New-Lbl $S.LightHints[0] 200 276 626 38 $fSmall $cMuted
+    $ui.Rt.Add_SelectedIndexChanged({
         Invoke-Safe {
-            if ($snd.Checked) { $snd.ForeColor = $cBg } else { $snd.ForeColor = $cCream }
+            $ix = [Math]::Max(0, $ui.Rt.SelectedIndex)
+            $ui.LightHint.Text = $S.LightHints[$ix]
             Update-Warnings
         }
     })
+    $ui.AdvPanel.Controls.Add($ui.LightHint)
     $ui.AdvPanel.Controls.Add($ui.Rt)
 
     # группа «Оптимизации»: всё выключено или только для чтения, без сохранения между запусками
     $ui.OptToggle = New-Object Windows.Forms.Button
-    $ui.OptToggle.Location = [Drawing.Point]::new(12, 280)
+    $ui.OptToggle.Location = [Drawing.Point]::new(12, 318)
     $ui.OptToggle.Size = [Drawing.Size]::new(560, 30)
     $ui.OptToggle.FlatStyle = 'Flat'
     $ui.OptToggle.FlatAppearance.BorderSize = 0
@@ -2163,7 +2161,7 @@ function New-MainForm {
     $ui.AdvPanel.Controls.Add($ui.OptToggle)
 
     $ui.OptBox = New-Object Windows.Forms.Panel
-    $ui.OptBox.Location = [Drawing.Point]::new(0, 314)
+    $ui.OptBox.Location = [Drawing.Point]::new(0, 352)
     $ui.OptBox.Size = [Drawing.Size]::new(840, 302)
     $ui.OptBox.BackColor = $cPanel
     $ui.OptBox.Visible = $false
@@ -2427,15 +2425,15 @@ try {
         Write-Output ('SCREENSHOT: ' + $shot)
         Write-Output ('COMMAND: ' + $plan.Line)
         foreach ($k in $plan.Env.Keys) { Write-Output ('ENV: ' + $k + '=' + $plan.Env[$k]) }
-        # Программный RT: три переменные идут вместе, при выключенном флажке нет ни одной
-        foreach ($pn in @('balanced','quality','max')) {
-            $pp = $Presets[$pn]; $pc = @{ Fps = $pp.Fps; Scale = $pp.Scale; Upscaler = $pp.Upscaler; FrameGen = $pp.FrameGen; SoftRt = $pp.SoftRt; Res = $pp.Res; Win = $pp.Win }
-            $pe = (New-LaunchPlan 'C:\Fake\test.exe' $pc).Env
-            Write-Output ('SOFTRT ' + $pn + ': LARP_SOFT_RT=' + $pe['LARP_SOFT_RT'] + ' LARP_SOFT_RT_MISS=' + $pe['LARP_SOFT_RT_MISS'] + ' LARP_SHADER_REPLACE=' + $pe['LARP_SHADER_REPLACE'])
+        # Режим освещения: какие из трёх переменных стоят в каждом режиме
+        for ($lm = 0; $lm -le 3; $lm++) {
+            $lc = Get-Choices; $lc.Light = $lm
+            $pe = (New-LaunchPlan 'C:\Fake\test.exe' $lc).Env
+            $vs = @()
+            foreach ($vn in @('LARP_SOFT_RT', 'LARP_SOFT_RT_MISS', 'LARP_SHADER_REPLACE')) { if ($pe.Contains($vn)) { $vs += ($vn + '=' + $pe[$vn]) } }
+            Write-Output ('ENV LIGHT ' + $lm + ' (' + $S.LightLabels[$lm] + '): ' + $(if ($vs.Count) { $vs -join ' ' } else { '(ни одной)' }))
         }
-        $pc.SoftRt = $false
-        $pe = (New-LaunchPlan 'C:\Fake\test.exe' $pc).Env
-        Write-Output ('SOFTRT выключен: LARP_SOFT_RT=[' + $pe['LARP_SOFT_RT'] + '] LARP_SOFT_RT_MISS=[' + $pe['LARP_SOFT_RT_MISS'] + '] LARP_SHADER_REPLACE=[' + $pe['LARP_SHADER_REPLACE'] + ']')
+        Write-Output ('LIGHT default index=' + (Get-Choices).Light + ' after preset max: ' + $(Set-Preset 'max'; (Get-Choices).Light))
         # новые переменные: панель статистики и генерация кадров с файлами fsr и без них
         foreach ($ov in $OvlValues) {
             $oc3 = Get-Choices; $oc3.Overlay = $ov
