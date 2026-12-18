@@ -118,6 +118,7 @@ try {
         if ($en.Length -gt $maxFile) { Fail "файл $rel больше 500 МБ" }
         $total += $en.Length
         if ($total -gt $maxTotal) { Fail 'распакованный объём больше 1,5 ГБ' }
+        try {
         $dest = [IO.Path]::GetFullPath((Join-Path $tmp $rel.Replace('/', '\')))
         if (-not $dest.StartsWith($tmpFull, [StringComparison]::OrdinalIgnoreCase)) { Fail "путь $rel выходит за папку распаковки" }
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
@@ -133,6 +134,7 @@ try {
                 }
             } finally { $outS.Dispose() }
         } finally { $in.Dispose() }
+        } catch { Fail ("не удалось записать '$rel' из архива: " + $_.Exception.Message) }
         $n++
     }
     Write-Host "Распаковано файлов: $n, пропущено посторонних записей: $skipped."
@@ -142,6 +144,7 @@ try {
 $binDir = Get-ChildItem -LiteralPath $tmp -Recurse -Directory -Force | Where-Object { $_.Name -ieq 'bin' } | Sort-Object { $_.FullName.Length } | Select-Object -First 1
 if (-not $binDir) { Fail 'в архиве нет папки bin' }
 
+if ((Test-Path -LiteralPath $Out) -and ((Get-Item -LiteralPath $Out -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { Fail "Out является reparse point (ссылкой): $Out" }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $copied = @(); $absent = @()
 foreach ($n in $keep) {
@@ -149,7 +152,7 @@ foreach ($n in $keep) {
     if (-not $src) { $absent += $n; continue }
     $dst = Join-Path $Out $n
     if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
-    Copy-Item -LiteralPath $src.FullName -Destination $dst -Recurse -Force
+    try { Copy-Item -LiteralPath $src.FullName -Destination $dst -Recurse -Force -ErrorAction Stop } catch { Fail ("не удалось скопировать '$n': " + $_.Exception.Message) }
     $cnt = (Get-ChildItem -LiteralPath $dst -Recurse -File -Force | Measure-Object).Count
     $copied += "$n ($cnt файлов)"
 }

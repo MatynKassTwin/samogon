@@ -94,11 +94,14 @@ $redistNames = [ordered]@{
     dlss   = 'апскейлер DLSS недоступен (на видеокартах GTX 16xx он всё равно не работает, нужен RTX)'
 }
 $present = @(); $missing = @(); $script:linksSkipped = 0
+if ($Redist -and (Test-Reparse $Redist)) { Fail "Redist является reparse point (ссылкой): $Redist. Укажите настоящую папку." }
+if ($Cache -and (Test-Reparse $Cache)) { Fail "Cache является reparse point (ссылкой): $Cache. Укажите настоящую папку." }
 foreach ($n in $redistNames.Keys) {
     $src = $null
     if ($Redist) {
         $src = Get-ChildItem -LiteralPath $Redist -Directory -Force | Where-Object { $_.Name -ieq $n } | Select-Object -First 1
     }
+    if ($src -and (Test-Reparse $src.FullName)) { Write-Host "  пропущена ссылка (reparse point): $($src.FullName)" -ForegroundColor Yellow; $script:linksSkipped++; $src = $null }
     if ($src) {
         $present += $n
         if (-not $dry) { $script:linksSkipped += Copy-Tree $src.FullName (Join-Path $bin $n) }
@@ -117,7 +120,7 @@ if ($ChanceScaleModel) {
 }
 $cacheNote = 'нет'
 if ($Cache) {
-    $cacheNote = 'засеян из ' + $Cache
+    $cacheNote = 'засеян из кэша (' + (Split-Path -Leaf $Cache) + ')'
     if (-not $dry) {
         $cd = Join-Path $pkg 'cache'
         New-Item -ItemType Directory -Force -Path $cd | Out-Null
