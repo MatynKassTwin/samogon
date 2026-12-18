@@ -11,13 +11,13 @@ v2 reference = small/variants.CS (numpy) of the same model; with --ft >= 1 the f
 GPU sees); the difference to the exact float reference and the PSNR are printed too. PASS = mean abs diff < 0.05/255.
 Shaders are compiled with fxc -T cs_5_0 (D3D11 takes no 5_1); the cs_5_1 check is separate (--fxc-only).
 """
-import argparse, pathlib, struct, subprocess, sys, tempfile
+import argparse, os, pathlib, shutil, struct, subprocess, sys, tempfile
 import numpy as np
 
 HERE = pathlib.Path(__file__).resolve().parent
 SH = HERE.parents[1] / "shaders" / "chancescale"
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE / "small"))
-FXC = "C:/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64/fxc.exe"
+FXC = os.environ.get("FXC") or shutil.which("fxc") or sys.exit("fxc.exe not found: put it on PATH or set FXC to its full path")
 
 
 def fxc(shader, entry, out, defs, target="cs_5_0"):

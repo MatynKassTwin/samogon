@@ -16,7 +16,11 @@ import sys
 
 import numpy as np
 
-ROOT = pathlib.Path(r"C:/Users/matve/Documents/samogon-work")
+# Work folder with chancelm and models: env SAMOGON_WORK, default is a "samogon-work"
+# folder next to the repository checkout.
+ROOT = pathlib.Path(os.environ.get("SAMOGON_WORK") or pathlib.Path(__file__).resolve().parents[3] / "samogon-work")
+if not (ROOT / "chancelm" / "src").is_dir():
+    sys.exit(f"work folder not found: {ROOT} (set SAMOGON_WORK to the folder that holds chancelm/ and models/)")
 sys.path.insert(0, str(ROOT / "chancelm" / "src"))
 sys.path.insert(0, str(ROOT / "wave3" / "ratiofast" / "tools" / "chancescale" / "fastratio"))
 from frmodel import FR  # noqa: E402
