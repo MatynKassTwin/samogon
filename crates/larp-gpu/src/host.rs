@@ -15223,12 +15223,18 @@ impl Meter {
             }
         }
         if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
+            let setting = std::env::var("LARP_WINDOW_TITLE").ok();
+            let own = if window_title_is_game(setting.as_deref()) {
+                // The window's own text, read without a message.
+                let mut buffer = vec![0u16; 512];
+                // SAFETY: a window handle and a buffer of that length.
+                let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+                buffer.truncate(n.max(0) as usize);
+                buffer
+            } else {
+                Vec::new()
+            };
+            self.caption = Some(window_title(setting.as_deref(), &own));
         }
         let Some(caption) = &self.caption else { return };
         let text = format!(" | Самогон {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
@@ -15257,6 +15263,42 @@ impl Meter {
                 });
         });
     }
+}
+
+/// The product name every window caption starts with.
+const PRODUCT_TITLE: &str = "Самогон";
+
+/// The longest `LARP_WINDOW_TITLE`, in UTF-16 units.
+const MAX_TITLE_UNITS: usize = 64;
+
+/// Whether `LARP_WINDOW_TITLE` is `game`: the title's own caption comes through.
+fn window_title_is_game(setting: Option<&str>) -> bool {
+    setting.is_some_and(|s| s.trim().eq_ignore_ascii_case("game"))
+}
+
+/// The caption's title part, from `LARP_WINDOW_TITLE` and the caption the game
+/// asked for (`game_caption`, used only for `game`). Unset, empty, `default` or a
+/// text that is nothing but control characters give the product name; any other
+/// text is used with its control characters stripped and cut to 64 UTF-16 units
+/// (never in the middle of a surrogate pair).
+pub fn window_title(setting: Option<&str>, game_caption: &[u16]) -> Vec<u16> {
+    let product = || PRODUCT_TITLE.encode_utf16().collect::<Vec<u16>>();
+    let Some(text) = setting.map(str::trim) else { return product() };
+    if text.is_empty() || text.eq_ignore_ascii_case("default") {
+        return product();
+    }
+    if text.eq_ignore_ascii_case("game") {
+        return game_caption.to_vec();
+    }
+    let mut out: Vec<u16> = Vec::new();
+    for c in text.chars().filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf16() > MAX_TITLE_UNITS {
+            break;
+        }
+        let mut b = [0u16; 2];
+        out.extend_from_slice(c.encode_utf16(&mut b));
+    }
+    if out.is_empty() { product() } else { out }
 }
 
 /// The release this executable was built as, for the window's caption and the log: what
@@ -19003,10 +19045,12 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let mut initial_title = window_title(std::env::var("LARP_WINDOW_TITLE").ok().as_deref(), &[]);
+        initial_title.push(0);
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("Самогон"),
+            PCWSTR(initial_title.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -19732,5 +19776,48 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod window_title_tests {
+    use super::*;
+
+    fn u(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn default_and_empty_give_product_name() {
+        for s in [None, Some(""), Some("  "), Some("default"), Some("DEFAULT"), Some("\u{1}\n")] {
+            assert_eq!(window_title(s, &u("Orig")), u("Самогон"), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn custom_cyrillic_and_controls() {
+        assert_eq!(window_title(Some("Мой самогон"), &[]), u("Мой самогон"));
+        assert_eq!(window_title(Some("a\u{7}b\tc\u{0}d"), &[]), u("abcd"));
+    }
+
+    #[test]
+    fn too_long_is_cut_to_64_units() {
+        assert_eq!(window_title(Some(&"я".repeat(100)), &[]).len(), 64);
+        // a pair of units is never split
+        let t = format!("{}{}", "a".repeat(63), "\u{1F600}");
+        assert_eq!(window_title(Some(&t), &[]).len(), 63);
+    }
+
+    #[test]
+    fn game_mode_lets_game_caption_through() {
+        assert!(window_title_is_game(Some("game")));
+        assert!(!window_title_is_game(Some("default")));
+        assert_eq!(window_title(Some("game"), &u("Orig")), u("Orig"));
+    }
+
+    #[test]
+    fn game_name_never_in_default_caption() {
+        let t = window_title(None, &u("Orig"));
+        assert!(!String::from_utf16_lossy(&t).contains("Orig"));
     }
 }

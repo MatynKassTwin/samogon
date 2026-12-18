@@ -106,6 +106,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
 |---|---|---|---|
+| `LARP_WINDOW_TITLE` | text up to 64 characters, `default`, `game` | unset (`Самогон`) | Window caption (title bar, taskbar, Alt-Tab). Unset or `default` shows `Самогон`; any other text is used instead (control characters removed, cut to 64 UTF-16 units); `game` lets the title's own caption through. The ` | build fps` suffix follows in every mode. The window class name stays `larp`. |
 | `LARP_GAME_DIR` | `<folder>` | unset | The user's dump of the title. An empty value is as unset. |
 | `LARP_CACHE_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\larp\cache`) | Root for all derived data (translated shaders, pipeline cache, images). An empty value is as unset; the launchers set it next to `larp.exe`. |
 | `LARP_DATA_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\larp\data`) | Root for persistent local storage — what titles write and must keep (saves, settings), kept separate from the cache, which may be deleted at any time. An empty value is as unset; the launchers set it next to `larp.exe`. |
