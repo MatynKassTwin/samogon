@@ -67,7 +67,11 @@ Write-Host "SHA-256 совпал: $actual"
 # Распаковка во временную папку (только Expand-Archive, ничего не запускается)
 $tmp = Join-Path $Work ('extract-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+try {
 Expand-Archive -LiteralPath $zipPath -DestinationPath $tmp -Force
+$tmpFull = [IO.Path]::GetFullPath($tmp).TrimEnd('\') + '\'
+$bad = @(Get-ChildItem -LiteralPath $tmp -Recurse -Force | Where-Object { -not $_.FullName.StartsWith($tmpFull, [StringComparison]::OrdinalIgnoreCase) })
+if ($bad.Count -gt 0) { Fail 'в архиве есть пути за пределами папки распаковки' }
 
 # bin может лежать в корне или внутри одной вложенной папки
 $binDir = Get-ChildItem -LiteralPath $tmp -Recurse -Directory -Force | Where-Object { $_.Name -ieq 'bin' } | Sort-Object { $_.FullName.Length } | Select-Object -First 1
@@ -84,7 +88,9 @@ foreach ($n in $keep) {
     $cnt = (Get-ChildItem -LiteralPath $dst -Recurse -File -Force | Measure-Object).Count
     $copied += "$n ($cnt файлов)"
 }
-Remove-Item -LiteralPath $tmp -Recurse -Force
+} finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
 Write-Host ('Скопировано в ' + (Resolve-Path -LiteralPath $Out).Path + ': ' + ($copied -join ', '))
 if ($absent.Count) { Write-Host ('В архиве не нашлось: ' + ($absent -join ', ')) -ForegroundColor Yellow }
 Write-Host 'aura.exe и скрипты из архива не копировались.'

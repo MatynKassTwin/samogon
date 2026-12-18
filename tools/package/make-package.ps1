@@ -11,6 +11,9 @@ param(
     [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
+# относительные пути -> абсолютные (по каталогу PowerShell, а не процесса .NET)
+function Abs([string]$p) { if ($p) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p) } else { $p } }
+$Exe = Abs $Exe; $Out = Abs $Out; $Redist = Abs $Redist; $ChanceScaleModel = Abs $ChanceScaleModel; $Cache = Abs $Cache
 $repo   = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $distro = Join-Path $repo 'distro\AURA'
 $dry    = [bool]$WhatIfPreference
@@ -58,9 +61,12 @@ Write-Host "Пакет: $pkg"
 if ($dry) { Write-Host 'Режим -WhatIf: ничего не записывается, только проверки.' -ForegroundColor Yellow }
 
 if (-not $dry) {
+    if ((Test-Path -LiteralPath $pkg) -and -not (Test-Path -LiteralPath (Join-Path $pkg 'BUILD.txt'))) {
+        Fail "в $pkg нет BUILD.txt: это не пакет Самогона, удалять не буду. Укажите другой -Out."
+    }
     if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $pkg | Out-Null
-    Copy-Item -Path (Join-Path $distro '*') -Destination $pkg -Recurse -Force
+    Get-ChildItem -LiteralPath $distro -Force | Copy-Item -Destination $pkg -Recurse -Force
     New-Item -ItemType Directory -Force -Path $bin | Out-Null
     Copy-Item -LiteralPath $Exe -Destination (Join-Path $bin 'aura.exe') -Force
 } else {
@@ -102,7 +108,7 @@ if ($Cache) {
     if (-not $dry) {
         $cd = Join-Path $pkg 'cache'
         New-Item -ItemType Directory -Force -Path $cd | Out-Null
-        Copy-Item -Path (Join-Path $Cache '*') -Destination $cd -Recurse -Force
+        Get-ChildItem -LiteralPath $Cache -Force | Copy-Item -Destination $cd -Recurse -Force
     } else { Write-Host '  скопировал бы кэш в cache' }
 }
 
