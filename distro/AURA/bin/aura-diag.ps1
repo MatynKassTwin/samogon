@@ -263,11 +263,15 @@ function Add-LogAnalysis([string]$path, [string]$label) {
     Add-Line ''
     Add-Line '-- fps samples (every ~5 s, lines of larp_gpu::host); times are local'
     $n = $samples.Count
-    $busyMedian = $null; $fpsMedian = $null; $manyMaking = $false
+    $busyMedian = $null; $fpsMedian = $null; $fpsRule = $null; $busyRule = $null; $manyMaking = $false
     if ($n -eq 0) { Add-Line 'No fps samples in this log.' } else {
         $fps = [double[]]@($samples | ForEach-Object { $_.Fps } | Sort-Object)
         $busy = [double[]]@($samples | ForEach-Object { $_.Busy } | Sort-Object)
         $fpsMedian = Get-Median $fps; $busyMedian = Get-Median $busy
+        $fpsRule = $fpsMedian; $busyRule = $busyMedian
+        $post = @($samples | Where-Object { $_.Making -eq 0 })
+        if ($post.Count -ge 5) { $fpsRule = Get-Median ([double[]]@($post | ForEach-Object { $_.Fps } | Sort-Object)); $busyRule = Get-Median ([double[]]@($post | ForEach-Object { $_.Busy } | Sort-Object)) }
+        if ($post.Count -ge 5) { $fpsMedian = Get-Median ([double[]]@($post | ForEach-Object { $_.Fps } | Sort-Object)); $busyMedian = Get-Median ([double[]]@($post | ForEach-Object { $_.Busy } | Sort-Object)) }
         $lt30 = @($samples | Where-Object { $_.Fps -lt 30 }).Count
         $lt10 = @($samples | Where-Object { $_.Fps -lt 10 }).Count
         $dropS = @($samples | Where-Object { $_.Dropped -gt 0 })
@@ -292,7 +296,6 @@ function Add-LogAnalysis([string]$path, [string]$label) {
             }
         }
     }
-    $script:an = @{ N = $n; FpsMedian = $fpsMedian; BusyMedian = $busyMedian; ManyMaking = $manyMaking }
     # --- pipelines
     Add-Line ''
     Add-Line '-- pipeline timeline'
@@ -319,7 +322,8 @@ function Add-LogAnalysis([string]$path, [string]$label) {
     } else { Add-Line 'No launch line in this log.' }
     if ($settingsLine) {
         $keep = New-Object System.Collections.Generic.List[string]
-        foreach ($m in [regex]::Matches($settingsLine, '(?<![A-Za-z_])(?<k>resolution|upscaler|upscaler_mode|frame_generation|frame_generator|frame_rate|[a-z_]*quality)=(?<v>[^,\s]+)')) { $keep.Add("$($m.Groups['k'].Value)=$($m.Groups['v'].Value)") }
+        $settingsFirst = ($settingsLine -split ';')[0]
+        foreach ($m in [regex]::Matches($settingsFirst, '(?<![A-Za-z_])(?<k>resolution|upscaler|upscaler_mode|frame_generation|frame_generator|frame_rate|[a-z_]*quality)=(?<v>[^,\s]+)')) { $keep.Add("$($m.Groups['k'].Value)=$($m.Groups['v'].Value)") }
         Add-Line "settings.ini (as the game read it): $($keep -join ', ')"
     } else { Add-Line 'No settings.ini line in this log.' }
     # --- findings
@@ -329,10 +333,10 @@ function Add-LogAnalysis([string]$path, [string]$label) {
     if ($hasFsrMissing) { $found.Add('Апскейлер недоступен: нет bin\fsr (FSR not there). Положите библиотеки FSR в bin\fsr или выберите другой апскейлер.') }
     if ($hasNoCore) { $found.Add('Нет Agility SDK: нет D3D12\D3D12Core.dll рядом с exe. Без него используется версия Windows, часть возможностей может не работать.') }
     if ($hasDxr10) { $found.Add('Аппаратной трассировки нет: карта даёт DXR tier 1.0, нужен 1.1. Непрямой свет будет тёмным без программной трассировки.') }
-    if ($refusedLines -gt 0 -and -not $cfg.ContainsKey('SOFT_RT') -and $cfg.ContainsKey('SHADER_REPLACE')) { $found.Add("Свет сломан: $refusedLines отказов 'host pipeline: refused' (разных шейдеров: $($hashes.Count)), а LARP_SOFT_RT не задан при включённой замене шейдеров. Включите программную трассировку (LARP_SOFT_RT).") }
+    if ($refusedLines -gt 0 -and -not $cfg.ContainsKey('SOFT_RT') -and $cfg.ContainsKey('SHADER_REPLACE')) { $found.Add("Свет, возможно, сломан: $refusedLines отказов 'host pipeline: refused' (разных шейдеров: $($hashes.Count)), LARP_SOFT_RT не задан при включённой замене шейдеров. Причина логом не доказана: отказы могут быть браком самих замен. Можно попробовать программную трассировку (LARP_SOFT_RT).") }
     if ($badUpscaler) { $found.Add("Апскейлер '$badUpscaler' не поддерживается этой сборкой (LARP_UPSCALER=$badUpscaler is not a value this option takes). Выберите другое значение.") }
-    if ($n -gt 0 -and $fpsMedian -lt 30 -and $busyMedian -gt 85) { $found.Add("Упор в видеокарту: медиана fps $(Format-Num $fpsMedian), видеокарта занята около $(Format-Num $busyMedian)%. Снизьте разрешение, масштаб апскейлера или качество.") }
-    if ($n -gt 0 -and $fpsMedian -lt 30 -and $busyMedian -lt 60) { $found.Add("Упор в процессор или в загрузку: медиана fps $(Format-Num $fpsMedian), видеокарта занята только около $(Format-Num $busyMedian)%. Проверьте сборку шейдеров, LOD, нагрузку на процессор.") }
+    if ($n -gt 0 -and $fpsRule -lt 30 -and $busyRule -gt 85) { $found.Add("Упор в видеокарту: медиана fps после сборки шейдеров $(Format-Num $fpsRule), видеокарта занята около $(Format-Num $busyRule)%. Снизьте разрешение, масштаб апскейлера или качество.") }
+    if ($n -gt 0 -and $fpsRule -lt 30 -and $busyRule -lt 60) { $found.Add("Упор в процессор или в загрузку: медиана fps после сборки шейдеров $(Format-Num $fpsRule), видеокарта занята только около $(Format-Num $busyRule)%. Проверьте сборку шейдеров, LOD, нагрузку на процессор.") }
     if ($manyMaking) { $found.Add('Идёт сборка шейдеров: во многих замерах больше 100 конвейеров в очереди. Дождитесь окончания сборки, потом fps выровняется.') }
     if ($found.Count -eq 0) { Add-Line 'Nothing matched the rules.' }
     foreach ($f in $found) { Add-Line "- $f"; $script:hints.Add("[$label] $f") }
