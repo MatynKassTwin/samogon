@@ -1,4 +1,4 @@
-# AURA diagnostics: writes one report and a zip that you can send to the maintainer.
+﻿# AURA diagnostics: writes one report and a zip that you can send to the maintainer.
 # Read-only: it reads the package, the logs and the system. It changes nothing.
 # Run it with diagnose.cmd in the package folder.
 param(
@@ -6,7 +6,8 @@ param(
     [int]$TailLines = 400
 )
 $ErrorActionPreference = 'Continue'
-$DiagVersion = '1'
+$DiagVersion = '2'
+[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $outDir = Join-Path $PackageRoot 'logs\diag'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -18,6 +19,8 @@ $userProfile = $env:USERPROFILE
 function Add-Line([string]$s) {
     # Hide the Windows user name and profile path: the report is meant to be sent to others.
     if ($userProfile) { $s = $s.Replace($userProfile, '%USERPROFILE%') }
+    # The game's executable name is not written to the report.
+    $s = [regex]::Replace($s, 'game_[A-Za-z0-9_]+\.exe', '<game>')
     $script:lines.Add($s)
 }
 function Add-Section([string]$title) {
@@ -124,13 +127,12 @@ foreach ($rel in @('options.ini', 'bin\game-dir.txt', 'data\7952987A\settings.in
 }
 Invoke-Safe 'game' {
     $gameDir = (Get-Content -LiteralPath (Join-Path $PackageRoot 'bin\game-dir.txt') -TotalCount 1 -ErrorAction Stop).Trim()
-    $exe = Join-Path $gameDir 'game_scarlett_master.exe'
-    if (Test-Path -LiteralPath $exe) {
-        $fi = Get-Item -LiteralPath $exe
+    $fi = Get-ChildItem -LiteralPath $gameDir -Filter 'game_*.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($fi) {
         Add-Line "Game exe: found, $($fi.Length) bytes, $($fi.LastWriteTime)"
     } else {
         Add-Line 'Game exe: NOT FOUND at the path in game-dir.txt'
-        $script:hints.Add('game_scarlett_master.exe was not found. Run configure.cmd again.')
+        $script:hints.Add('The game executable was not found. Run configure.cmd again.')
     }
 }
 
@@ -177,8 +179,176 @@ if (Test-Path -LiteralPath $oldDir) {
     Add-Line "Previous runs: $((Get-ChildItem -LiteralPath $oldDir -File).Count) logs in logs\old"
 }
 
-# 7. Hints (rule-based, read them as hints, not as facts)
-Add-Section '7. Hints from this report (rule-based)'
+# 7. Frame and start analysis (logs\play.log and the newest logs\old\*.log)
+Add-Section '7. Анализ кадров и запуска'
+function Get-Percentile([double[]]$sorted, [double]$p) {
+    # nearest rank: the value at position ceil(p*n) of the sorted list
+    if ($sorted.Count -eq 0) { return $null }
+    $i = [int][math]::Ceiling($p * $sorted.Count) - 1
+    if ($i -lt 0) { $i = 0 }
+    return $sorted[$i]
+}
+function Get-Median([double[]]$sorted) {
+    $n = $sorted.Count
+    if ($n -eq 0) { return $null }
+    if ($n % 2 -eq 1) { return $sorted[($n - 1) / 2] }
+    return ($sorted[$n / 2 - 1] + $sorted[$n / 2]) / 2
+}
+function Format-Num($v, [string]$f = '0.0') { if ($null -eq $v) { '-' } else { ([double]$v).ToString($f, [Globalization.CultureInfo]::InvariantCulture) } }
+function Read-LogLines([string]$path) {
+    # Reads the whole log without locking it, tolerates a truncated last line; strips colour codes.
+    $res = New-Object System.Collections.Generic.List[string]
+    $fs = $null
+    try {
+        $fs = New-Object System.IO.FileStream($path, 'Open', 'Read', 'ReadWrite')
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+        while (($ln = $sr.ReadLine()) -ne $null) { $res.Add(($ln -replace "\x1b\[[0-9;]*m", '')) }
+    } catch { Add-Line "(could not read $path completely: $($_.Exception.Message))" }
+    finally { if ($fs) { $fs.Dispose() } }
+    return ,$res
+}
+function ConvertTo-LocalTime([string]$iso) {
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParse($iso, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) {
+        return $d.ToLocalTime()
+    }
+    return $null
+}
+function Add-LogAnalysis([string]$path, [string]$label) {
+    Add-Line ''
+    Add-Line "### $label"
+    if (-not (Test-Path -LiteralPath $path)) { Add-Line '(no such log)'; return }
+    $log = Read-LogLines $path
+    Add-Line "Lines read: $($log.Count)"
+    $fpsRe = [regex]'(?<t>\d{4}-\d\d-\d\dT[\d:.]+Z)\s+INFO\s+larp_gpu::host:\s+(?<fps>[\d.]+) fps, (?<ms>[\d.]+) ms/frame.*?(?<draws>\d+) draws/frame; dropped per frame: (?<d>\d+) without a host pipeline \((?<m>\d+) being made\).*?the card about (?<p>\d+)% busy'
+    $samples = New-Object System.Collections.Generic.List[object]
+    $listed = $null; $queued = $null; $tQueue = $null; $tDone = $null; $doneLine = $null; $notFinished = $false
+    $refusedLines = 0; $hashes = @{}; $launch = $null; $settingsLine = $null
+    $hasFsrMissing = $false; $hasNoCore = $false; $hasDxr10 = $false; $badUpscaler = $null
+    foreach ($ln in $log) {
+        if ($ln.Contains(' fps, ') -and $ln.Contains('larp_gpu::host')) {
+            $m = $fpsRe.Match($ln)
+            if ($m.Success) {
+                $samples.Add([pscustomobject]@{
+                    T = ConvertTo-LocalTime $m.Groups['t'].Value
+                    Fps = [double]$m.Groups['fps'].Value
+                    Dropped = [int]$m.Groups['d'].Value
+                    Making = [int]$m.Groups['m'].Value
+                    Busy = [int]$m.Groups['p'].Value })
+            }
+            continue
+        }
+        if ($ln.Contains('host pipeline: refused')) {
+            $refusedLines++
+            foreach ($h in [regex]::Matches($ln, '(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])')) { $hashes[$h.Value] = 1 }
+            continue
+        }
+        if ($null -eq $tQueue -and $ln -match '(?<t>\d{4}-\d\d-\d\dT[\d:.]+Z).*listed=(?<l>\d+) queued=(?<q>\d+)') {
+            $tQueue = ConvertTo-LocalTime $Matches['t']; $listed = $Matches['l']; $queued = $Matches['q']
+        }
+        if ($null -eq $tDone -and $ln.Contains('every queued one is made')) {
+            if ($ln -match '(?<t>\d{4}-\d\d-\d\dT[\d:.]+Z)') { $tDone = ConvertTo-LocalTime $Matches['t'] }
+            $doneLine = $ln
+        }
+        if ($ln.Contains('every queued') -and $ln.Contains('not finished')) { $notFinished = $true }
+        if ($null -eq $launch -and $ln -match '^launch\s') { $launch = $ln }
+        if ($null -eq $settingsLine -and $ln -match '^settings\s.*settings\.ini:') { $settingsLine = $ln }
+        if ($ln.Contains('FSR not there')) { $hasFsrMissing = $true }
+        if ($ln.Contains('no D3D12\D3D12Core.dll')) { $hasNoCore = $true }
+        if ($ln.Contains('DXR tier 1.0')) { $hasDxr10 = $true }
+        if ($null -eq $badUpscaler -and $ln -match 'LARP_UPSCALER=(?<v>\S+) is not a value this option takes') { $badUpscaler = $Matches['v'] }
+    }
+    # --- frames
+    Add-Line ''
+    Add-Line '-- fps samples (every ~5 s, lines of larp_gpu::host); times are local'
+    $n = $samples.Count
+    $busyMedian = $null; $fpsMedian = $null; $manyMaking = $false
+    if ($n -eq 0) { Add-Line 'No fps samples in this log.' } else {
+        $fps = [double[]]@($samples | ForEach-Object { $_.Fps } | Sort-Object)
+        $busy = [double[]]@($samples | ForEach-Object { $_.Busy } | Sort-Object)
+        $fpsMedian = Get-Median $fps; $busyMedian = Get-Median $busy
+        $lt30 = @($samples | Where-Object { $_.Fps -lt 30 }).Count
+        $lt10 = @($samples | Where-Object { $_.Fps -lt 10 }).Count
+        $dropS = @($samples | Where-Object { $_.Dropped -gt 0 })
+        $dropMax = ($samples | Measure-Object Dropped -Maximum).Maximum
+        $makeBig = @($samples | Where-Object { $_.Making -gt 100 }).Count
+        $manyMaking = ($makeBig -ge 6)
+        $first = $samples[0].T; $last = $samples[$n - 1].T
+        Add-Line "Samples: $n, first $(if ($first) { $first.ToString('yyyy-MM-dd HH:mm:ss') } else { '?' }), last $(if ($last) { $last.ToString('yyyy-MM-dd HH:mm:ss') } else { '?' })"
+        Add-Line ("fps: min {0}, p1 {1}, p5 {2}, median {3}, p95 {4}  (percentile = nearest rank)" -f (Format-Num $fps[0]), (Format-Num (Get-Percentile $fps 0.01)), (Format-Num (Get-Percentile $fps 0.05)), (Format-Num $fpsMedian), (Format-Num (Get-Percentile $fps 0.95)))
+        Add-Line "Samples below 30 fps: $lt30, below 10 fps: $lt10"
+        Add-Line ("GPU busy %: median {0}, p90 {1}, max {2}" -f (Format-Num $busyMedian), (Format-Num (Get-Percentile $busy 0.90)), (Format-Num $busy[$busy.Count - 1]))
+        Add-Line "Samples with dropped draws (without a host pipeline): $($dropS.Count), max dropped per frame: $dropMax"
+        Add-Line "Samples with more than 100 pipelines being made: $makeBig"
+        if ($last) {
+            Add-Line ''
+            Add-Line '-- per minute, last 30 minutes (min fps / median fps / pipelines being made at the end of the minute)'
+            $from = $last.AddMinutes(-30)
+            $groups = $samples | Where-Object { $_.T -and $_.T -ge $from } | Group-Object { $_.T.ToString('yyyy-MM-dd HH:mm') }
+            foreach ($g in $groups) {
+                $f = [double[]]@($g.Group | ForEach-Object { $_.Fps } | Sort-Object)
+                Add-Line ("{0}   min {1,6}   median {2,6}   being made {3}" -f $g.Name, (Format-Num $f[0]), (Format-Num (Get-Median $f)), $g.Group[$g.Group.Count - 1].Making)
+            }
+        }
+    }
+    $script:an = @{ N = $n; FpsMedian = $fpsMedian; BusyMedian = $busyMedian; ManyMaking = $manyMaking }
+    # --- pipelines
+    Add-Line ''
+    Add-Line '-- pipeline timeline'
+    if ($null -ne $queued) { Add-Line "Queue at start: listed=$listed, queued=$queued" } else { Add-Line 'No queue line (listed=/queued=) in this log.' }
+    if ($doneLine) {
+        $secs = if ($tQueue -and $tDone) { [math]::Round(($tDone - $tQueue).TotalSeconds) } else { $null }
+        Add-Line "Line 'every queued one is made' found, seconds since the queue line: $(if ($null -ne $secs) { $secs } else { '?' })"
+        foreach ($k in 'made', 'created_without_blob', 'loaded_with_blob') {
+            if ($doneLine -match "(?<![A-Za-z_])$k=(\d+)") { Add-Line "  $k = $($Matches[1])" }
+        }
+    } elseif ($notFinished) { Add-Line "The queue is 'not finished' in this log (the run ended before the queue was made)." }
+    else { Add-Line "No 'every queued one is made' line: the queue was not finished before the log ended." }
+    Add-Line "'host pipeline: refused' lines: $refusedLines, distinct shader hashes: $($hashes.Count)"
+    # --- configuration
+    Add-Line ''
+    Add-Line '-- active configuration'
+    $cfg = @{}
+    if ($launch) { foreach ($m in [regex]::Matches($launch, 'LARP_(?<k>[A-Z0-9_]+)=(?<v>\S+)')) { $cfg[$m.Groups['k'].Value] = $m.Groups['v'].Value } }
+    if ($launch) {
+        foreach ($k in 'UPSCALER', 'UPSCALER_SCALE', 'RESOLUTION', 'FRAME_GENERATION', 'FRAME_GENERATOR', 'FRAME_RATE', 'DISPLAY_MODE', 'SOFT_RT', 'SOFT_RT_MISS', 'PERF_OVERLAY', 'PIPELINE_WAIT_MS', 'DYN_LOD') {
+            Add-Line ("LARP_{0} = {1}" -f $k, $(if ($cfg.ContainsKey($k)) { $cfg[$k] } else { '(not set)' }))
+        }
+        Add-Line "LARP_SHADER_REPLACE present: $(if ($cfg.ContainsKey('SHADER_REPLACE')) { 'yes' } else { 'no' })"
+    } else { Add-Line 'No launch line in this log.' }
+    if ($settingsLine) {
+        $keep = New-Object System.Collections.Generic.List[string]
+        foreach ($m in [regex]::Matches($settingsLine, '(?<![A-Za-z_])(?<k>resolution|upscaler|upscaler_mode|frame_generation|frame_generator|frame_rate|[a-z_]*quality)=(?<v>[^,\s]+)')) { $keep.Add("$($m.Groups['k'].Value)=$($m.Groups['v'].Value)") }
+        Add-Line "settings.ini (as the game read it): $($keep -join ', ')"
+    } else { Add-Line 'No settings.ini line in this log.' }
+    # --- findings
+    Add-Line ''
+    Add-Line '-- findings for this log'
+    $found = New-Object System.Collections.Generic.List[string]
+    if ($hasFsrMissing) { $found.Add('Апскейлер недоступен: нет bin\fsr (FSR not there). Положите библиотеки FSR в bin\fsr или выберите другой апскейлер.') }
+    if ($hasNoCore) { $found.Add('Нет Agility SDK: нет D3D12\D3D12Core.dll рядом с exe. Без него используется версия Windows, часть возможностей может не работать.') }
+    if ($hasDxr10) { $found.Add('Аппаратной трассировки нет: карта даёт DXR tier 1.0, нужен 1.1. Непрямой свет будет тёмным без программной трассировки.') }
+    if ($refusedLines -gt 0 -and -not $cfg.ContainsKey('SOFT_RT') -and $cfg.ContainsKey('SHADER_REPLACE')) { $found.Add("Свет сломан: $refusedLines отказов 'host pipeline: refused' (разных шейдеров: $($hashes.Count)), а LARP_SOFT_RT не задан при включённой замене шейдеров. Включите программную трассировку (LARP_SOFT_RT).") }
+    if ($badUpscaler) { $found.Add("Апскейлер '$badUpscaler' не поддерживается этой сборкой (LARP_UPSCALER=$badUpscaler is not a value this option takes). Выберите другое значение.") }
+    if ($n -gt 0 -and $fpsMedian -lt 30 -and $busyMedian -gt 85) { $found.Add("Упор в видеокарту: медиана fps $(Format-Num $fpsMedian), видеокарта занята около $(Format-Num $busyMedian)%. Снизьте разрешение, масштаб апскейлера или качество.") }
+    if ($n -gt 0 -and $fpsMedian -lt 30 -and $busyMedian -lt 60) { $found.Add("Упор в процессор или в загрузку: медиана fps $(Format-Num $fpsMedian), видеокарта занята только около $(Format-Num $busyMedian)%. Проверьте сборку шейдеров, LOD, нагрузку на процессор.") }
+    if ($manyMaking) { $found.Add('Идёт сборка шейдеров: во многих замерах больше 100 конвейеров в очереди. Дождитесь окончания сборки, потом fps выровняется.') }
+    if ($found.Count -eq 0) { Add-Line 'Nothing matched the rules.' }
+    foreach ($f in $found) { Add-Line "- $f"; $script:hints.Add("[$label] $f") }
+}
+Invoke-Safe 'analysis-play' { Add-LogAnalysis $play 'logs\play.log' }
+Invoke-Safe 'analysis-old' {
+    $newestOld = $null
+    if (Test-Path -LiteralPath $oldDir) {
+        $newestOld = Get-ChildItem -LiteralPath $oldDir -File -Filter '*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    }
+    if ($newestOld) { Add-LogAnalysis $newestOld.FullName "logs\old\$($newestOld.Name) (the newest previous run)" }
+    else { Add-Line ''; Add-Line '### logs\old: no previous logs' }
+}
+
+# 8. Hints (rule-based, read them as hints, not as facts)
+Add-Section '8. Hints from this report (rule-based)'
 if ($script:hints.Count -eq 0) { Add-Line 'No problems found by the rules in this script.' }
 foreach ($h in ($script:hints | Select-Object -Unique)) { Add-Line "- $h" }
 
@@ -190,7 +360,11 @@ $nv = Join-Path $outDir "aura-diag-$stamp-nvidia-smi.txt"
 if (Test-Path -LiteralPath $nv) { $parts += $nv }
 if (Test-Path -LiteralPath $play) {
     $tailCopy = Join-Path $outDir "aura-diag-$stamp-play-tail.log"
-    Get-Content -LiteralPath $play -Tail 2000 | Set-Content -Encoding utf8 -LiteralPath $tailCopy
+    $tailText = (Get-Content -LiteralPath $play -Tail 2000) | ForEach-Object {
+        $l = [regex]::Replace($_, 'game_[A-Za-z0-9_]+\.exe', '<game>')
+        if ($userProfile) { $l = $l.Replace($userProfile, '%USERPROFILE%') }
+        $l }
+    [System.IO.File]::WriteAllLines($tailCopy, [string[]]@($tailText), (New-Object System.Text.UTF8Encoding($false)))
     $parts += $tailCopy
 }
 Compress-Archive -LiteralPath $parts -DestinationPath $zip -Force
