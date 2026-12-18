@@ -20,6 +20,18 @@ $dry    = [bool]$WhatIfPreference
 
 function Fail([string]$m) { Write-Host ('ОШИБКА: ' + $m) -ForegroundColor Red; exit 1 }
 function Fmt([long]$b) { if ($b -ge 1MB) { '{0:N1} МБ' -f ($b / 1MB) } elseif ($b -ge 1KB) { '{0:N1} КБ' -f ($b / 1KB) } else { "$b Б" } }
+function Test-Reparse([string]$p) { $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; [bool]($i -and ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) }
+# копирование дерева без reparse points (символических ссылок и junction); возвращает число пропущенных
+function Copy-Tree([string]$src, [string]$dst) {
+    $skipped = 0
+    New-Item -ItemType Directory -Force -Path $dst | Out-Null
+    foreach ($i in Get-ChildItem -LiteralPath $src -Force) {
+        if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { Write-Host "  пропущена ссылка (reparse point): $($i.FullName)" -ForegroundColor Yellow; $skipped++; continue }
+        $t = Join-Path $dst $i.Name
+        if ($i.PSIsContainer) { $skipped += Copy-Tree $i.FullName $t } else { Copy-Item -LiteralPath $i.FullName -Destination $t -Force }
+    }
+    return $skipped
+}
 function DirBytes([string]$p) { $m = Get-ChildItem -LiteralPath $p -Recurse -File -Force | Measure-Object Length -Sum; [long]$m.Sum }
 
 # Проверка exe: 64-битный PE32+, не установщик
@@ -64,6 +76,7 @@ if (-not $dry) {
     if ((Test-Path -LiteralPath $pkg) -and -not (Test-Path -LiteralPath (Join-Path $pkg 'BUILD.txt'))) {
         Fail "в $pkg нет BUILD.txt: это не пакет Самогона, удалять не буду. Укажите другой -Out."
     }
+    if ((Test-Path -LiteralPath $pkg) -and ((Test-Reparse $pkg) -or (Test-Reparse $Out))) { Fail "$pkg или её родитель является reparse point (ссылкой): удалять не буду." }
     if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $pkg | Out-Null
     Get-ChildItem -LiteralPath $distro -Force | Copy-Item -Destination $pkg -Recurse -Force
@@ -80,7 +93,7 @@ $redistNames = [ordered]@{
     xess   = 'апскейлер Intel XeSS недоступен'
     dlss   = 'апскейлер DLSS недоступен (на видеокартах GTX 16xx он всё равно не работает, нужен RTX)'
 }
-$present = @(); $missing = @()
+$present = @(); $missing = @(); $script:linksSkipped = 0
 foreach ($n in $redistNames.Keys) {
     $src = $null
     if ($Redist) {
@@ -88,7 +101,7 @@ foreach ($n in $redistNames.Keys) {
     }
     if ($src) {
         $present += $n
-        if (-not $dry) { Copy-Item -LiteralPath $src.FullName -Destination (Join-Path $bin $n) -Recurse -Force }
+        if (-not $dry) { $script:linksSkipped += Copy-Tree $src.FullName (Join-Path $bin $n) }
         else { Write-Host "  скопировал бы Redist\$($src.Name) -> bin\$n" }
     } else { $missing += $n }
 }
@@ -108,7 +121,7 @@ if ($Cache) {
     if (-not $dry) {
         $cd = Join-Path $pkg 'cache'
         New-Item -ItemType Directory -Force -Path $cd | Out-Null
-        Get-ChildItem -LiteralPath $Cache -Force | Copy-Item -Destination $cd -Recurse -Force
+        $script:linksSkipped += Copy-Tree $Cache $cd
     } else { Write-Host '  скопировал бы кэш в cache' }
 }
 
@@ -121,7 +134,7 @@ $L = New-Object Collections.Generic.List[string]
 $L.Add('Самогон: пакет AURA')
 $L.Add('Собран: ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
 $L.Add('Коммит репозитория (скрипты и данные пакета): ' + $commit)
-$L.Add('aura.exe: исходный файл ' + $Exe)
+$L.Add('aura.exe: исходный файл ' + (Split-Path -Leaf $Exe))
 $L.Add('aura.exe SHA-256: ' + $sha)
 $L.Add('aura.exe размер: ' + (Fmt $exeSize) + " ($exeSize байт)")
 $L.Add('Модель ChanceScale: ' + $modelNote)
@@ -140,5 +153,6 @@ if (-not $dry) {
 } else {
     Write-Host 'BUILD.txt (предпросмотр):'; $L | ForEach-Object { Write-Host "  $_" }
 }
+if ($script:linksSkipped -gt 0) { Write-Host ("Пропущено ссылок (reparse points) при копировании Redist/Cache: $($script:linksSkipped)") -ForegroundColor Yellow }
 if ($missing.Count -gt 0) { Write-Host ('Нет redistributable: ' + ($missing -join ', ')) -ForegroundColor Yellow }
 exit 0

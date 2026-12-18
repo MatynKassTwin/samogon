@@ -6,6 +6,8 @@ param(
     [string]$Work = 'D:\samogon-opt\redist-work',
     [string]$Out = '.\redist',
     [string]$Proxy = '',
+    # ожидаемый SHA-256 архива (hex); если задан, сверяется первым
+    [string]$ExpectedSha256 = '',
     # скрытые тестовые параметры: взять готовые файлы вместо загрузки
     [string]$LocalZip = '',
     [string]$LocalSums = ''
@@ -55,23 +57,86 @@ if ($test) {
 }
 
 # Проверка SHA-256
+$actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
+if ($ExpectedSha256) {
+    $e = $ExpectedSha256.Trim().ToLower()
+    if ($e -notmatch '^[0-9a-f]{64}$') { Fail '-ExpectedSha256 должен быть 64 шестнадцатеричных символа' }
+    if ($actual -ne $e) { Fail "SHA-256 не совпал с -ExpectedSha256: ожидалось $e, получено $actual. Архив не распаковывается." }
+    Write-Host "SHA-256 совпал с -ExpectedSha256: $actual"
+} else {
+    Write-Host "SHA-256 архива: $actual"
+    Write-Host 'Внимание: -ExpectedSha256 не задан. Сверка с SHA256SUMS.txt защищает только от повреждённой загрузки, но не от подмены релиза.' -ForegroundColor Yellow
+}
 $expected = $null
 foreach ($line in Get-Content -LiteralPath $sumsPath) {
     if ($line -match '^\s*([0-9A-Fa-f]{64})\s+\*?(.+?)\s*$' -and (Split-Path -Leaf $Matches[2]) -ieq (Split-Path -Leaf $zipPath)) { $expected = $Matches[1].ToLower(); break }
 }
 if (-not $expected) { Fail "в $sumsName нет строки для $(Split-Path -Leaf $zipPath)" }
-$actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
-if ($actual -ne $expected) { Fail "SHA-256 не совпал: ожидалось $expected, получено $actual. Архив не распаковывается." }
-Write-Host "SHA-256 совпал: $actual"
+if ($actual -ne $expected) { Fail "SHA-256 не совпал с SHA256SUMS: ожидалось $expected, получено $actual. Архив не распаковывается." }
+Write-Host 'SHA-256 совпал с SHA256SUMS.'
 
-# Распаковка во временную папку (только Expand-Archive, ничего не запускается)
+# Безопасная распаковка: только bin/{fsr,D3D12,xess,dlss}/..., запись по одному файлу
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$maxTotal = 1536MB; $maxFile = 500MB
+$reserved = '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$'
+function Test-UnsafeName([string]$n) {
+    if ($n.Contains(':')) { return 'двоеточие (диск или альтернативный поток)' }
+    $u = $n.Replace('\', '/')
+    if ($u.StartsWith('/')) { return 'абсолютный путь' }
+    foreach ($seg in $u.Split('/')) {
+        if ($seg -eq '..') { return 'сегмент ..' }
+        if ($seg -ne '' -and $seg -ne '.') {
+            if ($seg -ne $seg.TrimEnd('.', ' ')) { return 'точка или пробел в конце имени' }
+            if (($seg -split '\.')[0].TrimEnd(' ') -match $reserved) { return 'зарезервированное имя Windows' }
+            if ($seg.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { return 'недопустимый символ' }
+        }
+    }
+    return $null
+}
 $tmp = Join-Path $Work ('extract-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-try {
-Expand-Archive -LiteralPath $zipPath -DestinationPath $tmp -Force
 $tmpFull = [IO.Path]::GetFullPath($tmp).TrimEnd('\') + '\'
-$bad = @(Get-ChildItem -LiteralPath $tmp -Recurse -Force | Where-Object { -not $_.FullName.StartsWith($tmpFull, [StringComparison]::OrdinalIgnoreCase) })
-if ($bad.Count -gt 0) { Fail 'в архиве есть пути за пределами папки распаковки' }
+try {
+$zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
+try {
+    $entries = @($zip.Entries)
+    foreach ($en in $entries) {
+        $why = Test-UnsafeName $en.FullName
+        if ($why) { Fail ("небезопасная запись в архиве '" + $en.FullName + "': $why. Архив отклонён, ничего не записано.") }
+    }
+    # общий верхний каталог (если весь архив лежит в одной папке, а не в bin)
+    $tops = @($entries | ForEach-Object { ($_.FullName.Replace('\', '/').TrimStart('/') -split '/')[0] } | Sort-Object -Unique)
+    $strip = ($tops.Count -eq 1 -and $tops[0] -ine 'bin' -and ($entries | Where-Object { $_.FullName.Replace('\', '/') -ne ($tops[0] + '/') -and $_.FullName.Replace('\', '/').Split('/').Count -lt 2 }).Count -eq 0)
+    $total = [long]0; $n = 0; $skipped = 0
+    foreach ($en in $entries) {
+        $rel = $en.FullName.Replace('\', '/')
+        if ($strip) { $rel = $rel.Substring($tops[0].Length).TrimStart('/') }
+        if ($rel -eq '' -or $rel.EndsWith('/')) { continue }
+        $okp = $false
+        foreach ($k in 'bin/fsr/', 'bin/D3D12/', 'bin/xess/', 'bin/dlss/') { if ($rel.StartsWith($k, [StringComparison]::OrdinalIgnoreCase)) { $okp = $true } }
+        if (-not $okp) { $skipped++; continue }
+        if ($en.Length -gt $maxFile) { Fail "файл $rel больше 500 МБ" }
+        $total += $en.Length
+        if ($total -gt $maxTotal) { Fail 'распакованный объём больше 1,5 ГБ' }
+        $dest = [IO.Path]::GetFullPath((Join-Path $tmp $rel.Replace('/', '\')))
+        if (-not $dest.StartsWith($tmpFull, [StringComparison]::OrdinalIgnoreCase)) { Fail "путь $rel выходит за папку распаковки" }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+        $in = $en.Open()
+        try {
+            $outS = [IO.File]::Open($dest, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            try {
+                $buf = New-Object byte[] 81920; $w = [long]0
+                while (($r = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $w += $r
+                    if ($w -gt $maxFile) { Fail "файл $rel больше 500 МБ при распаковке" }
+                    $outS.Write($buf, 0, $r)
+                }
+            } finally { $outS.Dispose() }
+        } finally { $in.Dispose() }
+        $n++
+    }
+    Write-Host "Распаковано файлов: $n, пропущено посторонних записей: $skipped."
+} finally { $zip.Dispose() }
 
 # bin может лежать в корне или внутри одной вложенной папки
 $binDir = Get-ChildItem -LiteralPath $tmp -Recurse -Directory -Force | Where-Object { $_.Name -ieq 'bin' } | Sort-Object { $_.FullName.Length } | Select-Object -First 1
