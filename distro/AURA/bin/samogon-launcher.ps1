@@ -1621,11 +1621,11 @@ function Update-Warnings {
     }
     if ($script:PkgMissing.Count -gt 0) { $msgs += ($S.PkgWarn -f ($script:PkgMissing -join ', ')) }
     foreach ($w in $script:RunWarns) { $msgs += $w }
+    Update-FgState
     $c = Get-Choices
     if ($c.FrameGen -ne 'off' -and $c.Upscaler -ne 'fsr' -and $c.FrameGen -ne 'xess') { $msgs += $S.WarnFgFsr }
     if ($c.Upscaler -eq 'chancescale' -and $c.Scale -eq 'native') { $msgs += $S.WarnChance }
     $ui.Warn.Text = ($msgs -join ' ')
-    Update-FgState
     $ui.Warn.ForeColor = $(if ($peBad) { $cErr } else { $cWarn })
     Set-RunEnabled ($okFile -and (-not $script:Busy) -and $script:PackageOk)
     Sync-PresetRadio
