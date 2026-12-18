@@ -4,7 +4,7 @@ Files: `csratio.py` (numpy reference, any ratio), `sizes.py` (engine render-size
 (quality at engine sizes), `gen_train.py` + `train_ratio.py` (mixed-ratio / jitter / x2 training), shader
 `../../../shaders/chancescale/chancescale_ratio.hlsl` (+ `README_ratio.md`), GPU checks `../test_d3d11_ratio.py`
 (used; Direct3D 11 through ctypes + fxc) and `../test_gpu_ratio.py` (wgpu version, NOT run: wgpu was not installed and the
-numpy of the user site was half deleted by someone's pip run; numpy was taken read-only from `C:/Users/matve/.p3d`). Models, frames,
+numpy of the user site was half deleted by someone's pip run; numpy was taken read-only from another Python install). Models, frames,
 training data are in `samogon-work/models/ratio`, not committed.
 
 ## Setup of the quality test
