@@ -16,13 +16,74 @@ $script:lines = New-Object System.Collections.Generic.List[string]
 $script:hints = New-Object System.Collections.Generic.List[string]
 $userProfile = $env:USERPROFILE
 
-function Add-Line([string]$s) {
-    # Hide the Windows user name and profile path: the report is meant to be sent to others.
-    if ($userProfile) { $s = $s.Replace($userProfile, '%USERPROFILE%') }
-    # The game's executable name is not written to the report.
-    $s = [regex]::Replace($s, 'game_[A-Za-z0-9_]+\.exe', '<game>')
-    $script:lines.Add($s)
+# ---- Redaction: the report and the zip are meant to be sent to others ----
+# Every text that enters the report or the zip goes through Redact-Text (case-insensitive, also
+# forward-slash, doubled-backslash, UNC and 8.3 short forms).
+$script:redactRules = New-Object System.Collections.Generic.List[object]
+$script:forbidden = New-Object System.Collections.Generic.List[string]
+function Add-RedactToken([string]$tok, [string]$rep, [bool]$forbid = $true) {
+    if ([string]::IsNullOrWhiteSpace($tok)) { return }
+    $t = $tok.Trim().TrimEnd('\', '/')
+    if ($t.Length -lt 3) { return }
+    $forms = New-Object System.Collections.Generic.List[string]
+    $forms.Add($t); $forms.Add($t.Replace('\', '/')); $forms.Add($t.Replace('/', '\'))
+    $b = $t.Replace('/', '\')
+    $forms.Add($b.Replace('\', '\\'))
+    if ($b -match '^([A-Za-z]):\\(.*)$') {
+        $d = $Matches[1]; $r = $Matches[2]
+        foreach ($h in @($env:COMPUTERNAME, 'localhost', '127.0.0.1')) {
+            if ($h) {
+                $forms.Add('\\' + $h + '\' + $d + '$\' + $r)
+                $forms.Add('//' + $h + '/' + $d + '$/' + $r.Replace('\', '/'))
+            }
+        }
+    }
+    foreach ($f in ($forms | Select-Object -Unique)) {
+        $script:redactRules.Add([pscustomobject]@{ Re = (New-Object System.Text.RegularExpressions.Regex([regex]::Escape($f), 'IgnoreCase')); Rep = $rep; Len = $f.Length })
+    }
+    if ($forbid) { $script:forbidden.Add($t) }
 }
+function Get-ShortPath([string]$p) {
+    try {
+        $fso = New-Object -ComObject Scripting.FileSystemObject
+        if (Test-Path -LiteralPath $p -PathType Container) { return $fso.GetFolder($p).ShortPath }
+    } catch { }
+    return $null
+}
+# The game's executable name is taken at run time from bin\launch-aura.ps1.
+$script:gameExeNames = New-Object System.Collections.Generic.List[string]
+try {
+    $launchSrc = Get-Content -LiteralPath (Join-Path $PackageRoot 'bin\launch-aura.ps1') -Raw -ErrorAction Stop
+    foreach ($m in [regex]::Matches($launchSrc, 'game_[A-Za-z0-9_]+\.exe')) { if (-not $script:gameExeNames.Contains($m.Value)) { $script:gameExeNames.Add($m.Value) } }
+} catch { }
+$script:gameDirRaw = $null
+try { $script:gameDirRaw = (Get-Content -LiteralPath (Join-Path $PackageRoot 'bin\game-dir.txt') -TotalCount 1 -ErrorAction Stop).Trim() } catch { }
+if ($script:gameDirRaw) {
+    Add-RedactToken $script:gameDirRaw '<game-folder>'
+    Add-RedactToken (Split-Path -Leaf $script:gameDirRaw.TrimEnd('\', '/')) '<game-folder>'
+}
+foreach ($n in $script:gameExeNames) {
+    Add-RedactToken $n '<game>'
+    Add-RedactToken ([IO.Path]::GetFileNameWithoutExtension($n)) '<game>'
+}
+if ($userProfile) {
+    Add-RedactToken $userProfile '%USERPROFILE%'
+    $sp = Get-ShortPath $userProfile
+    if ($sp) { Add-RedactToken $sp '%USERPROFILE%'; Add-RedactToken (Split-Path -Leaf $sp) '<user>' }
+    Add-RedactToken (Split-Path -Leaf $userProfile) '<user>'
+}
+Add-RedactToken $env:USERNAME '<user>'
+Add-RedactToken $env:COMPUTERNAME '<computer>'
+Add-RedactToken $env:USERDOMAIN '<domain>'
+$script:redactRules = New-Object System.Collections.Generic.List[object](, @($script:redactRules | Sort-Object Len -Descending))
+# generic fallback: any game_*.exe name
+$script:gameExeRe = [regex]'game_[A-Za-z0-9_]+\.exe'
+function Redact-Text([string]$s) {
+    if ($null -eq $s) { return $s }
+    foreach ($r in $script:redactRules) { $s = $r.Re.Replace($s, $r.Rep) }
+    return $script:gameExeRe.Replace($s, '<game>')
+}
+function Add-Line([string]$s) { $script:lines.Add((Redact-Text $s)) }
 function Add-Section([string]$title) {
     Add-Line ''
     Add-Line ('=' * 72)
@@ -36,9 +97,9 @@ function Get-Sha256([string]$path) {
     (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
 }
 
-Add-Line "AURA diagnostics, version $DiagVersion"
+Add-Line "Самогон diagnostics (основан на AURA), version $DiagVersion"
 Add-Line "Created: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
-Add-Line "Package: $PackageRoot"
+Add-Line "Package folder: $(Split-Path -Leaf $PackageRoot.TrimEnd('\', '/', '.')) (full path hidden)"
 
 # 1. System
 Add-Section '1. System'
@@ -87,10 +148,22 @@ if ($smi) {
                 if ($temp -ge 83) { $script:hints.Add("GPU temperature is $temp C. Check cooling; throttling lowers fps.") }
             }
         }
-        $full = Join-Path $outDir "aura-diag-$stamp-nvidia-smi.txt"
-        # The full dump has serial numbers and UUIDs: drop those lines before the file is zipped.
-        & $smi.Source -q 2>&1 | Where-Object { $_ -notmatch 'Serial|UUID|Board ID|Module ID|Device Id|Ident' } |
-            Out-File -Encoding utf8 -FilePath $full
+        # The full dump has serial numbers, UUIDs and process paths: drop the Processes section and
+        # identifier lines; the rest is redacted again when the zip is built.
+        $dump = @(& $smi.Source -q 2>&1 | ForEach-Object { "$_" })
+        $keep = New-Object System.Collections.Generic.List[string]
+        $skipIndent = -1
+        foreach ($ln in $dump) {
+            $indent = $ln.Length - $ln.TrimStart().Length
+            if ($skipIndent -ge 0) {
+                if ($ln.Trim() -eq '' -or $indent -gt $skipIndent) { continue }
+                $skipIndent = -1
+            }
+            if ($ln -match '^\s*Processes\b') { $skipIndent = $indent; continue }
+            if ($ln -match 'Serial|UUID|Board ID|Module ID|Device Id|Ident|GPU Part Number|Part Number|PCI Bus Id|Bus Id|Process Name|Image Version|Inforom|OEM Object') { continue }
+            $keep.Add($ln)
+        }
+        $script:nvText = $keep
     }
 } else {
     Add-Line 'nvidia-smi not found: no NVIDIA driver tool, or not an NVIDIA card.'
@@ -121,6 +194,23 @@ Add-Section '4. Configuration'
 foreach ($rel in @('options.ini', 'bin\game-dir.txt', 'data\7952987A\settings.ini')) {
     $p = Join-Path $PackageRoot $rel
     Add-Line "--- $rel"
+    if ($rel -like '*game-dir.txt') {
+        # never print the folder or exe path: only existence, drive letter, exe present
+        if (Test-Path -LiteralPath $p) {
+            Invoke-Safe 'gd' {
+                $gd = $script:gameDirRaw
+                $drv = if ($gd -match '^([A-Za-z]):') { $Matches[1].ToUpper() } elseif ($gd -like '\\*') { 'network (UNC)' } else { '?' }
+                $dirOk = $false; $exeOk = $false
+                if ($gd) {
+                    $dirOk = Test-Path -LiteralPath $gd -PathType Container
+                    foreach ($n in $script:gameExeNames) { if (Test-Path -LiteralPath (Join-Path $gd $n)) { $exeOk = $true } }
+                }
+                Add-Line '  game-dir.txt: exists (path hidden)'
+                Add-Line "  drive: $drv; folder exists: $dirOk; game exe exists: $exeOk"
+            }
+        } else { Add-Line '  game-dir.txt: (missing)' }
+        continue
+    }
     if (Test-Path -LiteralPath $p) {
         Invoke-Safe 'cfg' { Get-Content -LiteralPath $p -TotalCount 300 | ForEach-Object { Add-Line "  $_" } }
     } else { Add-Line '  (missing)' }
@@ -270,8 +360,12 @@ function Add-LogAnalysis([string]$path, [string]$label) {
         $fpsMedian = Get-Median $fps; $busyMedian = Get-Median $busy
         $fpsRule = $fpsMedian; $busyRule = $busyMedian
         $post = @($samples | Where-Object { $_.Making -eq 0 })
-        if ($post.Count -ge 5) { $fpsRule = Get-Median ([double[]]@($post | ForEach-Object { $_.Fps } | Sort-Object)); $busyRule = Get-Median ([double[]]@($post | ForEach-Object { $_.Busy } | Sort-Object)) }
-        if ($post.Count -ge 5) { $fpsMedian = Get-Median ([double[]]@($post | ForEach-Object { $_.Fps } | Sort-Object)); $busyMedian = Get-Median ([double[]]@($post | ForEach-Object { $_.Busy } | Sort-Object)) }
+        $fpsPostMedian = $null
+        if ($post.Count -ge 5) {
+            $fpsPostMedian = Get-Median ([double[]]@($post | ForEach-Object { $_.Fps } | Sort-Object))
+            $fpsRule = $fpsPostMedian
+            $busyRule = Get-Median ([double[]]@($post | ForEach-Object { $_.Busy } | Sort-Object))
+        }
         $lt30 = @($samples | Where-Object { $_.Fps -lt 30 }).Count
         $lt10 = @($samples | Where-Object { $_.Fps -lt 10 }).Count
         $dropS = @($samples | Where-Object { $_.Dropped -gt 0 })
@@ -280,7 +374,9 @@ function Add-LogAnalysis([string]$path, [string]$label) {
         $manyMaking = ($makeBig -ge 6)
         $first = $samples[0].T; $last = $samples[$n - 1].T
         Add-Line "Samples: $n, first $(if ($first) { $first.ToString('yyyy-MM-dd HH:mm:ss') } else { '?' }), last $(if ($last) { $last.ToString('yyyy-MM-dd HH:mm:ss') } else { '?' })"
-        Add-Line ("fps: min {0}, p1 {1}, p5 {2}, median {3}, p95 {4}  (percentile = nearest rank)" -f (Format-Num $fps[0]), (Format-Num (Get-Percentile $fps 0.01)), (Format-Num (Get-Percentile $fps 0.05)), (Format-Num $fpsMedian), (Format-Num (Get-Percentile $fps 0.95)))
+        Add-Line ("fps: min {0}, p1 {1}, p5 {2}, медиана по всем замерам {3}, p95 {4}  (percentile = nearest rank)" -f (Format-Num $fps[0]), (Format-Num (Get-Percentile $fps 0.01)), (Format-Num (Get-Percentile $fps 0.05)), (Format-Num $fpsMedian), (Format-Num (Get-Percentile $fps 0.95)))
+        Add-Line ("медиана по всем замерам: {0} fps ({1} замеров)" -f (Format-Num $fpsMedian), $n)
+        Add-Line ("медиана после сборки шейдеров (замеры с 0 в очереди): {0} fps ({1} замеров{2})" -f $(if ($null -ne $fpsPostMedian) { Format-Num $fpsPostMedian } else { '-' }), $post.Count, $(if ($null -eq $fpsPostMedian) { '; меньше 5, не считаем' } else { '' }))
         Add-Line "Samples below 30 fps: $lt30, below 10 fps: $lt10"
         Add-Line ("GPU busy %: median {0}, p90 {1}, max {2}" -f (Format-Num $busyMedian), (Format-Num (Get-Percentile $busy 0.90)), (Format-Num $busy[$busy.Count - 1]))
         Add-Line "Samples with dropped draws (without a host pipeline): $($dropS.Count), max dropped per frame: $dropMax"
@@ -357,21 +453,44 @@ if ($script:hints.Count -eq 0) { Add-Line 'No problems found by the rules in thi
 foreach ($h in ($script:hints | Select-Object -Unique)) { Add-Line "- $h" }
 
 # Write and zip
-[System.IO.File]::WriteAllLines($report, $script:lines, (New-Object System.Text.UTF8Encoding($false)))
 $zip = Join-Path $outDir "aura-diag-$stamp.zip"
-$parts = @($report)
-$nv = Join-Path $outDir "aura-diag-$stamp-nvidia-smi.txt"
-if (Test-Path -LiteralPath $nv) { $parts += $nv }
+$parts = New-Object System.Collections.Generic.List[string]
+$texts = [ordered]@{}   # file path -> string[] lines (all redacted, then self-scanned)
+$texts[$report] = [string[]]@($script:lines)
+if ($script:nvText) { $texts[(Join-Path $outDir "aura-diag-$stamp-nvidia-smi.txt")] = [string[]]@($script:nvText | ForEach-Object { Redact-Text $_ }) }
 if (Test-Path -LiteralPath $play) {
-    $tailCopy = Join-Path $outDir "aura-diag-$stamp-play-tail.log"
-    $tailText = (Get-Content -LiteralPath $play -Tail 2000) | ForEach-Object {
-        $l = [regex]::Replace($_, 'game_[A-Za-z0-9_]+\.exe', '<game>')
-        if ($userProfile) { $l = $l.Replace($userProfile, '%USERPROFILE%') }
-        $l }
-    [System.IO.File]::WriteAllLines($tailCopy, [string[]]@($tailText), (New-Object System.Text.UTF8Encoding($false)))
-    $parts += $tailCopy
+    Invoke-Safe 'tail' {
+        $tailText = @(Get-Content -LiteralPath $play -Tail 2000 -ErrorAction SilentlyContinue | ForEach-Object { Redact-Text $_ })
+        $texts[(Join-Path $outDir "aura-diag-$stamp-play-tail.log")] = [string[]]$tailText
+    }
 }
-Compress-Archive -LiteralPath $parts -DestinationPath $zip -Force
+# Final self-scan: nothing forbidden may remain in any file that goes into the zip.
+$leftovers = 0
+$scanParts = @($script:forbidden | Where-Object { $_ } | Select-Object -Unique | ForEach-Object { [regex]::Escape($_) })
+if ($script:gameExeNames.Count -eq 0) { $scanParts += 'game_[A-Za-z0-9_]+\.exe' }
+$scanRe = $null
+if ($scanParts.Count -gt 0) { $scanRe = New-Object System.Text.RegularExpressions.Regex(($scanParts -join '|'), 'IgnoreCase') }
+foreach ($k in @($texts.Keys)) {
+    if (-not $scanRe) { break }
+    $arr = $texts[$k]
+    for ($i = 0; $i -lt $arr.Count; $i++) {
+        $c = $scanRe.Matches($arr[$i]).Count
+        if ($c -gt 0) { $leftovers += $c; $arr[$i] = $scanRe.Replace($arr[$i], '<redacted>') }
+    }
+    $texts[$k] = $arr
+}
+$k0 = $report
+$rl = New-Object System.Collections.Generic.List[string]
+$rl.AddRange([string[]]$texts[$k0])
+$rl.Add('')
+$rl.Add("Final self-scan: redacted $leftovers leftovers")
+$texts[$k0] = [string[]]@($rl)
+foreach ($k in $texts.Keys) {
+    [System.IO.File]::WriteAllLines($k, [string[]]$texts[$k], (New-Object System.Text.UTF8Encoding($false)))
+    $parts.Add($k)
+}
+Compress-Archive -LiteralPath @($parts) -DestinationPath $zip -Force
 foreach ($p in $parts) { if ($p -ne $report) { Remove-Item -LiteralPath $p -Force } }
 Write-Host "Report: $report"
+Write-Host "Self-scan: redacted $leftovers leftovers"
 Write-Host "Send this file to the maintainer: $zip"
