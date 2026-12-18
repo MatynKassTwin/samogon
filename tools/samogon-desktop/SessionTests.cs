@@ -34,6 +34,10 @@ internal static class SessionTests {
         for(int i=0;i<actual.Length;i++)Check(actual[i]==expected[i],"log line "+i);
     }
     static void Matrix(Session s) {
+        string shaders=Session.ShaderFolder(s.Root, s.Root);
+        Check(shaders==Session.ShaderFolder(s.Root,s.Root.ToLowerInvariant()+Path.DirectorySeparatorChar),"shader root canonical");
+        Check(shaders!=Session.ShaderFolder(s.Root,Path.Combine(s.Root,"other")),"shader roots isolated");
+        Check(Path.GetFileName(shaders)=="shaders"&&shaders.StartsWith(s.Root),"shader folder");
         // dlss::render_size rounds the f32 scale on a 16-pixel grid.
         float[] scales={0.5f,0.58f,2f/3f,0.77f,0.8f,0.9f};
         for(int i=0;i<scales.Length;i++){
@@ -59,6 +63,7 @@ internal static class SessionTests {
             Check(e["LARP_FRAME_RATE"]==(s.Reserve?"30":new[]{"30","40","60"}[(b+c)%3]),"fps");
             Check(e["LARP_SDR_STRIPES"]==(s.Stripes?"1":null),"stripes");
             Check(e["SAMOGON_MENU"]=="1","menu");
+            Check(e["SAMOGON_SHADER_DIR"]==null,"no secondary shader files without opt-in");
             Check(e["LARP_LOG"]=="info","launcher logs frame metrics independently of the parent");
             Check(e["LARP_KEPT_MIPS_MB"]==new[]{null,"128","64"}[b%3],"mips");
             Check(e["LARP_TEXTURE_DETAIL"]==(b%3).ToString(),"texture");

@@ -186,6 +186,13 @@ internal sealed class Session {
         } catch(System.Threading.WaitHandleCannotBeOpenedException){} catch(UnauthorizedAccessException){} catch(IOException){}
         return false;
     }
+    internal static string ShaderFolder(string appData,string installation) {
+        string full=Path.GetFullPath(installation).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar).ToUpperInvariant();
+        using(var sha=System.Security.Cryptography.SHA256.Create()){
+            string key=BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(full)),0,12).Replace("-","");
+            return Path.Combine(appData,"Samogon","Warm",key,"shaders");
+        }
+    }
     internal ProcessStartInfo Plan() {
         // The command is constant apart from an enumerated budget. Paths only
         // travel in environment variables, quoted and with delayed expansion off.
@@ -238,6 +245,16 @@ internal sealed class Session {
             e["LARP_FRAME_THREAD_PRIORITY"]="1";e["LARP_WAIT_SPIN_US"]="50";
         }
         Tune.Apply(e);
+        if(e["SAMOGON_SHADER_CACHE"]=="local"){
+            try {
+                string app=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if(Path.IsPathRooted(app)) {
+                    var drive=new DriveInfo(Path.GetPathRoot(app));
+                    if(drive.DriveType==DriveType.Fixed && drive.AvailableFreeSpace>=8L*1024*1024*1024)
+                        e["SAMOGON_SHADER_DIR"]=ShaderFolder(app, Root);
+                }
+            } catch(IOException){} catch(UnauthorizedAccessException){} catch(ArgumentException){}
+        }
         return ps;
     }
     internal ProcessStartInfo Hidden(string exe,string args) {

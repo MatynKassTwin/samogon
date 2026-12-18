@@ -263,6 +263,7 @@ impl Store {
 static STORE: OnceLock<Store> = OnceLock::new();
 
 pub(super) fn discard_warm_index() {
+    larp_pipeline::Cache::end_shader_preload();
     if let Some(store) = STORE.get() {
         store.discard_index();
         if let (Some(pack), Some(dir)) = (&store.startup, &store.entries)

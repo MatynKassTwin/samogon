@@ -7,6 +7,9 @@ use anyhow::{Context, Result};
 
 use crate::Converter;
 
+#[path = "shader_front.rs"]
+mod shader_front;
+
 /// Identifies one conversion result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CacheKey(blake3::Hash);
@@ -30,6 +33,7 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    front: Option<Arc<shader_front::Front>>,
 }
 
 impl Cache {
@@ -38,7 +42,8 @@ impl Cache {
         let root = root.into();
         larp_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        let front = shader_front::Front::desktop(&root);
+        Ok(Cache { root, front })
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -48,9 +53,34 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
-        let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
-        let path = self.path_for(&key);
+        if let Some(front) = self.front.as_ref().filter(|_| shader_front::shader(converter.id())) {
+            match front.lookup(&key) {
+                shader_front::Look::Hit(path) => return Ok(path),
+                shader_front::Look::Repair(path) => {
+                    let repaired = Self::get_at(path, key, converter, input);
+                    if !repaired.as_ref().is_err_and(|e| e.is::<std::io::Error>()) {
+                        return repaired;
+                    }
+                    // If the local drive disappeared, let the package answer.
+                    return Self::get_at(self.path_for(&key), key, converter, input);
+                }
+                shader_front::Look::Cold => {}
+            }
+            let source = Self::get_at(self.path_for(&key), key, converter, input)?;
+            return Ok(front.promote(&key, &source).unwrap_or(source));
+        }
+        Self::get_at(self.path_for(&key), key, converter, input)
+    }
+
+    /// Stop promoting shader entries before input is released to the title.
+    /// A fast hit remains available during gameplay.
+    pub fn end_shader_preload() {
+        shader_front::Front::finish();
+    }
+
+    fn get_at(path: PathBuf, key: CacheKey, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        let looking = larp_tracy::zone!("cache: look up");
         let found = path.is_file();
         drop(looking);
         if found {
@@ -170,7 +200,7 @@ mod tests {
         fn new() -> Self {
             let root = tempfile_in(&std::env::temp_dir());
             std::fs::create_dir(&root).unwrap();
-            Self(Cache { root })
+            Self(Cache { root, front: None })
         }
     }
 
