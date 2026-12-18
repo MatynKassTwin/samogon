@@ -79,6 +79,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod surface_rate;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;

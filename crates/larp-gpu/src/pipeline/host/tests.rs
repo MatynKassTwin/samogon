@@ -138,3 +138,29 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     let (made, ..) = run(false, &[Outcome::PassedOver]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
 }
+
+#[test]
+fn only_opaque_surfaces_accept_coarse_shading() {
+    use super::{D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, DXGI_FORMAT_D32_FLOAT};
+    let mut g = GraphicsState::default();
+    g.targets.NumRenderTargets = 6;
+    g.samples.Count = 1;
+    g.depth_format = DXGI_FORMAT_D32_FLOAT;
+    g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    assert!(g.opaque_surface());
+    g.targets.NumRenderTargets = 1;
+    assert!(!g.opaque_surface());
+    g.targets.NumRenderTargets = 6;
+    g.samples.Count = 4;
+    assert!(!g.opaque_surface());
+    g.samples.Count = 1;
+    g.blend.IndependentBlendEnable = true.into();
+    g.blend.RenderTarget[5].BlendEnable = true.into();
+    assert!(!g.opaque_surface());
+    g.blend.RenderTarget[5].BlendEnable = false.into();
+    g.blend.AlphaToCoverageEnable = true.into();
+    assert!(!g.opaque_surface());
+    g.blend.AlphaToCoverageEnable = false.into();
+    g.depth.DepthEnable = false.into();
+    assert!(!g.opaque_surface());
+}

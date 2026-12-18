@@ -162,6 +162,26 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Only the six-colour opaque geometry pass. Keep depth-only draws,
+    /// alpha blending, post, UI, reflections and multisampling untouched.
+    fn opaque_surface(&self) -> bool {
+        if self.targets.NumRenderTargets != 6
+            || self.samples.Count != 1
+            || self.sample_mask != u32::MAX
+            || !self.depth.DepthEnable.as_bool()
+            || self.depth_format == DXGI_FORMAT_UNKNOWN
+            || self.blend.AlphaToCoverageEnable.as_bool()
+            || self.rasterizer.ForcedSampleCount != 0
+            || self.rasterizer.FillMode != D3D12_FILL_MODE_SOLID
+            || self.topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+        {
+            return false;
+        }
+        let blend = host_blend(&self.blend, &self.targets);
+        let targets = if blend.IndependentBlendEnable.as_bool() { 6 } else { 1 };
+        blend.RenderTarget[..targets].iter().all(|rt| !rt.BlendEnable.as_bool() && !rt.LogicOpEnable.as_bool())
+    }
+
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen
@@ -557,6 +577,7 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    pub(crate) opaque_surface: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -887,6 +908,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                opaque_surface: false,
                 pso,
                 root,
                 stages: bound,
@@ -944,6 +966,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                opaque_surface: !quad && g.opaque_surface() && bound.len() == 2
+                    && bound.iter().all(|s| s.root_uavs.is_empty()),
                 pso,
                 root,
                 stages: bound,
@@ -1071,6 +1095,8 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            opaque_surface: !quad && g.opaque_surface() && bound.len() == 2
+                && bound.iter().all(|s| s.root_uavs.is_empty()),
             pso,
             root,
             stages: bound,
