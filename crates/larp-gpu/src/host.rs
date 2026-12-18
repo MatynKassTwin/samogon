@@ -14668,6 +14668,15 @@ struct Presenter {
     waitable: Option<HANDLE>,
 }
 
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if let Some(h) = self.waitable.take() {
+            // The caller owns the waitable object and must close it.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+        }
+    }
+}
+
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
 /// time and its share of counters, some of which the lines below take
 /// every second (`Second`) or every five (`Lines`, diagnostics builds).
@@ -17462,7 +17471,12 @@ impl Host {
                 crate::xefg::before_present();
                 if let Some(h) = p.waitable {
                     let _zone = larp_tracy::zone!("swap chain frame latency wait");
-                    WaitForSingleObject(h, crate::framelatency::WAIT_MS);
+                    if WaitForSingleObject(h, crate::framelatency::WAIT_MS) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::warn!("swap chain frame latency wait timed out (further timeouts not logged)");
+                        }
+                    }
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 crate::xefg::after_present();
