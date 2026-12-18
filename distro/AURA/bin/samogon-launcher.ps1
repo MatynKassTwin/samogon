@@ -75,7 +75,7 @@ $S = @{
     ResNote      = 'Размер картинки на экране. Масштаб рендера ниже задаёт, из какого разрешения игра рисует внутри.'
     LblWin       = 'Режим окна'
     WinLabels    = @('Окно', 'Без рамки')
-    LblRt        = 'Трассировка лучей программно (медленно; для GTX 16xx; по умолчанию выключена)'
+    LblRt        = 'Трассировка лучей программно (включена по умолчанию, нужна видеокартам без DXR 1.1, например GTX 16xx)'
     FgNote       = 'Генератор AURA и FSR-генерация работают с апскейлером FSR.'
     ScaleLabels  = @('Нативный (1.0, самый тяжёлый)', '0.77 (ультра качество)', '0.67 (качество)', '0.58 (баланс)', '0.5 (производительность)')
     UpLabels     = @('Выключен', 'FSR', 'ChanceScale (нужна модель)')
@@ -108,6 +108,7 @@ $S = @{
     MissingAura  = 'Не найден aura.exe в папке bin. Распакуйте пакет целиком.'
     HeapWarn     = 'Драйвер NVIDIA: память для шейдеров 512 МБ, из-за этого возможен вылет 0x887A0005. Нажмите «Исправить NVIDIA (администратор)» один раз.'
     MemWarn      = 'Память: ОЗУ + файл подкачки = {0} ГБ, а нужно 32 ГБ или больше (40 рекомендуется). Увеличьте файл подкачки: Система > Дополнительные параметры > Память.'
+    PkgWarn      = 'Не хватает файлов апскейлера: {0}. Скопируйте папки fsr, D3D12, xess из официального релиза AURA в bin.'
     WarnFgFsr    = 'Генерация кадров работает вместе с апскейлером FSR: выберите FSR.'
     WarnChance   = 'ChanceScale работает с масштабом 0.77 — 0.5; при нативном масштабе картинка будет растянута.'
     KnownBuild   = 'Версия игры не поддерживается: AURA работает только с версией игры b99f876b. Возьмите файлы игры этой версии и выберите exe заново.'
@@ -203,9 +204,9 @@ $WinValues   = @('windowed', 'borderless')
 
 # Пресеты: значения расширенных настроек / preset values
 $Presets = @{
-    balanced = @{ Fps = '40'; Scale = '0.58'; Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $false; Res = 'default'; Win = 'windowed' }
-    quality  = @{ Fps = '30'; Scale = '0.77'; Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $false; Res = 'default'; Win = 'windowed' }
-    max      = @{ Fps = '60'; Scale = '0.5';  Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $false; Res = 'default'; Win = 'windowed' }
+    balanced = @{ Fps = '40'; Scale = '0.58'; Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $true; Res = 'default'; Win = 'windowed' }
+    quality  = @{ Fps = '30'; Scale = '0.77'; Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $true; Res = 'default'; Win = 'windowed' }
+    max      = @{ Fps = '60'; Scale = '0.5';  Upscaler = 'fsr'; FrameGen = 'off'; SoftRt = $true; Res = 'default'; Win = 'windowed' }
 }
 
 $script:Proc = $null
@@ -220,6 +221,11 @@ $script:Phase = 0.0
 $script:ProgVal = 0
 $script:ProgMarq = $false
 $script:PackageOk = (Test-Path -LiteralPath $auraExe)
+# необязательные файлы апскейлера: только предупреждение, запуск не блокируется
+$script:PkgMissing = @()
+if (-not (Test-Path -LiteralPath (Join-Path $bin 'fsr\amd_fidelityfx_loader_dx12.dll'))) { $script:PkgMissing += 'FSR' }
+if (-not (Test-Path -LiteralPath (Join-Path $bin 'D3D12\D3D12Core.dll'))) { $script:PkgMissing += 'D3D12 (Agility)' }
+if (-not (Test-Path -LiteralPath (Join-Path $bin 'xess'))) { $script:PkgMissing += 'XeSS' }
 $script:Expected = $null
 $script:RunWarns = @()
 $script:HeapProc = $null
@@ -691,10 +697,6 @@ function New-LaunchPlan([string]$gameExe, [hashtable]$c) {
     # разрешение и режим окна: только если выбрано не «по умолчанию»
     if ($c.Res -and $c.Res -ne 'default') { $e['LARP_RESOLUTION'] = $c.Res }
     if ($c.Win -eq 'borderless') { $e['LARP_DISPLAY_MODE'] = 'borderless' }
-    if ($c.SoftRt) {
-        $e['LARP_SOFT_RT'] = '1'
-        $e['LARP_SOFT_RT_MISS'] = '1'
-    }
     # Освещение интерьеров без RT (как в пакете)
     $e['LARP_RDNA1_AMBIENT'] = '0.85'
     $e['LARP_RDNA1_AMBIENT_SHADE'] = '0.85,0.35'
@@ -712,7 +714,13 @@ function New-LaunchPlan([string]$gameExe, [hashtable]$c) {
     $e['LARP_XESS_PATH'] = Join-Path $bin 'xess'
     $e['LARP_DYN_LOD'] = '15,19,0.5,0.75'
     $e['LARP_ALLOW_NO_RT'] = '1'
-    $e['LARP_SHADER_REPLACE'] = Join-Path $bin 'shader-replace-softrt'
+    # Папка замен шейдеров и программный RT идут только вместе: без программного RT
+    # замены (64 шейдера с аппаратными ray query) драйвер на DXR 1.0 отклоняет, и свет ломается.
+    if ($c.SoftRt) {
+        $e['LARP_SOFT_RT'] = '1'
+        $e['LARP_SOFT_RT_MISS'] = '1'
+        $e['LARP_SHADER_REPLACE'] = Join-Path $bin 'shader-replace-softrt'
+    }
 
     # Пути не вписываем в строку команды: cmd раскрывает %ИМЯ% внутри пути (например, в папке игры).
     # Вместо этого путь лежит в переменной окружения, а в строке стоит ссылка %SAMOGON_...%:
@@ -1402,6 +1410,7 @@ function Update-Warnings {
     } elseif ($script:Expected -and ([IO.Path]::GetFileName($exe) -ine $script:Expected)) {
         $msgs += $S.NameWarn
     }
+    if ($script:PkgMissing.Count -gt 0) { $msgs += ($S.PkgWarn -f ($script:PkgMissing -join ', ')) }
     foreach ($w in $script:RunWarns) { $msgs += $w }
     $c = Get-Choices
     if ($c.FrameGen -ne 'off' -and $c.Upscaler -ne 'fsr' -and $c.FrameGen -ne 'xess') { $msgs += $S.WarnFgFsr }
@@ -1840,7 +1849,7 @@ function New-MainForm {
     $ui.Rt.ForeColor = $cCream
     $ui.Rt.Font = $fSmall
     $ui.Rt.Cursor = [Windows.Forms.Cursors]::Hand
-    $ui.Rt.Checked = $false
+    $ui.Rt.Checked = $true
     $ui.Rt.Add_CheckedChanged({
         param($snd, $ea)
         Invoke-Safe {
@@ -2103,6 +2112,16 @@ try {
         Write-Output ('SCREENSHOT: ' + $shot)
         Write-Output ('COMMAND: ' + $plan.Line)
         foreach ($k in $plan.Env.Keys) { Write-Output ('ENV: ' + $k + '=' + $plan.Env[$k]) }
+        # Программный RT: три переменные идут вместе, при выключенном флажке нет ни одной
+        foreach ($pn in @('balanced','quality','max')) {
+            $pp = $Presets[$pn]; $pc = @{ Fps = $pp.Fps; Scale = $pp.Scale; Upscaler = $pp.Upscaler; FrameGen = $pp.FrameGen; SoftRt = $pp.SoftRt; Res = $pp.Res; Win = $pp.Win }
+            $pe = (New-LaunchPlan 'C:\Fake\test.exe' $pc).Env
+            Write-Output ('SOFTRT ' + $pn + ': LARP_SOFT_RT=' + $pe['LARP_SOFT_RT'] + ' LARP_SOFT_RT_MISS=' + $pe['LARP_SOFT_RT_MISS'] + ' LARP_SHADER_REPLACE=' + $pe['LARP_SHADER_REPLACE'])
+        }
+        $pc.SoftRt = $false
+        $pe = (New-LaunchPlan 'C:\Fake\test.exe' $pc).Env
+        Write-Output ('SOFTRT выключен: LARP_SOFT_RT=[' + $pe['LARP_SOFT_RT'] + '] LARP_SOFT_RT_MISS=[' + $pe['LARP_SOFT_RT_MISS'] + '] LARP_SHADER_REPLACE=[' + $pe['LARP_SHADER_REPLACE'] + ']')
+        Write-Output ('PKGWARN: missing=' + ($script:PkgMissing -join ','))
         # Оптимизации: выбранные по умолчанию значения и результаты проверок
         $tc = Get-Choices; $tc.Res = '1080p'; $tc.Win = 'borderless'
         $tp = New-LaunchPlan 'C:\Fake\test.exe' $tc
