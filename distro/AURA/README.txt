@@ -37,7 +37,7 @@ o aura.cmd avisa se for menos.
 
 INSTALAR DO ZERO
 1. Extraia o zip inteiro numa pasta sua (nao abra os arquivos de dentro do WinRAR).
-2. Rode o configure.cmd e digite o caminho da pasta onde esta o o exe do jogo.
+2. Rode o configure.cmd e digite o caminho da pasta onde esta o exe do jogo.
 3. Heap de shaders da NVIDIA (evita o crash 0x887A0005): o aura.cmd confere sozinho e, se precisar, pede administrador UMA vez (aceite). Se preferir: botao direito em fix-nvidia-crash-ADMIN.cmd > Executar como administrador.
 4. Se voce ja jogava por outro larp: copie a pasta data\7952987A\saves da pasta antiga para AURA\data\7952987A\saves. Nao copie a pasta cache.
 5. Abra o aura.cmd. Na primeira abertura o jogo compila as pipelines e os shaders para a sua placa (demora, e acontece uma vez so). Nao feche o jogo enquanto o contador nao chegar a 100%.

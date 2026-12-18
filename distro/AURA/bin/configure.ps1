@@ -7,10 +7,10 @@ param([string]$GameDir)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 
-if (-not $GameDir) { $GameDir = Read-Host 'Folder with the game exe / pasta onde esta o the game exe' }
+if (-not $GameDir) { $GameDir = Read-Host 'Folder with the game exe / pasta onde esta o exe do jogo' }
 $GameDir = $GameDir.Trim().Trim('"')
 if (-not (Test-Path (Join-Path $GameDir 'game_scarlett_master.exe'))) {
-    throw "no the game exe in $GameDir"
+    throw "no game exe in $GameDir"
 }
 $GameDir = (Resolve-Path $GameDir).Path
 

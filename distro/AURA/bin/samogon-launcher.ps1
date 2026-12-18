@@ -277,6 +277,23 @@ function Test-FileContainsAscii([string]$path, [string]$needle) {
     } finally { $fs.Dispose() }
 }
 
+function Write-LogFile([string]$path, [string]$text) {
+    # пишем только внутри logs, всегда FileMode.Create (перезапись, без дозаписи в чужой файл)
+    $dir = [IO.Path]::GetFullPath($logsDir).TrimEnd('\') + '\'
+    $full = [IO.Path]::GetFullPath($path)
+    if (-not $full.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) { throw 'путь вне logs' }
+    if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null }
+    if ((Get-Item -LiteralPath $logsDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'logs - reparse point' }
+    if ((Test-Path -LiteralPath $full) -and ((Get-Item -LiteralPath $full -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'файл - reparse point' }
+    $fs = [IO.File]::Open($full, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try { $b = (New-Object Text.UTF8Encoding($false)).GetBytes($text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
+}
+
+function Get-StreamHash256([IO.Stream]$fs) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { [void]$fs.Seek(0, [IO.SeekOrigin]::Begin); return ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '') } finally { $sha.Dispose() }
+}
+
 function Get-ChanceScaleSupport {
     $r = @{ Offered = $false; Model = $false; InExe = $false; Cached = $false }
     $d = Join-Path $bin 'chancescale'
@@ -1824,23 +1841,8 @@ function Get-FileHash256([string]$path) {
     } finally { $sha.Dispose() }
 }
 
-function Write-LogFile([string]$path, [string]$text) {
-    # пишем только внутри logs, всегда FileMode.Create (перезапись, без дозаписи в чужой файл)
-    $dir = [IO.Path]::GetFullPath($logsDir).TrimEnd('\') + '\'
-    $full = [IO.Path]::GetFullPath($path)
-    if (-not $full.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) { throw 'путь вне logs' }
-    if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null }
-    $fs = [IO.File]::Open($full, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-    try { $b = (New-Object Text.UTF8Encoding($false)).GetBytes($text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
-}
-
-function Get-StreamHash256([IO.Stream]$fs) {
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { [void]$fs.Seek(0, [IO.SeekOrigin]::Begin); return ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '') } finally { $sha.Dispose() }
-}
-
 # Ядро: файлы держатся открытыми (запись запрещена другим) до конца запуска от администратора (макс. 3 минуты).
-# $Ask: scriptblock(text, warn) -> bool; $Launch: scriptblock(cmdPath) -> Process. Возврат: missing|declined|changed|ok
+# $Ask: scriptblock(text, warn) -> bool; $Launch: scriptblock(cmdPath) -> Process. Возврат: missing|declined|changed|timeout|ok
 function Invoke-FixCore([string]$cmdPath, [string]$exePath, [string]$pinPath, [scriptblock]$Ask, [scriptblock]$Launch, [int]$MaxWaitSec = 180) {
     if (-not (Test-Path -LiteralPath $cmdPath)) { return 'missing' }
     $h1 = Get-FileHash256 $cmdPath
@@ -1869,22 +1871,27 @@ function Invoke-FixCore([string]$cmdPath, [string]$exePath, [string]$pinPath, [s
         $rd = New-Object IO.StreamReader($sP, (New-Object Text.UTF8Encoding($false)), $true, 256, $true)
         $cur = $rd.ReadToEnd().Trim()
         if ($cur -ne $old) { return 'changed' }
+        $proc = & $Launch $cmdPath
         if (-not $cur) {
+            # хэш запоминаем только после успешного запуска (отказ в UAC бросает исключение выше)
             $b = (New-Object Text.UTF8Encoding($false)).GetBytes($h1)
             [void]$sP.Seek(0, [IO.SeekOrigin]::Begin); $sP.SetLength(0); $sP.Write($b, 0, $b.Length); $sP.Flush()
         }
-        $proc = & $Launch $cmdPath
         if ($proc) {
             $t0 = Get-Date
             while (-not $proc.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt $MaxWaitSec) {
                 Start-Sleep -Milliseconds 200; [Windows.Forms.Application]::DoEvents()
             }
+            if (-not $proc.HasExited) { return 'timeout' }
         }
         return 'ok'
     } finally { foreach ($l in $locks) { try { $l.Dispose() } catch { } } }
 }
 
 function Invoke-Fix {
+    if ($script:FixBusy) { return }
+    $script:FixBusy = $true
+    if ($ui.Fix) { $ui.Fix.Enabled = $false }
     try {
         $ask = {
             param($t, $w)
@@ -1897,11 +1904,15 @@ function Invoke-Fix {
         switch ($r) {
             'missing' { Set-Status $S.FixMissing 'err' }
             'changed' { Write-LauncherLog 'fix nvidia: файлы изменились после подтверждения, отмена'; Set-Status $S.FixChanged 'err' }
+            'timeout' { Write-LauncherLog 'fix nvidia: запуск не завершился за отведённое время, замки сняты'; Set-Status 'Исправление ещё выполняется или не завершилось за 3 минуты; замки на файлах сняты.' 'err' }
             'ok' { Write-LauncherLog 'fix nvidia: finished (elevated run, files locked)' }
         }
     } catch {
         Write-LauncherLog ('fix nvidia: ' + $_.Exception.Message)
         Set-Status ($S.FixFail -f $_.Exception.Message) 'err'
+    } finally {
+        $script:FixBusy = $false
+        try { if ($ui.Fix) { $ui.Fix.Enabled = $true } } catch { }
     }
 }
 
@@ -2352,7 +2363,7 @@ try {
 
     if ($SelfTest) {
         # тест замков запуска исправления: файлы-пустышки на D:, запуск БЕЗ повышения прав
-        $td = Join-Path 'D:\samogon-opt\_selftest' ('fix-' + [guid]::NewGuid().ToString('N'))
+        $td = Join-Path (Join-Path $logsDir '_selftest') ('fix-' + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Force -Path $td | Out-Null
         [IO.File]::WriteAllText((Join-Path $td 'a.cmd'), 'echo x'); [IO.File]::WriteAllText((Join-Path $td 'b.exe'), 'dummy')
         $probe = '$ErrorActionPreference=''Stop''; $n=0; foreach($f in @(''a.cmd'',''b.exe'',''p.txt'')){ try { $s=[IO.File]::Open((Join-Path $env:FT $f),[IO.FileMode]::Open,[IO.FileAccess]::Write,[IO.FileShare]::ReadWrite); $s.Dispose() } catch { $n++ } }; [IO.File]::WriteAllText((Join-Path $env:FT ''res.txt''), [string]$n)'
@@ -2365,6 +2376,15 @@ try {
         Write-Output ('SELFTEST fixlock: result=' + $r + ' pin_ok=' + ($pinTxt -eq (Get-FileHash256 (Join-Path $td 'a.cmd'))) + ' probe_blocked=' + ([IO.File]::ReadAllText((Join-Path $td 'res.txt'))) + '/3 locked_after=' + $after)
         Remove-Item -LiteralPath $td -Recurse -Force -ErrorAction SilentlyContinue
         $env:FT = $null
+        # кэш chancescale: после проверки на фейковом exe файл кэша должен появиться
+        try {
+            $fk = Join-Path $logsDir '_selftest_fake.exe'; [IO.File]::WriteAllText($fk, 'x')
+            $cf = Join-Path $logsDir 'chancescale-probe.txt'; $hadC = Test-Path -LiteralPath $cf
+            $saveA = $auraExe; $auraExe = $fk; [void](Get-ChanceScaleSupport); $auraExe = $saveA
+            Write-Output ('SELFTEST chancecache: written=' + (Test-Path -LiteralPath $cf))
+            if (-not $hadC) { Remove-Item -LiteralPath $cf -Force -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $fk -Force -ErrorAction SilentlyContinue
+        } catch { Write-Output ('SELFTEST chancecache ERROR: ' + $_.Exception.Message) }
         # Проверка без интерфейса: фейковая конфигурация, снимок окна, команда и env
         # поле пути пустое: тестовый путь не выводится в снимок (запуск в самотесте всё равно не делается)
         Set-FormValues @{ Game = ''; Preset = 'balanced' }
