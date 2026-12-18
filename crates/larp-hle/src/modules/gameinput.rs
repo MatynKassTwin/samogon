@@ -25,6 +25,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod menu_taps;
 mod haptics;
 mod taps;
 mod playstation;
@@ -1015,6 +1016,9 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
+        // The title's profile selector runs with a free cursor. Its A
+        // binding (Enter) can otherwise disappear in the gap between polls.
+        let confirm = !capture && mapped && menu_taps::enabled() && host::focused();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
@@ -1022,7 +1026,11 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            let keys = if confirm && pad.is_some() {
+                self.taps[slot].poll_confirm(typed, now)
+            } else {
+                self.taps[slot].poll(typed, capture && pad.is_some(), now)
+            };
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
@@ -1868,6 +1876,7 @@ mod host {
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
         if !focused() {
+            super::menu_taps::clear();
             return Vec::new();
         }
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
@@ -1875,7 +1884,9 @@ mod host {
             .filter(|vk| !(0x10..=0x12).contains(vk))
             // SAFETY: plain queries.
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        let mut keys = key_states(held);
+        super::menu_taps::merge(&mut keys, super::now());
+        keys
     }
 
     #[cfg(test)]
@@ -1894,7 +1905,7 @@ mod host {
         }
     }
 
-    fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
+    pub(super) fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
         held.map(|vk| KeyState {
             // SAFETY: plain query.
             scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
@@ -1907,7 +1918,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

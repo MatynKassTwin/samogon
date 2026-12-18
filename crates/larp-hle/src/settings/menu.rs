@@ -145,6 +145,7 @@ struct Rebind {
 
 #[derive(Default)]
 pub(super) struct Menu {
+    desktop: bool,
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
@@ -207,9 +208,28 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+// Respect a saved selection. Use the tabbed menu for the desktop launcher
+// so its live settings are visible on the first run, even without an INI.
+fn classic_for(style: Option<&str>, desktop: bool) -> bool {
+    match style {
+        Some("new") => false,
+        Some("classic") => true,
+        _ => !desktop,
+    }
+}
+
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    classic_for(value(s, "style").as_deref(), std::env::var_os("SAMOGON_MENU").is_some())
+}
+
+#[test]
+fn desktop_starts_with_tabs_until_the_user_picks_a_style() {
+    assert!(classic_for(None, false));
+    assert!(!classic_for(None, true));
+    for desktop in [false, true] {
+        assert!(classic_for(Some("classic"), desktop));
+        assert!(!classic_for(Some("new"), desktop));
+    }
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -290,6 +310,144 @@ pub(super) fn index(pick: Pick) -> usize {
 
 pub(super) fn pick(index: usize) -> Pick {
     index.checked_sub(1)
+}
+
+impl Menu {
+    pub(super) fn for_desktop(desktop: bool) -> Self {
+        Self { desktop, ..Self::default() }
+    }
+}
+
+fn permits(offers: &larp_gpu::dlssfg::MenuOffers, target: Target, value: Option<f64>) -> bool {
+    match target {
+        Target::Upscaler => match value {
+            None => offers.upscalers[1] || offers.upscalers[2], // automatic: DLSS or FSR
+            Some(v) => offers.upscalers.get(v as usize).copied().unwrap_or(true),
+        },
+        Target::UpscalerScale => !offers.fast || (0.5..=0.8).contains(&value.unwrap_or(0.5)),
+        Target::FrameGenerator => offers.generators.get(value.unwrap_or(0.0) as usize).copied().unwrap_or(true),
+        Target::FrameGeneration => value.unwrap_or(0.0) <= f64::from(offers.most),
+        _ => true,
+    }
+}
+
+fn offers(s: &State, o: usize) -> Option<larp_gpu::dlssfg::MenuOffers> {
+    let opt = &s.opts[o];
+    if s.menu.desktop && opt.env.is_none()
+        && matches!(opt.def.target, Target::Upscaler | Target::UpscalerScale | Target::FrameGenerator | Target::FrameGeneration)
+    {
+        return larp_gpu::dlssfg::menu_offers();
+    }
+    None
+}
+
+// Keep all original indices, including a saved selection that has become unavailable.
+// Only the navigation step changes. Space, tab reset, importing and loading are untouched.
+fn step(from: usize, n: usize, back: bool, allowed: impl Fn(usize) -> bool) -> usize {
+    let mut at = from;
+    for _ in 1..n {
+        at = if back { (at + n - 1) % n } else { (at + 1) % n };
+        if allowed(at) {
+            return at;
+        }
+    }
+    from
+}
+
+pub(super) fn next_option(s: &State, o: usize, from: usize, back: bool, picker: bool) -> usize {
+    let opt = &s.opts[o];
+    let limits = offers(s, o);
+    let keep = picker.then_some((opt.wanted, opt.running));
+    advance(opt.def, limits.as_ref(), from, back, keep)
+}
+
+fn advance(
+    def: &larp_game::settings::Setting, limits: Option<&larp_gpu::dlssfg::MenuOffers>,
+    from: usize, back: bool, keep: Option<(Pick, Pick)>,
+) -> usize {
+    step(from, def.choices.len() + 1, back, |i| {
+        let Some(caps) = limits else { return true };
+        let p = pick(i);
+        if let Some((wanted, running)) = keep {
+            if p.is_none() || p == wanted || p == running {
+                return true;
+            }
+        } else if p.is_none() && (def.target == Target::FrameGeneration || (def.target == Target::UpscalerScale && caps.fast)) {
+            // Direct arrows skip the duplicate default (off / performance).
+            return false;
+        }
+        permits(caps, def.target, p.map(|k| def.choices[k].value))
+    })
+}
+
+pub(super) fn explain_options(s: &State, o: usize, options: &mut [(String, bool)]) {
+    let Some(caps) = offers(s, o) else { return };
+    let def = s.opts[o].def;
+    let ru = larp_core::i18n::language() == "ru";
+    for (i, (text, _)) in options.iter_mut().enumerate() {
+        let value = pick(i).map(|k| def.choices[k].value);
+        let id = value.map(|v| v as u32);
+        if !permits(&caps, def.target, value) {
+            text.push_str(if !ru { "  ×" } else {
+                match (def.target, id) {
+                    (Target::UpscalerScale, Some(1)) => "  ·  1/1 только без FAST",
+                    (Target::UpscalerScale, _) => "  ·  вне диапазона FAST",
+                    (Target::Upscaler, None) => "  ·  без апскейлера",
+                    (Target::FrameGeneration, _) => "  ·  выше лимита",
+                    (Target::FrameGenerator, Some(5)) => "  ·  нет библиотек XeSS",
+                    (_, Some(1)) => "  ·  нет поддержки NGX",
+                    (Target::Upscaler, Some(2 | 3)) | (Target::FrameGenerator, Some(2 | 4)) => "  ·  среда недоступна",
+                    (Target::Upscaler, Some(4)) => "  ·  модель не готова",
+                    _ => "  ·  недоступно",
+                }
+            });
+        } else if ru && matches!((def.target, id), (Target::Upscaler, Some(0))) {
+            text.push_str("  ·  пауза генерации");
+        } else if ru && matches!((def.target, id), (Target::FrameGenerator, Some(5))) {
+            text.push_str("  ·  после перезапуска");
+        }
+    }
+}
+
+#[test]
+fn desktop_pickers_skip_missing_runtimes_and_keep_original_indices() {
+    let caps = larp_gpu::dlssfg::MenuOffers {
+        upscalers: [true, false, false, false, true],
+        generators: [false, false, false, true, false, false, true],
+        most: 2,
+        fast: true,
+    };
+    let next = |target, from: f64, back| {
+        let def = larp_game::settings::SETTINGS.iter().find(|d| d.target == target).unwrap();
+        let at = def.choices.iter().position(|c| c.value == from).unwrap();
+        pick(advance(def, Some(&caps), at + 1, back, None)).map(|k| def.choices[k].value)
+    };
+    assert_eq!(next(Target::FrameGenerator, 6.0, true), Some(3.0));
+    assert_eq!(next(Target::FrameGenerator, 3.0, false), Some(6.0));
+    assert_eq!(next(Target::Upscaler, 4.0, false), Some(0.0));
+    assert_eq!(next(Target::Upscaler, 0.0, true), Some(4.0));
+    assert!(permits(&caps, Target::FrameGeneration, Some(0.0)));
+    assert!(permits(&caps, Target::FrameGeneration, Some(2.0)));
+    assert!(!permits(&caps, Target::FrameGeneration, Some(3.0)));
+    assert_eq!(next(Target::FrameGeneration, 2.0, false), Some(0.0));
+    assert_eq!(next(Target::UpscalerScale, 0.5, false), Some(0.8));
+    assert_eq!(next(Target::UpscalerScale, 0.8, false), Some(0.77));
+    assert_eq!(next(Target::UpscalerScale, 0.77, false), Some(2.0 / 3.0));
+    assert_eq!(step(3, 7, false, |_| false), 3);
+    assert_eq!(step(0, 7, true, |_| true), 6);
+    let all = larp_gpu::dlssfg::MenuOffers { upscalers: [true; 5], generators: [true; 7], most: 5, fast: false };
+    assert!(permits(&all, Target::Upscaler, None));
+    assert!(permits(&all, Target::FrameGenerator, Some(5.0)));
+    assert!(permits(&all, Target::FrameGeneration, Some(5.0)));
+    let def = larp_game::settings::SETTINGS.iter().find(|d| d.target == Target::UpscalerScale).unwrap();
+    // In a picker a saved native setting and reset are still reachable.
+    assert_eq!(advance(def, Some(&caps), 0, false, Some((Some(0), None))), 1);
+    assert_eq!(advance(def, Some(&caps), 1, true, Some((Some(0), None))), 0);
+    // Different model or an ordinary CLI run: the original options return.
+    for limits in [Some(&all), None] {
+        assert_eq!(advance(def, limits, 0, false, None), 1);
+        assert_eq!(advance(def, limits, 5, false, None), 6);
+    }
 }
 
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
@@ -594,11 +752,10 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
-        let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some((e + n - 1) % n);
+            s.menu.edit = Some(next_option(s, o, e, true, true));
         } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some((e + 1) % n);
+            s.menu.edit = Some(next_option(s, o, e, false, true));
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
             change(s, o, pick(e));

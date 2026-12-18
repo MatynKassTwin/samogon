@@ -1469,6 +1469,7 @@ const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 /// The menu's hold ended: opens the world-load window ([`in_world_load`]).
 /// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
 fn note_hold_ended() {
+    super::blobs::discard_warm_index();
     if keep_world_load() {
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
@@ -1718,6 +1719,7 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    super::blobs::checkpoint_warmup();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all

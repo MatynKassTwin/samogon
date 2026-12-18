@@ -40,7 +40,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
@@ -93,7 +93,54 @@ enum Scope<'a> {
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
+// One directory per first byte. On Windows DirEntry carries the attributes
+// and size already, so this enumerates once instead of opening each path.
+type WarmShard = HashSet<[u8; 30]>;
+
+struct WarmIndex([OnceLock<Option<WarmShard>>; 256]);
+
+impl WarmIndex {
+    fn new() -> Self {
+        Self([const { OnceLock::new() }; 256])
+    }
+
+    fn contains(&self, dir: &Path, name: &str) -> bool {
+        if name.len() != 32 || !canonical_hex(name.as_bytes()) {
+            return false;
+        }
+        let Ok(shard) = u8::from_str_radix(&name[..2], 16) else { return false };
+        self.0[shard as usize]
+            .get_or_init(|| scan_shard(&dir.join(&name[..2])).ok())
+            .as_ref()
+            .is_some_and(|files| files.contains(&name.as_bytes()[2..]))
+    }
+}
+
+fn canonical_hex(name: &[u8]) -> bool {
+    name.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn scan_shard(dir: &Path) -> std::io::Result<WarmShard> {
+    let mut files = WarmShard::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let Ok(name) = <[u8; 30]>::try_from(file.as_encoded_bytes()) else { continue };
+        if !canonical_hex(&name) {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        if meta.is_file() && meta.len() > HEADER as u64 {
+            files.insert(name);
+        }
+    }
+    Ok(files)
+}
+
 struct Store {
+    /// Desktop menu hold only. This never supplies blob bytes: read() still
+    /// validates every actual load against its tag, size and digest.
+    warm_index: Mutex<Option<Arc<WarmIndex>>>,
     entries: Option<PathBuf>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
@@ -163,6 +210,10 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
 
 impl Store {
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
+        let desktop = cfg!(windows)
+            && matches!(&scope, Scope::NativeWindows(Some(_)))
+            && std::env::var_os("SAMOGON_MENU").is_some();
+        let warm_index = Mutex::new(desktop.then(|| Arc::new(WarmIndex::new())));
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
@@ -174,21 +225,44 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self { warm_index, entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        self.has_file(name, super::make::holding_input())
+    }
+
+    fn has_file(&self, name: &str, holding: bool) -> bool {
+        let Some(dir) = self.entries.as_deref() else { return false };
+        if holding {
+            // No lock over I/O other than one OnceLock per shard. Only
+            // positive hits skip a stat. Files written since the scan,
+            // failed enumerations and unfamiliar names use the live path.
+            let index = self.warm_index.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if index.is_some_and(|snapshot| snapshot.contains(dir, name)) {
+                return true;
+            }
+        }
+        std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+    }
+
+    fn discard_index(&self) {
+        self.warm_index.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+static STORE: OnceLock<Store> = OnceLock::new();
+
+pub(super) fn discard_warm_index() {
+    if let Some(store) = STORE.get() {
+        store.discard_index();
     }
 }
 
 fn store() -> Option<&'static Store> {
-    static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;
     if !blobs_on() {
         return None;
@@ -921,6 +995,16 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }
         }
+    }
+}
+
+/// A build or driver change can invalidate the manifest while every native
+/// blob remains on disk. In that case the normal 20 s sweep sees no new
+/// blob or creation, even though warmup has repopulated the manifest.
+/// Checkpoint on the existing writer without blocking input or rendering.
+pub(crate) fn checkpoint_warmup() {
+    if super::manifest::needs_flush() && !send(Job::Created) {
+        tracing::warn!("pipeline warm manifest: no writer for warmup checkpoint");
     }
 }
 

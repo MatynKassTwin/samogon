@@ -44,9 +44,13 @@ Texture2D<float4> depthB : register(t2);
 Texture2D<float4> mvB : register(t3);
 Texture2D<float4> depthA : register(t4);
 Texture2D<float4> mvA : register(t5);
+#ifdef CHANCEFRAME
+RWTexture2D<float4> cfSecond : register(u2);
+#else
 RWTexture2D<float4> dil : register(u0);
 RWBuffer<uint> keys : register(u1);
 RWTexture2D<float4> lvl[7] : register(u2);
+#endif
 RWTexture2D<float4> outImg : register(u9);
 SamplerState linearClamp : register(s0);
 
@@ -68,7 +72,9 @@ float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA
 float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
 float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
 
-#if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
+#ifdef CHANCEFRAME
+// The host appends the single-pass ChanceFrame entry point.
+#elif PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 o = int2(id.xy);

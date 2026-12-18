@@ -127,6 +127,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
         first: Some("LARP_PERF_OVERLAY"),
     },
+    Start { key: "sdr_stripes", store: Store::Menu, values: OFF_ON, first: None },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "panel_shown",
@@ -286,6 +287,9 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         return usize::from(performance_backup_available(s));
     }
     let o = &STARTS[i];
+    if o.key == "sdr_stripes" {
+        return usize::from(larp_gpu::planes::repair_requested());
+    }
     if o.key == "panel_shown" {
         // (What shows now: F9 changes it too.)
         return larp_gpu::overlay::perf::size() as usize;
@@ -324,6 +328,11 @@ pub fn set_by_menu(var: &'static str) {
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
+    if o.key == "sdr_stripes" {
+        larp_gpu::planes::ask_repair(to == 1);
+        println!("settings       menu: sdr_stripes -> {value}");
+        return;
+    }
     if o.key == "panel_shown" {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(to as u32));
@@ -415,10 +424,18 @@ pub(super) fn performance_backup_available(s: &State) -> bool {
     menu::value(s, PERFORMANCE_BACKUP_MARKER).as_deref() == Some("1")
 }
 
+// The generic 1/3 preset exceeds ChanceScale's maximum output/input ratio
+// of 2.7. Its lowest supported menu scale is 1/2. Keep the 0.9 cubic
+// override locked through the opt.env guard below.
+fn performance_value<'a>(key: &str, value: &'a str, chance: bool) -> &'a str {
+    if chance && key == "upscaler_mode" { "performance" } else { value }
+}
+
 /// Apply only the two graphics options with a documented, direct performance
 /// trade-off. Save their previous values in menu_style.ini for later restore.
 pub(super) fn apply_performance_preset(s: &mut State) {
     let had_backup = performance_backup_available(s);
+    let chance = larp_gpu::dlss::chance_selected();
     let targets: Vec<(usize, &str, super::Pick)> = PERFORMANCE_SETTINGS
         .iter()
         .filter_map(|&(key, value)| {
@@ -427,6 +444,7 @@ pub(super) fn apply_performance_preset(s: &mut State) {
             if opt.env.is_some() {
                 return None;
             }
+            let value = performance_value(key, value, chance);
             Some((index, key, super::parse(opt.def, value)?))
         })
         .collect();
@@ -673,6 +691,38 @@ mod tests {
         assert_eq!(made, "keyboard_driving = 1\r\n");
         assert!(refused.is_err());
         assert!(still_a_folder);
+    }
+
+    #[test]
+    fn sdr_filter_changes_live_without_writing_the_profile() {
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: true,
+            applied: false,
+        };
+        let i = super::start("sdr_stripes").unwrap();
+        let initial = super::current(&s, i);
+        let before = s.file.text();
+        for value in [1, 0, initial] {
+            super::set(&mut s, i, value);
+            assert_eq!(super::current(&s, i), value);
+            assert_eq!(larp_gpu::planes::repair_requested(), value == 1);
+            assert_eq!(s.file.text(), before);
+        }
+    }
+
+    #[test]
+    fn performance_preset_preserves_chancescale() {
+        let scale = larp_game::settings::SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
+        let &(key, value) = PERFORMANCE_SETTINGS.iter().find(|(k, _)| *k == scale.key).unwrap();
+        let pick = super::super::parse(scale, performance_value(key, value, true)).unwrap().unwrap();
+        assert_eq!(scale.choices[pick].value, 0.5);
+        assert_eq!(performance_value(key, value, false), "ultra performance");
+        assert_eq!(performance_value("texture_detail", "2 levels down", true), "2 levels down");
     }
 
     #[test]

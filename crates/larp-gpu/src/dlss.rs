@@ -135,7 +135,7 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 const GRID: i32 = 16;
 
 /// Whether `upscaler` can answer in this run.
-fn ready(upscaler: u32) -> bool {
+pub(crate) fn ready(upscaler: u32) -> bool {
     match upscaler {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),

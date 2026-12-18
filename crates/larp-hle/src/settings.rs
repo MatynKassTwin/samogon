@@ -235,8 +235,71 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+// A single optional launch override for the three existing title settings.
+// Leaving it unset keeps the user's file and F10 choices authoritative.
+fn blur_override(key: &str, value: &str) -> Option<(&'static str, f64)> {
+    match (value.trim(), key) {
+        ("off", "motion_blur") => Some(("off", 0.0)),
+        ("low", "motion_blur") => Some(("on", 1.0)),
+        ("low", "motion_blur_limit") => Some(("4", 4.0)),
+        ("low", "motion_blur_scale") => Some(("0.25", 0.25)),
+        _ => None,
+    }
+}
+
+#[test]
+fn launcher_blur_only_changes_the_three_requested_controls() {
+    assert_eq!(blur_override("motion_blur", "off"), Some(("off", 0.0)));
+    assert_eq!(blur_override("motion_blur", "low"), Some(("on", 1.0)));
+    assert_eq!(blur_override("motion_blur_limit", "low"), Some(("4", 4.0)));
+    assert_eq!(blur_override("motion_blur_scale", "low"), Some(("0.25", 0.25)));
+    assert_eq!(blur_override("motion_blur", "default"), None);
+    assert_eq!(blur_override("motion_blur_limit", "off"), None);
+    assert_eq!(blur_override("texture_quality", "low"), None);
+}
+
+// In the desktop launcher a selection is an initial value. Preserve the
+// regular environment locks for CLI users, startup-only settings and exact
+// custom values (such as the 90% cubic path, chosen before model loading).
+fn seed_menu(o: &mut Opt, enabled: bool) {
+    if !enabled || matches!(o.def.when, When::Start(_)) {
+        return;
+    }
+    let Some((_, value)) = o.env.as_ref() else { return };
+    if let Some(i) = o.def.choices.iter().position(|choice| (choice.value - value).abs() < 1e-6) {
+        o.wanted = Some(i);
+        o.env = None;
+    }
+}
+
+#[test]
+fn desktop_seeds_f10_while_cli_and_boot_only_controls_stay_locked() {
+    for (key, value, editable) in [
+        ("upscaler", 4.0, true), ("upscaler_mode", 0.8, true),
+        ("upscaler_mode", 0.9, false), ("frame_generator", 6.0, true),
+        ("frame_generation", 2.0, true), ("texture_detail", 1.0, true),
+        ("frame_rate", 30.0, true), ("motion_blur_scale", 0.25, true),
+        ("resolution", 0.0, false),
+    ] {
+        let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
+        let mut opt = Opt { def, wanted: None, running: None, queued: None, title: None, env: Some((key.into(), value)) };
+        seed_menu(&mut opt, false);
+        assert!(opt.env.is_some() && opt.wanted.is_none());
+        seed_menu(&mut opt, true);
+        assert_eq!(opt.env.is_none(), editable, "{key}");
+        opt.running = opt.wanted;
+        assert_eq!(opt.written(), Some(value));
+    }
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
+    if s.key.starts_with("motion_blur")
+        && let Ok(value) = std::env::var("LARP_MOTION_BLUR")
+        && let Some((name, v)) = blur_override(s.key, &value)
+    {
+        return Some((name.to_owned(), v));
+    }
     let var = s.env?;
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
@@ -272,6 +335,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "3" => Some(3.0),
             "4" => Some(4.0),
             "5" if s.target == Target::FrameGenerator => Some(5.0),
+            "6" if s.target == Target::FrameGenerator => Some(6.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -678,7 +742,9 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    let desktop = std::env::var("SAMOGON_MENU").is_ok_and(|v| v == "1");
     for o in &mut opts {
+        seed_menu(o, desktop);
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
@@ -732,7 +798,7 @@ pub fn load(path: PathBuf) {
         path,
         file,
         opts,
-        menu: menu::Menu::default(),
+        menu: menu::Menu::for_desktop(desktop),
         manager: None,
         live: false,
         applied: false,
@@ -740,9 +806,7 @@ pub fn load(path: PathBuf) {
     larp_gpu::on_alt_enter(alt_enter_switched);
     #[cfg(windows)]
     {
-        larp_gpu::on_presenter_message(Some(
-            crate::modules::gameinput::mouse::handle_window_message,
-        ));
+        larp_gpu::on_presenter_message(Some(crate::modules::lifecycle::handle_presenter_message));
     }
 }
 

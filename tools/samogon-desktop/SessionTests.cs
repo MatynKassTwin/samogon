@@ -1,0 +1,265 @@
+// Compile with Session.cs, csc /codepage:65001 /platform:x64 /main:Samogon.SessionTests
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+namespace Samogon {
+internal static class SessionTests {
+    static int checks;
+    static void Check(bool ok,string label) { checks++; if(!ok)throw new Exception(label); }
+    static readonly string[] keys={"LARP_UPSCALER_SCALE","LARP_FRAME_GENERATOR","LARP_FRAME_GENERATION","LARP_DATA_DIR","LARP_CACHE_DIR","LARP_FRAME_RATE","LARP_GPU_PROFILE","LARP_TEXTURE_DETAIL"};
+    static int Probe(string[] args) {
+        string[] lines = new[]{"Тест запуска ОК", Directory.GetCurrentDirectory()}
+            .Concat(args).Concat(keys.Select(k=>k+"="+Environment.GetEnvironmentVariable(k))).ToArray();
+        var bytes = new UTF8Encoding(false).GetBytes(string.Join("\r\n",lines)+"\r\n");
+        using(var stdout=Console.OpenStandardOutput()) stdout.Write(bytes,0,bytes.Length);
+        using(var stderr=Console.OpenStandardError()) stderr.Write(new byte[]{79,75,13,10},0,4);
+        return 0;
+    }
+    static void Launch(Session s) {
+        var ps=s.Plan();
+        Check(!ps.UseShellExecute && ps.CreateNoWindow && ps.WorkingDirectory==s.Root,"hidden");
+        string[] expected = new[]{"Тест запуска ОК",s.Root,"run",s.Game,"--execute","--console","series-s"}
+            .Concat(s.Pick[5]==0 ? new string[0] : new[]{"--stream-budget",new[]{"","1800","2200","1400","1600","2000","2400"}[s.Pick[5]]})
+            .Concat(new[]{"--","-skipToIIS"}).Concat(keys.Select(k=>k+"="+ps.EnvironmentVariables[k])).Concat(new[]{"OK"}).ToArray();
+        using(var p=Process.Start(ps)){
+            Check(p.WaitForExit(8000),"cmd timeout");
+            Check(p.ExitCode==0,"cmd exit");
+        }
+        Check(File.Exists(s.Log),"log missing");
+        string[] actual=File.ReadAllLines(s.Log,new UTF8Encoding(false,true));
+        Check(expected.Length==actual.Length,"log length");
+        for(int i=0;i<actual.Length;i++)Check(actual[i]==expected[i],"log line "+i);
+    }
+    static void Matrix(Session s) {
+        // dlss::render_size rounds the f32 scale on a 16-pixel grid.
+        float[] scales={0.5f,0.58f,2f/3f,0.77f,0.8f,0.9f};
+        for(int i=0;i<scales.Length;i++){
+            int w=(int)Math.Floor(1920.0*scales[i]/16+0.5)*16;
+            int h=(int)Math.Floor(1080.0*scales[i]/16+0.5)*16;
+            Check(Session.Sizes[i]==w+" × "+h && Session.Height[i]==h.ToString(),"dimensions "+i);
+        }
+        int[][] presets={new[]{2,1,0,0,1,0,0,1},new[]{4,2,0,0,1,0,0,1},new[]{1,1,0,0,2,4,0,1}};
+        for(int i=0;i<3;i++){
+            s.Preset(i);
+            Check(s.Matching==i && s.Pick.SequenceEqual(presets[i]) && s.Reserve==(i==2) && !s.Detailed,"preset "+i);
+            Check(s.Problem()==null,"valid profile");
+            Launch(s);
+        }
+        for(int a=0;a<6;a++)for(int b=0;b<5;b++)for(int c=0;c<3;c++)for(int d=0;d<2;d++){
+            s.Pick=new[]{a,b,c,a%3,b%3,c,(b+c)%3,(a+c)%3};
+            s.Reserve=d==1; s.Detailed=(a+d)%2==1;s.Stripes=(b+c)%2==0;
+            var ps=s.Plan(); var e=ps.EnvironmentVariables;
+            Check(e["LARP_UPSCALER"]=="chancescale" && e["LARP_RESOLUTION"]=="1080p","upscale");
+            Check(e["LARP_UPSCALER_SCALE"]==new[]{"0.5","0.58","quality","0.77","0.8","0.9"}[a],"scale");
+            Check(e["LARP_FRAME_GENERATOR"]==((b==1||b==2)?"chanceframe":"mvfg"),"generator");
+            Check(e["LARP_FRAME_GENERATION"]==new[]{"off","2x","3x","2x","3x"}[b],"factor");
+            Check(e["LARP_FRAME_RATE"]==(s.Reserve?"30":new[]{"30","40","60"}[(b+c)%3]),"fps");
+            Check(e["LARP_SDR_STRIPES"]==(s.Stripes?"1":null),"stripes");
+            Check(e["SAMOGON_MENU"]=="1","menu");
+            Check(e["LARP_KEPT_MIPS_MB"]==new[]{null,"128","64"}[b%3],"mips");
+            Check(e["LARP_TEXTURE_DETAIL"]==(b%3).ToString(),"texture");
+            Check(e["LARP_MOTION_BLUR"]==new[]{"off","low",null}[a%3],"blur");
+            Check(e["LARP_PERF_OVERLAY"]==new[]{"off","mini","medium"}[(a+c)%3],"overlay");
+            Check(e["LARP_SHADER_REPLACE"]==(c==2?"0":Path.Combine(s.Root,@"bin\shader-replace-softrt")),"lighting");
+            Check(e["LARP_SOFT_RT"]==(c==2?null:"1") && e["LARP_SOFT_RT_MISS"]==(c==2?null:"1"),"soft RT");
+            Check(e["LARP_RDNA1_AMBIENT"]==new[]{"constant:0.09","0.85","0"}[c],"ambient");
+            Check(e["LARP_GPU_PROFILE"]==(s.Detailed?"1":null),"profile");
+            int threads=Math.Max(2,Environment.ProcessorCount);
+            Check((s.Reserve?int.Parse(e["LARP_PRELOAD_THREADS"])<=Math.Min(threads,4):e["LARP_PRELOAD_THREADS"]==null) && int.Parse(e["LARP_DSTORAGE_WORKERS"])<=Math.Min(threads,s.Reserve?3:6),"threads");
+            Check(e["LARP_DATA_DIR"]==Path.Combine(s.Root,"data")&&e["LARP_CACHE_DIR"]==Path.Combine(s.Root,"cache"),"directories");
+            Check(e["LARP_UNEXPECTED_TEST_KEY"]==null && e["SAMOGON_UNEXPECTED_TEST_KEY"]==null,"stale variables");
+            if(a==3 && b==3 && d==0) Launch(s);
+        }
+        s.Preset(0);
+        for(int i=0;i<Session.Options[6].Length;i++)for(int j=0;j<Session.Options[1].Length;j++){
+            s.Pick[6]=i;s.Pick[1]=j;s.Reserve=false;
+            var env=s.Plan().EnvironmentVariables;
+            string value=Session.Options[6][i].Split(' ')[0];
+            Check(env["LARP_FRAME_RATE"]==(i<3?value:"30"),"game timer");
+            Check(env["LARP_PACE_FPS"]==(i<3?null:value),"base pacing");
+            s.Reserve=true;
+            Check(s.Plan().EnvironmentVariables["LARP_PACE_FPS"]=="desktop","adaptive pacing");
+        }
+        s.Preset(0);
+        Console.WriteLine("PASS 3 presets, 180 plan combinations, 6 synthetic cmd launches, 40 pacing pairs");
+    }
+    static void TuningOptions(Session s) {
+        int count=0;
+        s.Preset(0);s.Stripes=true;
+        Check(Tuning.All.Select(k=>k.Key).Distinct().Count()==Tuning.All.Length,"unique keys");
+        for(int i=0;i<Tuning.All.Length;i++) {
+            Knob k=Tuning.All[i];
+            for(int n=0;n<k.Items.Length;n++){
+                s.Tune.Pick[i]=n;
+                var test=new Tuning();
+                foreach(string line in s.Tune.Lines()){int eq=line.IndexOf('=');test.Read(line.Substring(0,eq),line.Substring(eq+1));}
+                Check(test.Pick.SequenceEqual(s.Tune.Pick),"round trip "+k.Key);
+                var env=s.Plan().EnvironmentVariables;
+                string v=k.Values[n];
+                if(v.Length!=0)Check(env[k.Key.StartsWith("SAMOGON_",StringComparison.Ordinal)?k.Key:"LARP_"+k.Key]==(v=="auto"&&k.Key=="KEPT_MIPS_MB"?null:v),"apply "+k.Key);
+                if(k.Key=="SAMOGON_CUBIC")Check(s.Cubic==(n==1),"cubic filter follows UI");
+                count++;
+            }
+        }
+        s.Save();var read=new Session(s.Root);read.Load();
+        Check(read.Stripes && read.Tune.Pick.SequenceEqual(s.Tune.Pick),"all saved");
+        read.Tune.Read("opt.DISPLAY_MODE","unknown");
+        Check(read.Tune.Pick.SequenceEqual(s.Tune.Pick),"unknown ignored");
+        Console.WriteLine("PASS "+Tuning.All.Length+" advanced settings / "+count+" choices");
+    }
+    static void Titles(Session s) {
+        string manifest=Path.Combine(s.Root,"MicrosoftGame.config");
+        string game=s.Game;
+        s.Game="";
+        Check(s.Data==Path.Combine(s.Root,@"data\7952987A"),"package fallback before selection");
+        s.Game=game;
+        string zero=Path.Combine(s.Root,@"data\00000000");
+        Check(s.Data==zero,"missing manifest");
+        foreach(string xml in new[]{
+            "<Game><TitleId>0xF</TitleId></Game>",
+            "<Game><TitleId>100000000</TitleId></Game>",
+            "<Game><TitleId><![CDATA[ABC]]></TitleId></Game>",
+            "<Game><TitleId>&#65;</TitleId></Game>",
+            "<Game><TitleId>invalid</TitleId><TitleId>1</TitleId></Game>",
+            "<Game><titleid>123</titleid></Game>",
+            "<Game><Child><TitleId>123</TitleId></Child></Game>",
+            "<Game><TitleId>../saves</TitleId></Game>",
+            "<Game><TitleId>12"+'\0'+"</TitleId></Game>",
+            "<!DOCTYPE Game [<!ENTITY x '42'>]><Game><TitleId>&x;</TitleId></Game>",
+            "<"
+        }) {
+            File.WriteAllText(manifest,xml,new UTF8Encoding(false));
+            Check(s.Data==zero,"invalid manifest");
+        }
+        File.WriteAllText(manifest,"<Game><TitleId>FF</TitleId></Game>",Encoding.Unicode);
+        Check(s.Data==zero,"manifest must be UTF-8");
+        File.WriteAllText(manifest,"<?xml version='1.0'?><Game xmlns='abc'><!--<TitleId>2</TitleId>--><Child/><TitleId> fFfFFFFf </TitleId></Game>", Encoding.UTF8);
+        Check(s.Data==Path.Combine(s.Root,@"data\FFFFFFFF"),"unsigned title");
+        File.WriteAllText(manifest,"<Game><TitleId>7952987A</TitleId></Game>",new UTF8Encoding(false));
+        Check(s.Data==Path.Combine(s.Root,@"data\7952987A"),"package title");
+        string second=Path.Combine(s.Root,"Второй");
+        Directory.CreateDirectory(second);
+        s.Game=Path.Combine(second,"Старт.exe"); File.Copy(game,s.Game);
+        File.WriteAllText(Path.Combine(second,"MicrosoftGame.config"),
+            "<Game><Other><TitleId>fff</TitleId></Other><TitleId type='x'> 0ac3 </TitleId><TitleId>ffff</TitleId></Game>",Encoding.UTF8);
+        Check(s.Data==Path.Combine(s.Root,@"data\00000AC3"),"changed exe and first id");
+        Check(new Session(s.Root).Data!=s.Data,"session isolation");
+        Console.WriteLine("PASS manifest matching, title switch, missing and malformed manifests");
+    }
+    static void Files(Session s){
+        string legacy=Path.Combine(s.Root,"game-dir.txt");
+        File.WriteAllLines(legacy,new[]{s.Root,"\""+s.Game+"\""},Encoding.UTF8);
+        var old=new Session(s.Root);old.Load();Check(old.Game==s.Game,"legacy two lines");
+        File.WriteAllLines(legacy,new[]{"\""+Path.GetDirectoryName(s.Game)+"\""},new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(s.Root,@"bin\launch-aura.ps1"),"$title = Join-Path $gameDir '"+Path.GetFileName(s.Game)+"'",Encoding.UTF8);
+        old=new Session(s.Root);old.Load();Check(old.Game==s.Game,"legacy one line");
+        File.WriteAllLines(legacy,new[]{s.Root,s.Game},new UTF8Encoding(false));
+        old=new Session(s.Root);old.Load();Check(old.Game==s.Game,"legacy UTF-8 no BOM");
+        string ansi=Encoding.Default.GetString(Encoding.Default.GetBytes(s.Game));
+        File.WriteAllLines(legacy,new[]{s.Root,ansi},Encoding.Default);
+        old=new Session(s.Root);old.Load();Check(old.Game==ansi,"legacy ANSI");
+        File.WriteAllLines(legacy,new[]{s.Root,s.Game},new UTF8Encoding(false));
+        string missing=Path.Combine(s.Root,"Temporarily unavailable.exe");
+        File.WriteAllText(s.Config,"game="+missing,Encoding.UTF8);
+        old=new Session(s.Root);old.Load();
+        Check(old.Game==missing && old.Problem()!=null,"missing saved EXE never launches the legacy copy");
+        File.WriteAllLines(legacy,new[]{s.Root,Path.Combine(s.Root,"old.exe")},Encoding.UTF8);
+        s.Preset(2);s.Detailed=true;s.Pick[0]=5;s.Save();
+        var read=new Session(s.Root);read.Load();
+        Check(read.Game==s.Game && read.Data==s.Data && read.Pick.SequenceEqual(s.Pick) && read.Matching==-1 && read.Detailed && read.Reserve,"profile read");
+        s.Preset(1);s.Save(); read.Load();
+        Check(read.Matching==1 && !read.Detailed && !read.Reserve,"profile replacement");
+        File.WriteAllText(s.Config,"profile_v1=0,0,3,-2,0,0,0,0\r\nprofile_v1=0,0",Encoding.UTF8);
+        read=new Session(s.Root);read.Load(); Check(read.Matching==0,"invalid profile");
+        bool rejected=false;
+        try{s.Backup();}catch(IOException){rejected=true;}
+        Check(rejected && !Directory.Exists(s.Copies),"empty backup");
+        string storage=Path.Combine(s.Data,@"storage\settings");
+        Directory.CreateDirectory(storage);
+        rejected=false;
+        try{s.Backup();}catch(IOException){rejected=true;}
+        Check(rejected && !Directory.Exists(s.Copies) && !Session.HasFiles(storage),"empty storage tree");
+        string[] paths={@"saves\слот 1\сейв.bin",@"storage\data.txt"};
+        foreach(string name in paths) {
+            string path=Path.Combine(s.Data,name);
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllText(path,"source "+name,Encoding.UTF8);
+        }
+        File.WriteAllText(Path.Combine(s.Data,"ignored.txt"),"test");
+        string backup=s.Backup();
+        Check(Directory.GetParent(backup).FullName==s.Copies && Directory.GetFiles(backup,"*",SearchOption.AllDirectories).Length==2,"backup scope");
+        foreach(string name in paths) {
+            Check(File.ReadAllText(Path.Combine(s.Data,name))=="source "+name,"source retained");
+            File.WriteAllText(Path.Combine(s.Data,name),"later");
+            Check(File.ReadAllText(Path.Combine(backup,name))=="source "+name,"independent copy");
+        }
+        Check(Directory.GetDirectories(s.Copies,"*.partial").Length==0,"partial");
+        Console.WriteLine("PASS config roundtrip, replacement, invalid choices, saves and storage");
+    }
+    internal static void LiveChecks() {
+        var live=new LiveProgress();
+        const string menu="larp_gpu::host: 30.0 fps, 33.3 ms/frame (copies), 14 draws/frame; (0 being made)\n";
+        const string scene="larp_gpu::host: 18.3 fps, 54.6 ms/frame (copies), 3480 draws/frame; (0 being made)\n";
+        const string fg="larp_gpu::host: ChanceFrame: 36.6 Present calls/s, 18.3 title frames/s (all results)\n";
+        live.Feed("pipelines: those of the title's creations in earlier runs are queued listed=87678 \u001b[",0);
+        Check(live.Planned<0,"incomplete record");
+        live.Feed("32mqueued\u001b[0m=87678 quad_mask_variants=327 ms=5038\n",1);
+        live.Feed("ChanceScale: pass recorded for these sizes\n"+menu.Replace("(0 ","(87950 "),5);
+        Check(live.Planned==88005 && live.Remaining==87950 && live.Fraction>0 && live.Fraction<0.001 && !live.IsLive(5),"warm start");
+        live.Feed(menu.Replace("(0 ","(90000 "),10);
+        Check(live.Fraction<0,"queue expansion");
+        live.Feed(menu+"pipelines: every queued one is made, the title gets its input made=88476\n"+menu,11);
+        Check(live.Phase==LiveProgress.Stage.Menu && live.Completed==88476 && !live.IsLive(11),"menu only");
+        live.Feed(menu.Replace("(0 ","(4347 "),20);
+        Check(live.Phase==LiveProgress.Stage.World && live.Remaining==4347 && live.Fraction<0,"separate world queue");
+        live.Feed("pipelines: the title's render phases are built, queued_at_its_start=4347 ms=102790\n"+menu,50);
+        Check(live.Phase==LiveProgress.Stage.Scene && !live.IsLive(50),"scene without gameplay");
+        live.Feed(scene+fg,55);
+        Check(live.IsLive(55) && live.Paired && live.Generator=="ChanceFrame" && live.Calls==36.6 && live.Fps==18.3,"paired gameplay sample");
+        Check(!live.IsLive(71) && live.Stats(71)[1]=="—","stale rate hidden");
+        live.Feed(menu+fg,72);
+        Check(!live.IsLive(72) && !live.Paired,"menu disarms paired samples");
+        live.Feed(scene+"MVFG frame generation: on, 1 generated\n"+fg.Replace("ChanceFrame","MVFG"),73);
+        Check(!live.Paired,"mixed interval");
+        live.Feed(scene+fg.Replace("ChanceFrame","MVFG"),78);
+        Check(live.Paired && live.Generator=="MVFG","new generator");
+        live.Feed("title: constraining then suspending\n"+scene,79);
+        Check(!live.IsLive(79),"shutdown");
+        Console.WriteLine("PASS launch progress and frame telemetry");
+    }
+    public static int Main(string[] args) {
+        string self=Assembly.GetExecutingAssembly().Location;
+        if(Path.GetFileName(self).Equals("aura.exe",StringComparison.OrdinalIgnoreCase))return Probe(args);
+        try{
+            string test=Path.Combine(Path.GetDirectoryName(self),Guid.NewGuid().ToString("N").Substring(0,12),"Проба ! & %TEMP% 33%");
+            Session s=new Session(test);
+            var start=DateTime.UtcNow;
+            Check(s.IsGameChild(42,42,start,start,start,s.Engine),"current game");
+            Check(!s.IsGameChild(42,43,start,start,start,s.Engine),"different session");
+            Check(!s.IsGameChild(42,42,start,start.AddSeconds(-1),start,s.Engine),"reused shell PID");
+            Check(!s.IsGameChild(42,42,start,start.AddSeconds(1),start,s.Engine),"reused child PID");
+            Check(!s.IsGameChild(42,42,start,start,start,Path.Combine(s.Root,"aura.exe")),"different engine");
+            Directory.CreateDirectory(s.Logs);
+            Directory.CreateDirectory(Path.GetDirectoryName(s.Engine));
+            File.Copy(self,s.Engine);
+            s.Game=Path.Combine(s.Root,"Игра ! & %PATH% (50%).exe");
+            File.Copy(self,s.Game);
+            Titles(s);
+            Check(s.Problem()!=null,"missing model");
+            s.Pick[0]=5; s.Pick[2]=2; Check(s.Problem()==null,"cubic without model");
+            s.Preset(0);
+            Directory.CreateDirectory(Path.Combine(test,@"bin\chancescale"));
+            File.WriteAllText(Path.Combine(test,@"bin\chancescale\chancescale_fast.csfr"),"test");
+            Check(s.Problem()!=null,"missing replacement");
+            Directory.CreateDirectory(Path.Combine(test,@"bin\shader-replace-softrt"));
+            Environment.SetEnvironmentVariable("LARP_UNEXPECTED_TEST_KEY","sample");
+            Environment.SetEnvironmentVariable("SAMOGON_UNEXPECTED_TEST_KEY","sample");
+            Matrix(s); Files(s); TuningOptions(s); LiveChecks(); LiveProgressSceneTests.Run();
+            Console.WriteLine("PASS "+checks+" checks"); return 0;
+        }catch(Exception ex){Console.Error.WriteLine(ex.GetType().Name+" "+ex.Message);return 1;}
+    }
+}
+}

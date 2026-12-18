@@ -32,7 +32,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-const SOURCE: &str = r#"
+const SOURCE: &str = concat!(include_str!("stripe_filter.hlsl"), r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
@@ -63,6 +63,19 @@ float3 linear_to_pq(float3 nits) {
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
+    // Restrict the optional filter to the base SDR plane. Offsets are
+    // input texels, even when the presentation viewport is stretched.
+    [branch] if ((flags & 4u) != 0u && stripeChroma(col.rgb) > 0.055) {
+        float3 l1 = plane.SampleLevel(stretch, c.uv, 0, int2(-1, 0)).rgb;
+        float3 l2 = plane.SampleLevel(stretch, c.uv, 0, int2(-2, 0)).rgb;
+        float3 r1 = plane.SampleLevel(stretch, c.uv, 0, int2(1, 0)).rgb;
+        float3 r2 = plane.SampleLevel(stretch, c.uv, 0, int2(2, 0)).rgb;
+        float3 l3 = plane.SampleLevel(stretch, c.uv, 0, int2(-3, 0)).rgb;
+        float3 l4 = plane.SampleLevel(stretch, c.uv, 0, int2(-4, 0)).rgb;
+        float3 r3 = plane.SampleLevel(stretch, c.uv, 0, int2(3, 0)).rgb;
+        float3 r4 = plane.SampleLevel(stretch, c.uv, 0, int2(4, 0)).rgb;
+        col.rgb = reduceStripes(col.rgb, l4, l3, l2, l1, r1, r2, r3, r4);
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -84,7 +97,7 @@ float4 texel(Corner c) : SV_Target {
     }
     return col;
 }
-"#;
+"#);
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
@@ -100,9 +113,35 @@ pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
 }
 
-/// Whether a non-zero exposure offset is currently active.
-pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4
+// A live display setting. A change only selects a pass for the next
+// presentation. No shader bindings, views or pipeline layouts change.
+fn stripe_setting() -> &'static std::sync::atomic::AtomicBool {
+    static ACTIVE: OnceLock<std::sync::atomic::AtomicBool> = OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::atomic::AtomicBool::new(larp_core::switch::on("LARP_SDR_STRIPES")))
+}
+
+/// Whether SDR stripe repair is requested for this session.
+pub fn repair_requested() -> bool {
+    stripe_setting().load(Ordering::Relaxed)
+}
+
+/// Set the SDR filter from the live display menu.
+pub fn ask_repair(on: bool) {
+    stripe_setting().store(on, Ordering::Relaxed);
+}
+
+fn display_flags(hdr: bool, blend: bool, repair: bool) -> u32 {
+    match (hdr, blend, repair) {
+        (true, true, _) => 2,
+        (true, false, _) => 1,
+        (false, false, true) => 4,
+        _ => 0,
+    }
+}
+
+/// Both presenters may bypass the base-plane shader only if no filter is active.
+pub(crate) fn filter_active() -> bool {
+    exposure_ev().abs() > 1e-4 || (repair_requested() && !crate::hdr::hdr_active())
 }
 
 /// Status string for the F10 settings menu.
@@ -375,13 +414,7 @@ pub(crate) fn record(
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
+        let flags = display_flags(hdr, blend, repair_requested());
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
@@ -417,6 +450,17 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stripe_repair_is_opt_in_and_only_touches_the_base_sdr_plane() {
+        assert_eq!(display_flags(false, false, false), 0);
+        assert_eq!(display_flags(false, false, true), 4);
+        for repair in [false, true] {
+            assert_eq!(display_flags(false, true, repair), 0);
+            assert_eq!(display_flags(true, true, repair), 2);
+            assert_eq!(display_flags(true, false, repair), 1);
+        }
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {

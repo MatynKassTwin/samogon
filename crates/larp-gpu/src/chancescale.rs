@@ -7,6 +7,8 @@
 //! * HIGH, the quality option (`LARP_CHANCESCALE_QUALITY=high`): `shaders/chancescale/chancescale_ratio.hlsl`, three
 //!   compute passes (7x7 patch, see its README), the model a CHSC file ([`Model`], `tools/chancescale/export_model.py`,
 //!   default name `chancescale.csm`). About 1.5 ms there.
+//! * An explicit FAST render scale of 0.9 selects a built-in Catmull-Rom pass instead of loading either model.
+//!   This keeps the same dispatch and frame-generation inputs at ratios too small for the trained filters.
 //!
 //! The model's file: where it is looked for ([`locate`]), and its reading ([`parse`], [`parse_fast`], [`load`]), which
 //! trusts nothing in the file: the header is checked against what the shader can index before any count is used to
@@ -102,15 +104,16 @@ pub struct FastModel {
     pub verified: bool,
 }
 
-/// What was read from a model file.
+/// The selected pass. File parsing only returns Fast or High.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Loaded {
     Fast(FastModel),
     High(Model),
+    Cubic,
 }
 
 /// What the constants need of a model of either kind.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Shape {
     angles: u32,
     strengths: u32,
@@ -157,6 +160,7 @@ impl Loaded {
         match self {
             Loaded::Fast(m) => m.shape(),
             Loaded::High(m) => m.shape(),
+            Loaded::Cubic => Shape::default(), // Only out_size and in_size are read.
         }
     }
 
@@ -164,12 +168,13 @@ impl Loaded {
         match self {
             Loaded::Fast(m) => m.verified,
             Loaded::High(m) => m.verified,
+            Loaded::Cubic => false,
         }
     }
 
     fn filters_len(&self) -> usize {
         match self {
-            Loaded::Fast(_) => 0,
+            Loaded::Fast(_) | Loaded::Cubic => 0,
             Loaded::High(m) => m.filters.len(),
         }
     }
@@ -178,6 +183,7 @@ impl Loaded {
         match self {
             Loaded::Fast(m) => m.lut.len(),
             Loaded::High(m) => m.lut.len(),
+            Loaded::Cubic => 0,
         }
     }
 }
@@ -476,12 +482,23 @@ pub fn load(path: &Path) -> Result<Loaded, ModelError> {
     parse_any(&read_capped(file, MAX_FILE)?)
 }
 
-/// The model of this run and where it came from, or why there is none; read once.
+/// The pass for this run and its file (empty for the built-in pass), or why there is none.
 static MODEL: OnceLock<Result<(Loaded, PathBuf), String>> = OnceLock::new();
 
+const CUBIC_SCALE: f64 = 0.9;
+
+// An explicit environment value fixes the scale for the run, including across F10 resets.
+// Check the original decimal before rounding to the f32 stored by dlss::ask_scale.
+fn cubic_requested(scale: Option<&str>, high: bool) -> bool {
+    !high && scale.and_then(|s| s.trim().parse::<f64>().ok()) == Some(CUBIC_SCALE)
+}
+
 fn read_model() -> Result<(Loaded, PathBuf), String> {
-    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
     let high = quality_high(std::env::var("LARP_CHANCESCALE_QUALITY").ok().as_deref());
+    if desktop_cubic() || cubic_requested(std::env::var("LARP_UPSCALER_SCALE").ok().as_deref(), high) {
+        return Ok((Loaded::Cubic, PathBuf::new()));
+    }
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
     let candidates = locate(std::env::var("LARP_CHANCESCALE_PATH").ok().as_deref(), exe_dir.as_deref(), high)?;
     let mut tried = Vec::new();
     for path in &candidates {
@@ -544,6 +561,17 @@ const HIGH_PASSES: [Pass; 4] = [
 /// FAST: the one pass, then the same plain stretch (its `Params` and registers are the fast shader's, so one root
 /// signature serves both).
 const FAST_PASSES: [Pass; 2] = [(FAST_SOURCE, windows::core::s!("CSFR")), (SOURCE, windows::core::s!("CSBlit"))];
+// Only desktop FAST pays for the 3200 extra bytes of shared memory per group.
+// Warmup and the first real frame must agree on this shader before we know the view formats.
+const FAST_HDR_SOURCE: &str = concat!(
+    "#define SAMOGON_HDR_FAST 1\n",
+    include_str!("../../../shaders/chancescale/chancescale_fast_ratio.hlsl")
+);
+const FAST_HDR_PASSES: [Pass; 2] = [(FAST_HDR_SOURCE, windows::core::s!("CSFR")), (SOURCE, windows::core::s!("CSBlit"))];
+const CUBIC_PASSES: [Pass; 2] = [
+    (include_str!("chancescale_cubic.hlsl"), windows::core::s!("CSCubic")),
+    (SOURCE, windows::core::s!("CSBlit")),
+];
 /// `numthreads` of all the entries.
 const GROUP: u32 = 16;
 
@@ -569,6 +597,42 @@ fn ratio_in_range(ratio: f64, margin: f64) -> bool {
 
 /// Why a render scale (a part of the output's size, as [`crate::dlss::ask_scale`] says) is not one ChanceScale runs at.
 pub(crate) fn scale_refused(scale: f64) -> Option<String> {
+    if desktop_cubic() && matches!(MODEL.get(), Some(Ok((Loaded::Cubic, _)))) {
+        return cubic_range(scale);
+    }
+    scale_refused_for(scale, matches!(MODEL.get(), Some(Ok((Loaded::Cubic, _)))))
+}
+
+fn desktop_cubic() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("SAMOGON_MENU").is_some()
+        && std::env::var("SAMOGON_CUBIC").as_deref() == Ok("1"))
+}
+
+fn cubic_range(scale: f64) -> Option<String> {
+    (!(1.0 / 3.0..=1.0).contains(&scale)).then(|| format!("unsupported cubic render scale {scale}"))
+}
+
+#[test]
+fn desktop_cubic_allows_the_whole_menu_range_but_no_supersampling() {
+    for v in [1.0 / 3.0, 0.5, 0.58, 2.0 / 3.0, 0.77, 0.8, 0.9, 1.0] {
+        assert!(cubic_range(v).is_none());
+    }
+    for v in [0.0, -0.5, 0.3, 1.01, f64::NAN] {
+        assert!(cubic_range(v).is_some());
+    }
+}
+
+fn scale_refused_for(scale: f64, cubic: bool) -> Option<String> {
+    if cubic {
+        return (scale as f32 != CUBIC_SCALE as f32)
+            .then(|| format!("render scale {scale:.3} does not match the fixed cubic scale {CUBIC_SCALE}"));
+    }
+    // At 80% dlss::ask_scale stores 0.80000001192. Accept that exact f32 endpoint
+    // without extending the model range to any other f32 or changing the dispatch margin.
+    if scale == f64::from((1.0 / MIN_RATIO) as f32) {
+        return None;
+    }
     let ratio = 1.0 / scale;
     (!ratio_in_range(ratio, 0.0))
         .then(|| format!("render scale {scale:.3} is a ratio of {ratio:.2}, outside {MIN_RATIO} to {MAX_RATIO}"))
@@ -624,6 +688,19 @@ fn input_mode_choice(env: Option<&str>, read: DXGI_FORMAT, hdr: bool) -> (u32, &
     match input_mode_for(env) {
         Some(mode) => (mode, "LARP_CHANCESCALE_INPUT"),
         None => input_mode_by_format(read, hdr),
+    }
+}
+
+fn desktop_fast() -> bool {
+    static DESKTOP: OnceLock<bool> = OnceLock::new();
+    *DESKTOP.get_or_init(|| std::env::var_os("SAMOGON_MENU").is_some())
+}
+
+fn fast_hdr_mode(mode: u32, hdr: bool, read: DXGI_FORMAT, write: DXGI_FORMAT) -> u32 {
+    if mode == 1 && hdr && read == DXGI_FORMAT_R16G16B16A16_FLOAT && write == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        2
+    } else {
+        mode
     }
 }
 
@@ -711,6 +788,8 @@ pub fn prepare() -> Result<String, String> {
     let (m, path) = MODEL.get_or_init(read_model).as_ref().map_err(Clone::clone)?;
     let hash = if m.verified() { "BLAKE3 verified" } else { "no hash in the file" };
     Ok(match m {
+        Loaded::Cubic if desktop_cubic() => "ChanceScale cubic (Catmull-Rom, no model), desktop selection".to_owned(),
+        Loaded::Cubic => "ChanceScale cubic (Catmull-Rom, no model), explicit 0.9 render scale".to_owned(),
         Loaded::Fast(m) => format!(
             "ChanceScale FAST (1 pass): {} ({}x{}x{} buckets, {} table words, {} pattern table floats, trained at ratios {} to {}, {hash}); runs at ratios {MIN_RATIO} to {MAX_RATIO}",
             path.display(),
@@ -806,7 +885,7 @@ struct Work {
 }
 
 struct Gpu {
-    shared: Shared,
+    shared: Arc<Shared>,
     tables: Tables,
     work: Mutex<Option<Arc<Work>>>,
 }
@@ -930,14 +1009,36 @@ impl Shared {
     }
 }
 
+// Production has one model and device for the process. Cache exactly the
+// immutable pipeline setup, leaving table buffers and uploads on first use.
+// The WARP tests still build their own Shared on their own devices.
+fn pipelines(device: &ID3D12Device, model: &Loaded) -> Result<Arc<Shared>, String> {
+    static PIPELINES: OnceLock<Result<Arc<Shared>, String>> = OnceLock::new();
+    PIPELINES.get_or_init(|| {
+        let passes: &[Pass] = match model {
+            Loaded::Fast(_) if desktop_fast() => &FAST_HDR_PASSES,
+            Loaded::Fast(_) => &FAST_PASSES,
+            Loaded::High(_) => &HIGH_PASSES,
+            Loaded::Cubic => &CUBIC_PASSES,
+        };
+        Shared::new(device, passes).map(Arc::new)
+    }).clone()
+}
+
+pub(crate) fn warm_pipelines(device: &ID3D12Device) -> Result<(), String> {
+    let Some(Ok((model, _))) = MODEL.get() else { return Err("model not prepared".into()) };
+    pipelines(device, model).map(drop)
+}
+
 impl Gpu {
     fn new(device: &ID3D12Device, model: &Loaded) -> Result<Gpu, String> {
-        let shared = Shared::new(device, if matches!(model, Loaded::Fast(_)) { &FAST_PASSES } else { &HIGH_PASSES })?;
+        let shared = pipelines(device, model)?;
         let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let none = D3D12_RESOURCE_FLAG_NONE;
         let (filters, tab) = match model {
             Loaded::High(m) => (Some(buffer(m.filters.len() as u64 * 4, copy_dest, none, "the filters")?), None),
             Loaded::Fast(_) => (None, Some(buffer(TAB_BYTES, copy_dest, none, "the filter table")?)),
+            Loaded::Cubic => (None, None),
         };
         let lut = match model.lut_len() {
             0 => None,
@@ -992,11 +1093,12 @@ impl Gpu {
                 words.resize(TAB_WORDS, 0);
                 words
             }
-            Loaded::High(_) => Vec::new(),
+            Loaded::High(_) | Loaded::Cubic => Vec::new(),
         };
         let (filter_floats, lut_floats): (&[f32], &[f32]) = match model {
             Loaded::High(m) => (&m.filters, &m.lut),
             Loaded::Fast(m) => (&[], &m.lut),
+            Loaded::Cubic => (&[], &[]),
         };
         let shader_read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let constant_read = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
@@ -1070,9 +1172,10 @@ fn gpu(device: &ID3D12Device, model: &Loaded) -> Result<&'static Gpu, String> {
     GPU.get_or_init(|| Gpu::new(device, model).inspect_err(|why| give_up(why.clone()))).as_ref().map_err(Clone::clone)
 }
 
-/// Passes recorded since the last report; the sizes and format of the last (for the log line at a change).
+/// Passes recorded since the last report.
 static PASSES: AtomicU64 = AtomicU64::new(0);
-static LAST: Mutex<Option<([u32; 2], [u32; 2], i32)>> = Mutex::new(None);
+/// The first model pass can have the same sizes and format as a stretch while the tables upload.
+static LAST: Mutex<Option<([u32; 2], [u32; 2], i32, bool, u32)>> = Mutex::new(None);
 
 /// A pass recorded nothing: said when the reason is not the last said (the title asks every frame).
 pub(crate) fn failed(why: &str) {
@@ -1265,7 +1368,10 @@ pub(crate) fn record(
     let gpu = gpu(device, model)?;
     // Where the model cannot run (the ratio is out of its range, or its tables are not on the card yet) the output is
     // given a plain stretch of the input, not left with what an earlier frame put there.
-    let stretch = if !ratio_fits(ratios) {
+    let cubic = matches!(model, Loaded::Cubic);
+    let stretch = if cubic {
+        None // No trained filter, dimension constraints or tables to upload.
+    } else if !ratio_fits(ratios) {
         Some(format!(
             "ratio {:.3} x {:.3} (render {}x{} to {}x{}) is outside {MIN_RATIO} to {MAX_RATIO}",
             ratios[0], ratios[1], render[0], render[1], upscale[0], upscale[1]
@@ -1283,22 +1389,37 @@ pub(crate) fn record(
     if let Some(why) = &stretch {
         stretched(why);
     }
-    let mode = if stretch.is_some() { 0 } else { input_mode(crate::mvfg::read_format(cdesc.Format), hdr) };
+    let mode = if cubic || stretch.is_some() {
+        0
+    } else {
+        let read = crate::mvfg::read_format(cdesc.Format);
+        let mode = input_mode(read, hdr);
+        if matches!(model, Loaded::Fast(_)) && desktop_fast() { fast_hdr_mode(mode, hdr, read, write) } else { mode }
+    };
 
-    let first = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((render, upscale, odesc.Format.0));
-    if first != Some((render, upscale, odesc.Format.0)) {
+    let signature = (render, upscale, odesc.Format.0, stretch.is_some(), mode);
+    if LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(signature) != Some(signature) {
         tracing::info!(
             render = format_args!("{}x{}", render[0], render[1]),
             output = format_args!("{}x{}", upscale[0], upscale[1]),
             ratio = format_args!("{:.3} x {:.3}", ratios[0], ratios[1]),
             input_format = cdesc.Format.0,
             output_format = odesc.Format.0,
-            input_mode = if mode == 1 { "linear" } else { "display-referred" },
+            input_mode = match mode {
+                2 => "linear HDR (highlights preserved)",
+                1 => "linear",
+                _ if cubic || stretch.is_some() => "source",
+                _ => "display-referred",
+            },
             stretch_only = stretch.is_some(),
-            path = if matches!(model, Loaded::Fast(_)) { "fast (one pass)" } else { "high (three passes)" },
+            path = match model {
+                Loaded::Cubic => "cubic (Catmull-Rom, no model)",
+                Loaded::Fast(_) => "fast (one pass)",
+                Loaded::High(_) => "high (three passes)",
+            },
             "ChanceScale: pass recorded for these sizes"
         );
-        if hdr {
+        if hdr && !cubic && stretch.is_none() && mode != 2 {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::warn!(
@@ -1799,7 +1920,7 @@ mod tests {
     /// The compiler the pass uses at run time (`crate::host::compile`, `D3DCompile`), on the shader as embedded.
     #[test]
     fn the_shader_compiles_for_all_entries_at_cs_5_1() {
-        for (source, entry) in HIGH_PASSES.into_iter().chain(FAST_PASSES) {
+        for (source, entry) in HIGH_PASSES.into_iter().chain(FAST_PASSES).chain(FAST_HDR_PASSES).chain(CUBIC_PASSES) {
             let code = crate::host::compile(source, entry, windows::core::s!("cs_5_1"));
             let name = unsafe { entry.to_string() }.unwrap();
             let code = code.unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1818,7 +1939,7 @@ mod tests {
             return;
         }
         let device = device.unwrap();
-        for passes in [&HIGH_PASSES[..], &FAST_PASSES[..]] {
+        for passes in [&HIGH_PASSES[..], &FAST_PASSES[..], &FAST_HDR_PASSES[..], &CUBIC_PASSES[..]] {
             let shared = Shared::new(&device, passes).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(shared.pipelines.len(), passes.len());
             assert_eq!(shared.blit, passes.len() - 1);
@@ -1836,6 +1957,29 @@ mod tests {
         let plain = parse(&bytes(1, [1, 3, 3], false)).unwrap();
         assert_eq!(params(&plain.shape(), [848, 480], [1280, 720], 1).use_lut, 0);
         assert_eq!(params(&plain.shape(), [848, 480], [1280, 720], 1).in_mode, 1);
+    }
+
+    #[test]
+    fn model_accepts_the_exact_f32_endpoint_only() {
+        let edge = 0.8_f32;
+        assert!(scale_refused_for(f64::from(edge), false).is_none());
+        assert!(ratio_fits(ratios([1536, 864], [1920, 1080])));
+        for scale in [edge.next_up(), 0.8001, 0.9, 1.0] {
+            assert!(scale_refused_for(f64::from(scale), false).is_some());
+        }
+    }
+
+    #[test]
+    fn cubic_is_only_for_an_explicit_fast_ninety_percent() {
+        assert!(cubic_requested(Some("0.90"), false));
+        assert!(!cubic_requested(Some("0.9"), true));
+        for text in [None, Some("0.8"), Some("0.8001"), Some("0.90001"), Some("native"), Some("1")] {
+            assert!(!cubic_requested(text, false));
+        }
+        assert!(scale_refused_for(f64::from(0.9_f32), true).is_none());
+        assert!(scale_refused_for(1.0, true).is_some());
+        assert!(!ratio_fits(ratios([1728, 976], [1920, 1080])));
+        assert_eq!((Loaded::Cubic.filters_len(), Loaded::Cubic.lut_len()), (0, 0));
     }
 
     #[test]
@@ -1865,6 +2009,17 @@ mod tests {
         assert!(ratio_in_range(MIN_RATIO - RATIO_MARGIN, RATIO_MARGIN) && !ratio_in_range(MIN_RATIO - RATIO_MARGIN - 0.01, RATIO_MARGIN));
         assert!(ratio_in_range(MAX_RATIO + RATIO_MARGIN, RATIO_MARGIN) && !ratio_in_range(MAX_RATIO + RATIO_MARGIN + 0.01, RATIO_MARGIN));
         assert!(!ratio_in_range(MIN_RATIO - 0.01, 0.0) && ratio_in_range(MIN_RATIO, 0.0));
+    }
+
+    #[test]
+    fn fast_hdr_preserves_only_linear_hdr_with_half_float_views() {
+        let f = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let u = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert_eq!(fast_hdr_mode(1, true, f, f), 2);
+        assert_eq!(fast_hdr_mode(0, true, f, f), 0);
+        assert_eq!(fast_hdr_mode(1, false, f, f), 1);
+        assert_eq!(fast_hdr_mode(1, true, u, f), 1);
+        assert_eq!(fast_hdr_mode(1, true, f, u), 1);
     }
 
     #[test]
@@ -2086,7 +2241,7 @@ mod gpu_tests {
             }
         });
         Gpu {
-            shared,
+            shared: Arc::new(shared),
             tables: Tables { filters: None, tab: Some(tab), lut, upload: Mutex::new(Staging { state: Upload::Done, sent: None }) },
             work: Mutex::new(None),
         }

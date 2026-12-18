@@ -1,0 +1,290 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace Samogon {
+internal sealed class Session {
+    internal readonly string Root, Engine, Logs, Copies, Config;
+    internal string Data {get {return Path.Combine(Root,"data",TitleId().ToString("X8",CultureInfo.InvariantCulture));}}
+    internal string Game = "";
+    internal bool Reserve, Detailed, Stripes;
+    internal readonly Tuning Tune=new Tuning();
+    internal int[] Pick = new int[8];
+    internal static readonly string[] Names = {"Баланс", "Качество", "Лёгкий"};
+    internal static readonly string[] Sizes = {"960 × 544", "1120 × 624", "1280 × 720", "1472 × 832", "1536 × 864", "1728 × 976"};
+    internal static readonly string[] Scale = {"0.5","0.58","quality","0.77","0.8","0.9"};
+    internal static readonly string[] Height = {"544","624","720","832","864","976"};
+    internal static readonly string[] Labels = {"Масштаб рендера", "Генерация кадров", "Освещение", "Размытие в движении",
+        "Текстуры", "Бюджет подгрузки", "Целевой базовый FPS", "Панель по F9"};
+    internal static readonly string[][] Options = {
+        new [] {"50%  ·  960 × 544","58%  ·  1120 × 624","67%  ·  1280 × 720","77%  ·  1472 × 832","80%  ·  1536 × 864","90%  ·  1728 × 976  ·  Кубический"},
+        new [] {"Без генерации","ChanceFrame 2×","ChanceFrame 3×","MVFG 2×","MVFG 3×"},
+        new [] {"Простой свет","Динамический свет","Без замен шейдеров"},
+        new [] {"Выключено","Лёгкое  ·  25%","Из настроек игры"},
+        new [] {"Полная детализация","На уровень ниже","На два уровня ниже"},
+        new [] {"Авто / настройки игры","1800 МБ","2200 МБ","1400 МБ","1600 МБ","2000 МБ","2400 МБ"},
+        // Append, never reorder. Old ini files store these three indices.
+        new [] {"30 FPS","40 FPS","60 FPS","15 FPS","18 FPS","20 FPS","24 FPS","25 FPS"},
+        new [] {"Выключена","Компактная","Подробная"}
+    };
+    // These are targets. Frame generation is evaluated independently in the log.
+    internal static readonly int[][] Presets = {
+        new [] {2,1,0,0,1,0,0,1}, new [] {4,2,0,0,1,0,0,1}, new [] {1,1,0,0,2,4,0,1}
+    };
+    internal void Preset(int i) { Pick = (int[])Presets[i].Clone(); Reserve = i == 2; Detailed=false; }
+    internal int Matching { get {return Array.FindIndex(Presets, x=>x.SequenceEqual(Pick));} }
+    internal static string ReadResource(string name) {
+        using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream(name)) {
+            if(stream==null) return "";
+            using(var sr=new StreamReader(stream,Encoding.UTF8)) return sr.ReadToEnd();
+        }
+    }
+    internal Session(string folder) {
+        Root=Path.GetFullPath(folder);
+        Engine=Path.Combine(Root,@"bin\perf720\aura.exe");
+        Logs=Path.Combine(Root,"logs");
+        Copies=Path.Combine(Root,"save-backups");
+        Config=Path.Combine(Root,"samogon-user.ini");
+        Preset(0);
+    }
+    static readonly Encoding StrictUtf8=new UTF8Encoding(false,true);
+    uint TitleId() {
+        // Keep access to the original package's profile before an EXE is chosen.
+        if(string.IsNullOrWhiteSpace(Game))return 0x7952987A;
+        try {
+            string path=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(Game)),"MicrosoftGame.config");
+            if(!File.Exists(path))return 0;
+            return ParseTitleId(StrictUtf8.GetString(File.ReadAllBytes(path)));
+        } catch(IOException) {} catch(UnauthorizedAccessException) {} catch(ArgumentException) {} catch(NotSupportedException) {}
+        return 0;
+    }
+    // Match larp-hle runtime::elements. Only the first direct Game/TitleId
+    // counts. Read the text up to '<', without expanding XML entities or DTDs.
+    static uint ParseTitleId(string text) {
+        var path=new List<string>();
+        int pos=0;
+        while((pos=text.IndexOf('<',pos))>=0) {
+            int start=pos+1;
+            string end=string.CompareOrdinal(text,pos,"<!--",0,4)==0?"-->":
+                string.CompareOrdinal(text,pos,"<![CDATA[",0,9)==0?"]]>":">";
+            int stop=text.IndexOf(end,start,StringComparison.Ordinal);
+            if(stop<0)break;
+            pos=stop+end.Length;
+            string tag=text.Substring(start,stop-start);
+            if(tag.Length==0 || tag[0]=='!' || tag[0]=='?')continue;
+            if(tag[0]=='/') {
+                int at=path.LastIndexOf(tag.Substring(1).Trim());
+                if(at>=0)path.RemoveRange(at,path.Count-at);
+                continue;
+            }
+            string name=tag.TrimEnd('/').Split((char[])null,StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+            if(path.Count==1 && path[0]=="Game" && name=="TitleId") {
+                int next=text.IndexOf('<',pos);
+                string value=text.Substring(pos,(next<0?text.Length:next)-pos).Trim();
+                if(value.StartsWith("+",StringComparison.Ordinal))value=value.Substring(1);
+                uint id;
+                return value.IndexOf('\0')<0 && uint.TryParse(value,NumberStyles.AllowHexSpecifier,CultureInfo.InvariantCulture,out id)?id:0;
+            }
+            if(tag[tag.Length-1]!='/')path.Add(name);
+        }
+        return 0;
+    }
+    static string[] LegacyLines(string file) {
+        try {return File.ReadAllLines(file,StrictUtf8);}
+        catch(DecoderFallbackException) {return File.ReadAllLines(file,Encoding.Default);}
+    }
+    internal void Load() {
+        try {
+            string old=Path.Combine(Root,"game-dir.txt");
+            if (File.Exists(old)) {
+                var lines=LegacyLines(old);
+                if(lines.Length>1) Game=lines[1].Trim().Trim('"');
+                else if (lines.Length==1) {
+                    string script=Path.Combine(Root,@"bin\launch-aura.ps1");
+                    if(File.Exists(script)) {
+                        var m=Regex.Match(string.Join("\n",LegacyLines(script)),@"\$title\s*=\s*Join-Path\s+\$gameDir\s+'([^']+\.exe)'");
+                        if(m.Success)Game=Path.Combine(lines[0].Trim().Trim('"'),Path.GetFileName(m.Groups[1].Value));
+                    }
+                }
+            }
+        } catch(IOException) {} catch(UnauthorizedAccessException) {} catch(ArgumentException) {}
+        if(!File.Exists(Config))return;
+        foreach(string l in File.ReadAllLines(Config,Encoding.UTF8)) {
+            int p=l.IndexOf('=');
+            if(p<0)continue;
+            string key=l.Substring(0,p),v=l.Substring(p+1);
+            // A temporarily missing drive must not silently switch the user's
+            // explicit selection back to a different game-dir.txt executable.
+            // Problem() still validates the PE before allowing a launch.
+            if(key=="game" && ExeName(v)) Game=v;
+            if(key=="reserve")Reserve=v=="1";
+            if(key=="details")Detailed=v=="1";
+            if(key=="stripes")Stripes=v=="1";
+            Tune.Read(key,v);
+            if(key=="profile_v1") {
+                string[] vals=v.Split(',');
+                int[] candidate=new int[Options.Length];
+                if(vals.Length!=candidate.Length)continue;
+                bool ok=true;
+                for(int i=0;i<vals.Length;i++) {
+                    int n;
+                    if(!int.TryParse(vals[i],out n) || n<0 || n>=Options[i].Length){ok=false;break;}
+                    candidate[i]=n;
+                }
+                if(ok)Pick=candidate;
+            }
+        }
+    }
+    internal void Save() {
+        string tmp=Config+"."+Guid.NewGuid().ToString("N")+".tmp";
+        File.WriteAllLines(tmp,new[]{"profile_v1="+string.Join(",",Pick),"reserve="+(Reserve?"1":"0"),
+            "details="+(Detailed?"1":"0"),"stripes="+(Stripes?"1":"0"),"game="+Game}.Concat(Tune.Lines()),Encoding.UTF8);
+        if(File.Exists(Config)) File.Replace(tmp,Config,null); else File.Move(tmp,Config);
+    }
+    static bool ExeName(string file) {
+        return !string.IsNullOrEmpty(file) && file.IndexOfAny(new[]{'"','\r','\n','\0'})<0
+            && file.EndsWith(".exe",StringComparison.OrdinalIgnoreCase);
+    }
+    internal static bool ValidExe(string file) {
+        try {
+            if(!ExeName(file)||!File.Exists(file))return false;
+            using(var r=new BinaryReader(File.Open(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite))) {
+                if(r.ReadUInt16()!=0x5a4d)return false;
+                r.BaseStream.Position=60;uint pos=r.ReadUInt32();
+                if(pos<64||pos+26L>r.BaseStream.Length)return false;
+                r.BaseStream.Position=pos;
+                if(r.ReadUInt32()!=0x4550||r.ReadUInt16()!=0x8664)return false;
+                r.BaseStream.Position+=18;
+                return r.ReadUInt16()==0x20b;
+            }
+        }catch{return false;}
+    }
+    internal bool Cubic {get {return Pick[0]==5 || Tune.Pick[Array.FindIndex(Tuning.All,k=>k.Key=="SAMOGON_CUBIC")]==1;}}
+    internal string Problem() {
+        if(!ValidExe(Engine))return "Не найден движок Samogon";
+        if(!Cubic && !File.Exists(Path.Combine(Root,@"bin\chancescale\chancescale_fast.csfr")))return "Нет модели ChanceScale FAST";
+        if(Pick[2]!=2 && !Directory.Exists(Path.Combine(Root,@"bin\shader-replace-softrt")))return "Нет папки шейдеров освещения";
+        if(!ValidExe(Game))return "Выберите файл игры";
+        if(new[]{Engine,Path.Combine(Root,@"bin\aura.exe"),Assembly.GetExecutingAssembly().Location}.Any(f=>string.Equals(Path.GetFullPath(Game),f,StringComparison.OrdinalIgnoreCase)))return "Укажите игру, а не лаунчер";
+        return null;
+    }
+    internal string Log {get {return Path.Combine(Logs,"play.log");}}
+    internal string Report {get {return Path.Combine(Logs,"samogon-report.txt");}}
+    internal ProcessStartInfo Plan() {
+        // The command is constant apart from an enumerated budget. Paths only
+        // travel in environment variables, quoted and with delayed expansion off.
+        string budget=Pick[5]==0?"":" --stream-budget "+new[]{"","1800","2200","1400","1600","2000","2400"}[Pick[5]];
+        string command="\"%SAMOGON_AURA%\" run \"%SAMOGON_GAME%\" --execute --console series-s"+budget+
+            " -- -skipToIIS > \"%SAMOGON_PLAYLOG%\" 2>&1";
+        var ps=Hidden(Path.Combine(Environment.SystemDirectory,"cmd.exe"),"/d /v:off /s /c \""+command+"\"");
+        var e=ps.EnvironmentVariables;
+        e["SAMOGON_AURA"]=Engine;e["SAMOGON_GAME"]=Game;e["SAMOGON_PLAYLOG"]=Log;
+        e["LARP_CACHE_DIR"]=Path.Combine(Root,"cache");e["LARP_DATA_DIR"]=Path.Combine(Root,"data");
+        e["LARP_CHANCESCALE_PATH"]=Path.Combine(Root,@"bin\chancescale");
+        e["LARP_UPSCALER"]="chancescale";e["LARP_UPSCALER_SCALE"]=Scale[Pick[0]];
+        e["LARP_RESOLUTION"]="1080p";e["LARP_DISPLAY_MODE"]="borderless";
+        // The game clock only accepts 30, 40 or 60. Apply the lower caps to
+        // real frames in AURA, before any extra presents from the generator.
+        bool paced=!Reserve && Pick[6]>=3;
+        e["LARP_FRAME_RATE"]=Reserve||paced?"30":new[]{"30","40","60"}[Pick[6]];
+        if(paced)e["LARP_PACE_FPS"]=new[]{"15","18","20","24","25"}[Pick[6]-3];
+        e["LARP_FRAME_GENERATION"]=new[]{"off","2x","3x","2x","3x"}[Pick[1]];
+        // Explicit generator also overrides the package's saved XeSS choice.
+        e["LARP_FRAME_GENERATOR"]=(Pick[1]==1||Pick[1]==2)?"chanceframe":"mvfg";
+        e["LARP_TEXTURE_DETAIL"]=Pick[4].ToString();
+        if(Pick[3]!=2)e["LARP_MOTION_BLUR"]=Pick[3]==0?"off":"low";
+        e["LARP_PERF_OVERLAY"]=new[]{"off","mini","medium"}[Pick[7]];
+        if(Detailed)e["LARP_GPU_PROFILE"]="1";
+        if(Stripes)e["LARP_SDR_STRIPES"]="1";
+        if(Pick[4]>0)e["LARP_KEPT_MIPS_MB"]=Pick[4]==2?"64":"128";
+        e["LARP_ALLOW_NO_RT"]="1";
+        if(Pick[2]==2){e["LARP_SHADER_REPLACE"]="0";e["LARP_RDNA1_AMBIENT"]="0";}
+        else {
+            e["LARP_SHADER_REPLACE"]=Path.Combine(Root,@"bin\shader-replace-softrt");
+            e["LARP_SOFT_RT"]="1";e["LARP_SOFT_RT_MISS"]="1";
+            e["LARP_RDNA1_AMBIENT"]=Pick[2]==0?"constant:0.09":"0.85";
+            if(Pick[2]==1){e["LARP_RDNA1_AMBIENT_REFLECT"]="1.0";e["LARP_RDNA1_AMBIENT_SHADE"]="0.85,0.35";}
+        }
+        foreach(var k in new[]{"DS_TRIGGERS","AUDIO_DECODE_THREAD","SSE4A_PATCH","CLZERO_PATCH","CLZERO_PTR_LOOP","MWAITX_PATCH",
+            "KEEP_DRAWN_PIPELINES","KEEP_WORLD_LOAD","WARM_MANIFEST"})e["LARP_"+k]="1";
+        int threads=Math.Max(2,Environment.ProcessorCount);
+        if(Reserve) {
+            e["LARP_PACE_FPS"]="desktop";e["LARP_PRELOAD_THREADS"]=Math.Min(4,Math.Max(1,threads/3)).ToString();e["LARP_DSTORAGE_WORKERS"]=Math.Min(3,Math.Max(1,threads/4)).ToString();
+        } else {
+            // Let AURA use its memory-aware menu/in-game worker counts.
+            // Manual overrides in Tune.Apply take precedence in either profile.
+            e["LARP_DSTORAGE_WORKERS"]=Math.Min(6,Math.Max(2,threads/2)).ToString();
+            e["LARP_FRAME_THREAD_PRIORITY"]="1";e["LARP_WAIT_SPIN_US"]="50";
+        }
+        Tune.Apply(e);
+        return ps;
+    }
+    internal ProcessStartInfo Hidden(string exe,string args) {
+        var p=new ProcessStartInfo(exe,args){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Root};
+        var e=p.EnvironmentVariables;
+        foreach(string k in e.Keys.Cast<string>().ToArray())
+            if(k.StartsWith("LARP_",StringComparison.OrdinalIgnoreCase)||k.StartsWith("SAMOGON_",StringComparison.OrdinalIgnoreCase)
+                ||k.Equals("GH_TOKEN",StringComparison.OrdinalIgnoreCase)||k.Equals("GITHUB_TOKEN",StringComparison.OrdinalIgnoreCase))e.Remove(k);
+        return p;
+    }
+    internal bool IsGameChild(int shellId,int parentId,DateTime shellStart,DateTime childStart,DateTime beforeQuery,string image) {
+        return shellId==parentId && childStart>=shellStart && childStart<=beforeQuery &&
+            string.Equals(image,Engine,StringComparison.OrdinalIgnoreCase);
+    }
+    internal bool Running() {
+        foreach (Process p in Process.GetProcessesByName("aura")) {
+            using(p) {try {
+                if(p.MainModule.FileName.StartsWith(Root+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))return true;
+            }catch {if(!p.HasExited)return true;}}
+        }
+        return false;
+    }
+    static void CheckDir(string src) {
+        if((File.GetAttributes(src)&FileAttributes.ReparsePoint)!=0)throw new IOException("Ссылка в папке профиля. Резервное копирование остановлено.");
+    }
+    // Rust creates storage before the game writes anything. Empty directories
+    // alone are not backup data. Never follow a junction to find a file.
+    internal static bool HasFiles(string dir) {
+        if(!Directory.Exists(dir))return false;
+        CheckDir(dir);
+        return Directory.EnumerateFiles(dir).Any() || Directory.EnumerateDirectories(dir).Any(HasFiles);
+    }
+    static void CopyTree(string src,string dest) {
+        CheckDir(src);Directory.CreateDirectory(dest);
+        foreach (var f in Directory.GetFiles(src)) {
+            CheckDir(f);
+            File.Copy(f,Path.Combine(dest,Path.GetFileName(f)));
+        }
+        foreach(var d in Directory.GetDirectories(src))CopyTree(d,Path.Combine(dest,Path.GetFileName(d)));
+    }
+    internal string Backup() {
+        if(Running())throw new IOException("Сначала закройте игру.");
+        string data=Data;
+        string[] entries={"saves","storage"};
+        if(Directory.Exists(data))CheckDir(data);
+        if(!entries.Any(n=>HasFiles(Path.Combine(data,n))))throw new IOException("Пока нет данных для копирования.");
+        Directory.CreateDirectory(Copies);CheckDir(Copies);
+        string target=Path.Combine(Copies,DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss-fff"));
+        string tmp=target+".partial";
+        if(Directory.Exists(tmp)||Directory.Exists(target))throw new IOException("Такая копия уже есть.");
+        foreach(var name in entries) {
+            string src=Path.Combine(data,name);
+            if(Directory.Exists(src))CopyTree(src,Path.Combine(tmp,name));
+        }
+        Directory.Move(tmp,target);
+        return target;
+    }
+    internal string CacheCount() {
+        string p=Path.Combine(Root,@"cache\pipelines\drawn-pipelines.txt");
+        if(!File.Exists(p))return "Список эффектов появится после игры.";
+        int n=File.ReadLines(p).Where(l=>Regex.IsMatch(l,"^[a-fA-F0-9]{32}$")).Distinct().Count();
+        return String.Format("Ранее использовано объектов рендера — {0:N0}.",n);
+    }
+}
+}

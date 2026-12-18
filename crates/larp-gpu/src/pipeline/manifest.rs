@@ -50,7 +50,7 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+const RUNTIME_ONLY: [&str; 51] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -63,9 +63,49 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    "LARP_GPU_PROFILE",
+    "LARP_PERF_OVERLAY",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    // Display and streaming choices can change which pipelines the title
+    // requests. Each distinct shader set and graphics state still gets
+    // its own key (make::key_of_described). The upscaler and generator
+    // run separate passes outside the title's pipeline catalog.
+    "LARP_DISPLAY_MODE",
+    "LARP_RESOLUTION",
+    "LARP_PACE_FPS",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_MOTION_BLUR",
+    "LARP_SDR_STRIPES",
+    "LARP_FRAME_THREAD_PRIORITY",
+    "LARP_WAIT_SPIN_US",
+    "LARP_FRAME_RATE",
+    "LARP_UPSCALER",
+    "LARP_UPSCALER_SCALE",
+    "LARP_FRAME_GENERATION",
+    "LARP_FRAME_GENERATOR",
+    "LARP_XESS_FG",
+    "LARP_DYN_LOD",
+    "LARP_TEXTURE_DETAIL",
+    "LARP_FG_PACE_MADE",
+    "LARP_LANGUAGE",
+    "LARP_EXPOSURE",
+    "LARP_DS_TRIGGERS",
+    "LARP_MOUSE_SENS",
+    "LARP_ADS_SENS",
+    "LARP_MOUSE_INVERT_Y",
+    "LARP_MOUSE_CAMERA",
+    "LARP_DS_TOUCHPAD",
+    "LARP_DS_LIGHTBAR",
+    "LARP_PROMPTS",
+    "LARP_KEPT_MIPS_MB",
+    "LARP_REFLEX",
+    "LARP_HUD_SCALE",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_HAPTICS",
+    "LARP_AUDIO_DECODE_THREAD",
+    "LARP_MAP_MOUSE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -282,6 +322,10 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
         );
     }
     false
+}
+
+pub(crate) fn needs_flush() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
 }
 
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
@@ -709,6 +753,64 @@ mod tests {
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    #[test]
+    fn switching_launcher_profiles_reuses_the_warm_manifest() {
+        let profile = |vars: &[(&str, &str)]| {
+            let mut p = parts();
+            p.env = blob_env(vars.iter().map(|&(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let first = profile(&[
+            ("LARP_SOFT_RT", "1"),
+            ("LARP_PACE_FPS", "desktop"),
+            ("LARP_DSTORAGE_WORKERS", "3"),
+            ("LARP_MOTION_BLUR", "low"),
+            ("LARP_SDR_STRIPES", "1"),
+            ("LARP_FRAME_THREAD_PRIORITY", "1"),
+            ("LARP_WAIT_SPIN_US", "50"),
+            ("LARP_FRAME_RATE", "30"),
+            ("LARP_UPSCALER", "fsr"),
+            ("LARP_UPSCALER_SCALE", "0.58"),
+            ("LARP_FRAME_GENERATION", "off"),
+            ("LARP_PERF_OVERLAY", "medium"),
+        ]);
+        let second = profile(&[
+            ("LARP_SOFT_RT", "1"),
+            ("LARP_DISPLAY_MODE", "borderless"),
+            ("LARP_RESOLUTION", "1080p"),
+            ("LARP_FRAME_RATE", "60"),
+            ("LARP_UPSCALER", "chancescale"),
+            ("LARP_UPSCALER_SCALE", "0.67"),
+            ("LARP_FRAME_GENERATION", "2x"),
+            ("LARP_FRAME_GENERATOR", "mvfg"),
+            ("LARP_DYN_LOD", "15,19,0.5,0.75"),
+            ("LARP_TEXTURE_DETAIL", "1"),
+            ("LARP_PERF_OVERLAY", "mini"),
+            ("LARP_GPU_PROFILE", "1"),
+        ]);
+        let bytes = encode(&first, vec![(name(1), name(2))]);
+        let entries = decode(&bytes, &second).expect("profile invalidated the manifest");
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        assert_eq!(first, profile(&[("LARP_SOFT_RT", "1"), ("LARP_XESS_FG", "2")]));
+    }
+
+    #[test]
+    fn profile_exceptions_keep_shader_inputs_and_unknown_options_in_the_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "LARP_SOFT_RT",
+            "LARP_SOFT_RT_MISS",
+            "LARP_SHADER_REPLACE",
+            "LARP_UPSCALER_NEW",
+        ] {
+            let mut changed = base.clone();
+            let added = [(OsString::from(key), OsString::from("1"))];
+            changed.env.extend(blob_env(added.into_iter()));
+            assert!(decode(&bytes, &changed.identity()).is_none(), "{key} was ignored");
         }
     }
 

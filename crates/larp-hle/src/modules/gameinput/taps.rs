@@ -16,13 +16,22 @@ fn bits(p: PadState) -> u16 {
 }
 
 impl Taps {
-    pub(super) fn poll(&mut self, mut keys: PadState, active: bool, now: u64) -> PadState {
-        if !active {
+    pub(super) fn poll(&mut self, keys: PadState, active: bool, now: u64) -> PadState {
+        self.poll_mask(keys, if active { u16::MAX } else { 0 }, now)
+    }
+
+    pub(super) fn poll_confirm(&mut self, keys: PadState, now: u64) -> PadState {
+        self.poll_mask(keys, super::A as u16, now)
+    }
+
+    fn poll_mask(&mut self, mut keys: PadState, mask: u16, now: u64) -> PadState {
+        if mask == 0 {
             self.previous = 0;
             self.pending = 0;
             return keys;
         }
-        let down = bits(keys);
+        self.pending &= mask;
+        let down = bits(keys) & mask;
         let rising = down & !std::mem::replace(&mut self.previous, down);
         self.pending |= rising;
         let mut check = self.pending;
@@ -65,6 +74,23 @@ mod tests {
         assert_eq!(read, held);
         slots[0].read(read);
         assert_eq!(slots[0].poll(neutral, true, 40_000), neutral);
+    }
+
+    #[test]
+    fn free_cursor_only_latches_confirm_for_the_next_read() {
+        let mut t = Taps::default();
+        let rest = PadState::default();
+        let held = PadState { buttons: A | super::super::X, right_trigger: 1., ..rest };
+        let yes = PadState { buttons: A, ..rest };
+        assert_eq!(t.poll_confirm(held, 100), held);
+        assert_eq!(t.poll_confirm(rest, 8_100), yes);
+        t.read(yes);
+        assert_eq!(t.poll_confirm(rest, 16_100), rest);
+        t.poll_confirm(held, 24_100);
+        assert_eq!(t.poll_confirm(rest, 124_100), rest);
+        t.poll_confirm(held, 132_100);
+        t.poll(rest, false, 140_100);
+        assert_eq!(t.poll_confirm(rest, 148_100), rest);
     }
 
     #[test]

@@ -1,0 +1,425 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Linq;
+using System.Management;
+using System.Diagnostics;
+using System.Threading;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Interop;
+using System.Windows.Threading;
+using Microsoft.Win32;
+[assembly: System.Reflection.AssemblyTitle("Samogon Launcher")]
+[assembly: System.Reflection.AssemblyProduct("Samogon")]
+[assembly: System.Reflection.AssemblyVersion("0.5.0.0")]
+
+namespace Samogon {
+internal sealed class App {
+    Window w;
+    Session s;
+    bool updating, preview, running;
+    readonly Button[] nav=new Button[5], profiles=new Button[3], tabs=new Button[3];
+    readonly ComboBox[] fields=new ComboBox[8];
+    readonly string[] pages={"Home","Graphics","Advanced","Data","Guide"}, labels={"Запуск","Графика","Параметры","Данные","Справка"};
+    int category;
+    Process proc;
+    readonly DispatcherTimer timer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(1.5)};
+    LiveProgress live;
+    readonly Stopwatch elapsed=new Stopwatch();
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h,int id,ref int value,int size);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool PostMessage(IntPtr h,uint msg,IntPtr wp,IntPtr lp);
+    [STAThread] public static int Main(string[] args) {
+        bool test=args.Length==2&&args[0]=="--preview";
+        try {
+            var application=new Application();
+            // This process only hosts the static launcher. The game has its own process.
+            RenderOptions.ProcessRenderMode=RenderMode.SoftwareOnly;
+            using (var mutex = new Mutex(false,@"Local\Samogon.Desktop.v1")) {
+                bool acquired=test;
+                try {if(!test)acquired=mutex.WaitOne(0);}catch(AbandonedMutexException){acquired=true;}
+                if(!acquired) {
+                    MessageBox.Show("Лаунчер уже открыт. Переключитесь на окно Samogon Launcher.","Samogon");return 0;
+                }
+                var a=new App();
+                a.Init(test);
+                if(test){a.Preview(args[1]);return 0;}
+                application.DispatcherUnhandledException+=(o,e)=>{e.Handled=true;a.Error(e.Exception);};
+                try {application.Run(a.w);GC.KeepAlive(a);}finally {mutex.ReleaseMutex();}
+            }
+            return 0;
+        }catch(Exception e){
+            if(test)File.WriteAllText(Path.Combine(args[1],"error.txt"),e.ToString());
+            else MessageBox.Show(e.GetBaseException().Message,"Samogon Launcher");
+            return 1;
+        }
+    }
+    T Find<T>(string name) where T:class {return (T)w.FindName(name);}
+    TextBlock T(string name){return Find<TextBlock>(name);}
+    Button B(string name){return Find<Button>(name);}
+    CheckBox C(string name){return Find<CheckBox>(name);}
+    static Brush Color(string code) {return (Brush)new BrushConverter().ConvertFromString(code);}
+    void Error(Exception e) {MessageBox.Show(w,e.GetBaseException().Message,"Samogon Launcher",MessageBoxButton.OK,MessageBoxImage.Warning);}
+    void ActionFor(string button,Action a){B(button).Click+=(o,e)=>{try {a();}catch(Exception x){Error(x);}};}
+    static string Read(string name){return Session.ReadResource(name+".xaml");}
+    void Init(bool test) {
+        preview=test; updating=true;
+        string folder=AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+        string local=Session.ReadResource("Package").Trim();
+        if(!File.Exists(Path.Combine(folder,@"bin\perf720\aura.exe")) && Directory.Exists(local))folder=local;
+        s=new Session(folder);s.Load();
+        w=(Window)XamlReader.Parse(Read("Shell").Replace("THEME_RESOURCES",Read("Theme")));
+        var icon=(DrawingImage)XamlReader.Parse(Read("Still"));icon.Freeze();
+        w.Icon=icon;Find<Image>("Logo").Source=icon;
+        w.SourceInitialized+=delegate {
+            if(SystemParameters.HighContrast)return;
+            try{
+                var hwnd=new WindowInteropHelper(w).Handle;
+                int dark=1,caption=0x161210,text=0xF9F7F6; // COLORREF: 0x00BBGGRR
+                DwmSetWindowAttribute(hwnd,20,ref dark,4);
+                DwmSetWindowAttribute(hwnd,35,ref caption,4);
+                DwmSetWindowAttribute(hwnd,36,ref text,4);
+            }catch(DllNotFoundException){}catch(EntryPointNotFoundException){}
+        };
+        w.StateChanged+=delegate{if(running && !preview && w.WindowState!=WindowState.Minimized)Poll();};
+        var area=SystemParameters.WorkArea;
+        w.Width=Math.Min(w.Width,area.Width-12);w.Height=Math.Min(w.Height,area.Height-12);
+        var art=(DrawingImage)XamlReader.Parse(Read("Horizon"));art.Freeze();
+        var bg=new ImageBrush(art){Stretch=Stretch.UniformToFill,AlignmentX=AlignmentX.Right};
+        bg.Freeze();Find<Border>("Hero").Background=bg;
+        Find<ContentControl>("Guide").Content=XamlReader.Parse(Read("Help"));
+        string[] glyphs={"\uE768","\uE7F4","\uE713","\uE8B7","\uE897"};
+        for(int i=0;i<pages.Length;i++) {
+            int idx=i;
+            var row=new StackPanel {Orientation=Orientation.Horizontal};
+            row.Children.Add(new TextBlock{Text=glyphs[i],FontFamily=new FontFamily("Segoe MDL2 Assets"),FontSize=17,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,13,0)});
+            row.Children.Add(new TextBlock {Text=labels[i],FontSize=15,FontWeight=FontWeights.SemiBold});
+            nav[i]=new Button {Style=(Style)w.FindResource("NavButton"),Content=row,Height=46,Margin=new Thickness(0,0,0,5)};
+            nav[i].Click+=delegate{Show(idx);};Find<StackPanel>("Menu").Children.Add(nav[i]);
+        }
+        string[] desc={"720p   ·   ChanceFrame 2×","864p   ·   ChanceFrame 3×","624p   ·   ChanceFrame 2×"};
+        string[] tip={"Масштаб 2/3 и снижение детализации текстур на один уровень.","Масштаб 80% и две промежуточные картинки. Больше нагрузка на GPU.","Масштаб 58%, меньше памяти под текстуры, резерв для системы."};
+        for(int i=0;i<3;i++){
+            int idx=i;
+            var p=new StackPanel();
+            var line=new DockPanel();
+            var mark=new TextBlock {Text="\uE73E",FontFamily=new FontFamily("Segoe MDL2 Assets"),FontSize=15,Foreground=Color("#FF916E"),VerticalAlignment=VerticalAlignment.Center};
+            DockPanel.SetDock(mark,Dock.Right);line.Children.Add(mark);
+            line.Children.Add(new TextBlock {Text=Session.Names[i],FontSize=17,FontWeight=FontWeights.SemiBold});
+            p.Children.Add(line);p.Children.Add(new TextBlock{Text=desc[i],FontSize=12.5,Foreground=Color("#B4BBC7"),Margin=new Thickness(0,7,0,0),TextTrimming=TextTrimming.CharacterEllipsis});
+            var b=profiles[i]=new Button{Style=(Style)w.FindResource("ProfileButton"),Content=p,ToolTip=tip[i],Height=90,Padding=new Thickness(13,10,13,10),Margin=new Thickness(i==0?0:5,0,i==2?0:5,0)};
+            b.Click+=delegate { Choose(idx); };
+            Find<Panel>("Profiles").Children.Add(b);
+        }
+        for(int i=0;i<fields.Length;i++){
+            int k=i;
+            var col=new StackPanel{Margin=new Thickness(7,12,7,0)};
+            col.Children.Add(new TextBlock{Text=Session.Labels[i],FontSize=13,Foreground=Color("#BFC8D6"),Margin=new Thickness(0,0,0,6)});
+            var cb=fields[i]=new ComboBox{ItemsSource=Session.Options[i],FontSize=13.5,MinHeight=36};
+            cb.SelectionChanged+=delegate{if(!updating&&cb.SelectedIndex>=0){s.Pick[k]=cb.SelectedIndex;Refresh(true);}};
+            col.Children.Add(cb);Find<Panel>(i<4?"ImageOptions":"PerfOptions").Children.Add(col);
+        }
+        for(int i=0;i<tabs.Length;i++){
+            int idx=i;
+            var tab=tabs[i]=new Button {Style=(Style)w.FindResource("ProfileButton"),Content=Tuning.Groups[i],FontSize=14,FontWeight=FontWeights.SemiBold,HorizontalContentAlignment=HorizontalAlignment.Center,
+                Height=44,Padding=new Thickness(4),Margin=new Thickness(i==0?0:4,0,i==2?0:4,0)};
+            tab.Click+=delegate{ShowGroup(idx);};
+            Find<Panel>("TuningGroups").Children.Add(tab);
+        }
+        ShowGroup(0);
+        ActionFor("ResetGroup",delegate{
+            foreach(var d in Tuning.GroupsData[category])s.Tune.Pick[Array.IndexOf(Tuning.All,d)]=0;
+            ShowGroup(category);Refresh(true);
+        });
+        ActionFor("More",()=>Show(2));
+        foreach (string key in new[]{"Reserve","Reserve2","GpuProfile","Stripes"}) {
+            CheckBox c=C(key);
+            c.Click+=delegate{if(!updating){if(c==C("GpuProfile"))s.Detailed=c.IsChecked==true;else if(c==C("Stripes"))s.Stripes=c.IsChecked==true;else s.Reserve=c.IsChecked==true;Refresh(true);}};
+        }
+        ActionFor("Edit",()=>Show(1)); ActionFor("Reset",()=>Choose(0));
+        ActionFor("Pick",PickGame);ActionFor("Run",Run);
+        ActionFor("BrowseSaves",()=>Browse(Path.Combine(s.Data,"saves")));
+        ActionFor("BrowseCopies",()=>Browse(s.Copies));ActionFor("BrowseLogs",()=>Browse(s.Logs));
+        ActionFor("Backup",delegate{string dst=s.Backup();FillData();T("SaveInfo").Text="Копия сохранена  ·  "+Path.GetFileName(dst);});
+        timer.Tick+=delegate{Poll();};
+        w.Closing+=(o,e)=>{
+            if(running && MessageBox.Show(w,"Игра продолжит работу. Автоматический отчёт за этот сеанс не будет создан. Закрыть лаунчер?","Samogon",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)e.Cancel=true;
+        };
+        updating=false;Show(0);Refresh(false);
+        if(test)Hardware(true); else ThreadPool.QueueUserWorkItem(delegate{Hardware(false);});
+    }
+    void ShowGroup(int group){
+        category=group;
+        var panel=Find<Panel>("Details");
+        panel.Children.Clear();
+        for(int i=0;i<tabs.Length;i++)tabs[i].Tag=i==group?"active":"";
+        foreach(var d in Tuning.GroupsData[group]){
+            int k=Array.IndexOf(Tuning.All,d);
+            var col=new StackPanel{Margin=new Thickness(7,12,7,0),ToolTip=d.Hint};
+            col.Children.Add(new TextBlock{Text=d.Label,FontSize=13,Foreground=Color("#BFC8D6"),Margin=new Thickness(0,0,0,6),TextWrapping=TextWrapping.Wrap});
+            var cb=new ComboBox{ItemsSource=d.Items,SelectedIndex=s.Tune.Pick[k],FontSize=13.5,MinHeight=36};
+            cb.SelectionChanged+=delegate{if(!updating&&cb.SelectedIndex>=0){s.Tune.Pick[k]=cb.SelectedIndex;Refresh(true);}};
+            col.Children.Add(cb);panel.Children.Add(col);
+        }
+        T("TuningNote").Text=Tuning.Notes[group];
+        Find<ScrollViewer>("Scroll").ScrollToHome();
+    }
+    static string Machine(string type,string field) {
+        string fallback="";
+        try {using(var q=new ManagementObjectSearcher("SELECT "+field+" FROM "+type))
+        using(var rows=q.Get())foreach(ManagementObject row in rows){using(row){
+            var v=Convert.ToString(row[field]).Trim();
+            if(type!="Win32_VideoController"||Regex.IsMatch(v,"GeForce|Radeon RX|Quadro|Arc A",RegexOptions.IgnoreCase))return v;
+            if(fallback==""||!Regex.IsMatch(v,"virtual|remote|mirror",RegexOptions.IgnoreCase))fallback=v;
+        }}}
+        catch{}return fallback;
+    }
+    void Hardware(bool sync) {
+        string gpu=Machine("Win32_VideoController","Name").Replace("NVIDIA GeForce ","GeForce ");
+        string cpu=Regex.Replace(Machine("Win32_Processor","Name"),@"(\s+\d+-Core Processor| CPU @.*| w/.*)$","").Trim();
+        double ram;double.TryParse(Machine("Win32_ComputerSystem","TotalPhysicalMemory"),out ram);
+        Action show=delegate {
+            T("GpuName").Text=gpu.Length>0?gpu:"Графика DX12";T("CpuName").Text=cpu.Length>0?cpu:"Windows x64";
+            T("Ram").Text=(ram>0?Math.Round(ram/1073741824.0)+" ГБ   ·   ":"")+Environment.ProcessorCount+" потоков";
+        };
+        if(sync)show();else if(!w.Dispatcher.HasShutdownStarted)w.Dispatcher.BeginInvoke(show);
+    }
+    void Show(int index) {
+        for(int i=0;i<pages.Length;i++){Find<FrameworkElement>(pages[i]).Visibility=i==index?Visibility.Visible:Visibility.Collapsed;nav[i].Tag=i==index?"active":"";}
+        T("PageTitle").Text=labels[index];
+        Find<ScrollViewer>("Scroll").ScrollToHome();
+        if(index==3)FillData();
+        if(index==0 && running)ShowLive();
+    }
+    void RefreshSaves() {
+        string data=s.Data, saves=Path.Combine(data,"saves");
+        B("Backup").IsEnabled=false;
+        B("BrowseSaves").IsEnabled=Directory.Exists(saves); B("BrowseCopies").IsEnabled=Directory.Exists(s.Copies);
+        try {
+            bool saved=Session.HasFiles(saves), stored=Session.HasFiles(Path.Combine(data,"storage"));
+            T("SaveInfo").Text=saved?"В папке сохранений есть файлы. Копия также включает локальное хранилище игры.":
+                stored?"Пока есть только локальные данные. В папке сохранений ещё нет файлов.":"Игра пока не записала данные для копирования.";
+            B("Backup").IsEnabled=!running && (saved||stored);
+        }catch(IOException){T("SaveInfo").Text="Не удалось проверить папки сохранений.";}
+        catch(UnauthorizedAccessException){T("SaveInfo").Text="Нет доступа к папкам сохранений.";}
+    }
+    void FillData() {
+        RefreshSaves();
+        T("CacheInfo").Text=s.CacheCount();
+        T("Report").Text=File.Exists(s.Report)?File.ReadAllText(s.Report,Encoding.UTF8):"После выхода из игры здесь появятся базовый FPS, расход видеопамяти и задержки при подготовке шейдеров.";
+    }
+    void Browse(string dir) {
+        if(!Directory.Exists(dir))throw new IOException("Эта папка ещё не создана.");
+        Process.Start(new ProcessStartInfo(dir){UseShellExecute=true});
+    }
+    void PickGame() {
+        var dlg=new OpenFileDialog{Title="Основной файл игры", Filter="Приложение Windows (*.exe)|*.exe",CheckFileExists=true};
+        if(dlg.ShowDialog(w)!=true)return;
+        if(!Session.ValidExe(dlg.FileName))throw new IOException("Выберите основной 64-разрядный файл игры.");
+        s.Game=dlg.FileName; Refresh(true);
+    }
+    void Choose(int n) {if(!running){s.Preset(n);Refresh(true);}}
+    void Refresh(bool persist) {
+        updating=true;
+        try {
+            int match=s.Matching, scale=s.Pick[0];
+            for(int i=0;i<profiles.Length;i++){
+                profiles[i].Tag=match==i?"active":"";
+                ((DockPanel)((StackPanel)profiles[i].Content).Children[0]).Children[0].Visibility=match==i?Visibility.Visible:Visibility.Hidden;
+                profiles[i].IsEnabled=!running;
+            }
+            for(int i=0;i<fields.Length;i++)fields[i].SelectedIndex=s.Pick[i];
+            C("Reserve").IsChecked=C("Reserve2").IsChecked=s.Reserve;C("GpuProfile").IsChecked=s.Detailed;C("Stripes").IsChecked=s.Stripes;
+            C("Reserve").IsEnabled=Find<Panel>("Advanced").IsEnabled=Find<Panel>("Graphics").IsEnabled=B("Pick").IsEnabled=!running;
+            fields[6].IsEnabled=!s.Reserve;
+            if(s.Reserve)fields[6].SelectedIndex=0;
+            if(running)B("Backup").IsEnabled=false;
+            else if(Find<StackPanel>("Data").Visibility==Visibility.Visible)RefreshSaves();
+            string mode=match<0?"Свой профиль":Session.Names[match];
+            string up=s.Cubic?"Catmull–Rom":"ChanceScale";
+            string gen=Session.Options[1][s.Pick[1]];
+            T("HeroMode").Text=mode.ToUpperInvariant();
+            T("HeroSize").Text=Session.Height[scale]+"p → 1080p";
+            T("HeroSub").Text=up+"   /   "+gen;
+            T("ImageNote").Text=Session.Sizes[scale]+" → 1920 × 1080. "+(s.Cubic?"Кубический фильтр Catmull–Rom. ":"Апскейлер ChanceScale FAST. ")+
+                (s.Pick[1]==1||s.Pick[1]==2?"ChanceFrame экспериментальный. При шлейфах попробуйте MVFG.":"Генерация не повышает частоту расчёта игры.");
+            T("GamePath").Text=preview?"Выбран 64-разрядный файл игры":(String.IsNullOrWhiteSpace(s.Game)?"Укажите основной EXE-файл":s.Game);
+            T("GamePath").ToolTip=preview?null:s.Game;
+            var err=s.Problem();
+            T("State").Text=running?"Игра запущена":(err??"Всё готово");
+            Find<System.Windows.Shapes.Ellipse>("StateDot").Fill=Color(err==null?"#68DAB2":"#FFB36B");
+            T("FooterTitle").Text=running?"Игра запущена":(err??mode+"   ·   "+Session.Sizes[scale]);
+            T("FooterText").Text=running?live.Summary:(err==null?gen+"    /    "+(s.Reserve?"Резерв для системы":"Цель "+Session.Options[6][s.Pick[6]])+"    /    "+Session.Options[2][s.Pick[2]]:"Проверьте папку Samogon и путь к игре.");
+            Find<Border>("LivePanel").Visibility=running?Visibility.Visible:Visibility.Collapsed;
+            Find<StackPanel>("LaunchOptions").Visibility=running?Visibility.Collapsed:Visibility.Visible;
+            Find<Border>("Hero").Height=running?148:190;
+            B("Run").IsEnabled=running||err==null;
+            T("PlayLabel").Text=running?"Закрыть игру":"Запустить";
+            Find<System.Windows.Shapes.Path>("PlayIcon").Visibility=running?Visibility.Collapsed:Visibility.Visible;
+            if(persist&&!preview)s.Save();
+        }finally{updating=false;}
+    }
+    // Plan starts cmd.exe for log redirection. Only its own direct AURA child
+    // may receive WM_CLOSE, and only on the presenter's "larp" window.
+    bool RequestClose(Process shell){
+        const uint WM_CLOSE=0x0010;
+        var beforeQuery=DateTime.UtcNow;
+        using(var query=new ManagementObjectSearcher("SELECT ProcessId,ParentProcessId FROM Win32_Process WHERE Name='aura.exe' AND ParentProcessId="+shell.Id))
+        using(var rows=query.Get()){
+            if(rows.Count!=1)return false;
+            foreach(ManagementObject row in rows)using(row)
+            using(var game=Process.GetProcessById(Convert.ToInt32(row["ProcessId"]))){
+                if(game.HasExited||!s.IsGameChild(shell.Id,Convert.ToInt32(row["ParentProcessId"]),
+                    shell.StartTime.ToUniversalTime(),game.StartTime.ToUniversalTime(),beforeQuery,game.MainModule.FileName))return false;
+                IntPtr hwnd=IntPtr.Zero;
+                uint pid;
+                while((hwnd=FindWindowEx(IntPtr.Zero,hwnd,"larp",null))!=IntPtr.Zero){
+                    if(GetWindowThreadProcessId(hwnd,out pid)==0||pid!=game.Id)continue;
+                    return !shell.HasExited&&!game.HasExited&&GetWindowThreadProcessId(hwnd,out pid)!=0&&pid==game.Id
+                        &&PostMessage(hwnd,WM_CLOSE,IntPtr.Zero,IntPtr.Zero);
+                }
+            }
+        }
+        return false;
+    }
+    void Run(){
+        if(preview)return;
+        if(running){
+            var shell=proc;
+            if(MessageBox.Show(w,"Закрыть игру? Несохранённый прогресс может быть потерян.","Samogon",
+                MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
+            if(shell!=proc||shell.HasExited)return;
+            if(!RequestClose(shell))MessageBox.Show(w,"Окно этого сеанса не найдено. Если игра загружается, повторите позже.","Samogon");
+            else T("FooterTitle").Text="Запрошено закрытие игры";
+            return;
+        }
+        string msg=s.Problem();if(msg!=null)throw new IOException(msg);
+        if(s.Running())throw new IOException("Игра уже запущена из этого пакета.");
+        Directory.CreateDirectory(s.Logs);
+        if(File.Exists(s.Log)) {
+            Directory.CreateDirectory(Path.Combine(s.Logs,"old"));
+            string old=Path.Combine(s.Logs,"old","play-before-"+DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+".log");
+            File.Copy(s.Log,old);
+        }
+        s.Save();
+        proc=Process.Start(s.Plan());
+        live=new LiveProgress();elapsed.Restart();running=true;
+        Refresh(false);Show(0);timer.Start();w.WindowState=WindowState.Minimized;
+    }
+    void ShowLive(){
+        if(!running||w.WindowState==WindowState.Minimized)return;
+        var time=elapsed.Elapsed;
+        string title=live.Title;
+        bool home=Find<StackPanel>("Home").Visibility==Visibility.Visible;
+        T("State").Text="Движок запущен";
+        T("FooterTitle").Text=home?"Текущий сеанс":title;
+        T("FooterText").Text=live.Summary;
+        if(!home)return;
+        T("LiveTime").Text=time.ToString(time.TotalHours>=1?@"h\:mm\:ss":@"mm\:ss");
+        T("LiveTitle").Text=title;
+        var values=live.Stats(time.TotalSeconds);
+        T("MetricA").Text=values[0];T("ValueA").Text=values[1];
+        T("MetricB").Text=values[2];T("ValueB").Text=values[3];
+        T("MetricC").Text=values[4];T("ValueC").Text=values[5];
+        T("LiveHint").Text=live.Hint(time.TotalSeconds);
+        var track=Find<Grid>("LiveTrack");
+        track.Visibility=live.Fraction>=0?Visibility.Visible:Visibility.Collapsed;
+        if(live.Fraction>=0){
+            var fill=Find<Border>("LiveFill");
+            var scale=fill.RenderTransform as ScaleTransform;
+            if(scale==null || scale.IsFrozen)fill.RenderTransform=new ScaleTransform(live.Fraction,1);
+            else if(scale.ScaleX!=live.Fraction)scale.ScaleX=live.Fraction;
+        }
+    }
+    void Poll(){
+        if(!running)return;
+        if(proc.HasExited){
+            timer.Stop();int exit=proc.ExitCode;proc.Dispose();proc=null;
+            running=false;elapsed.Stop();live=null;Refresh(false);
+            if(w.WindowState==WindowState.Minimized)w.WindowState=WindowState.Normal;
+            T("FooterTitle").Text=exit==0?"Игра закрыта":"Игра завершилась с кодом "+exit;
+            T("FooterText").Text="Подготовка отчёта на вкладке «Данные»…";
+            ThreadPool.QueueUserWorkItem(delegate{
+                bool ok=false;
+                try {
+                    var script=Path.Combine(s.Root,@"bin\samogon-metrics.ps1");
+                    var path=Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe");
+                    using(var metrics=Process.Start(s.Hidden(path,"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \""+script+"\" -LogPath \""+s.Log+"\" -ReportPath \""+s.Report+"\""))) {
+                        ok=metrics.WaitForExit(30000)&&metrics.ExitCode==0;
+                    }
+                }catch{}
+                if(!w.Dispatcher.HasShutdownStarted)w.Dispatcher.BeginInvoke((Action)delegate{
+                    if(!running){FillData();T("FooterText").Text=ok?"Отчёт доступен на вкладке «Данные».":"Проверьте play.log в папке журналов.";}
+                });
+            });
+            return;
+        }
+        try {live.Read(s.Log,elapsed.Elapsed.TotalSeconds);}
+        catch(IOException){}catch(UnauthorizedAccessException){}
+        ShowLive();
+    }
+    void Snapshot(string dest,string name){
+        w.UpdateLayout();
+        var area=(FrameworkElement)w.Content;
+        var image=new RenderTargetBitmap((int)area.ActualWidth,(int)area.ActualHeight,96,96,PixelFormats.Pbgra32);
+        image.Render(area);
+        var png=new PngBitmapEncoder();png.Frames.Add(BitmapFrame.Create(image));
+        using(var f=File.Create(Path.Combine(dest,name+".png")))png.Save(f);
+    }
+    void Preview(string dest){
+        Directory.CreateDirectory(dest);
+        w.ShowInTaskbar=false;w.ShowActivated=false;w.WindowStartupLocation=WindowStartupLocation.Manual;w.Left=-12000;w.Top=-12000;w.Show();
+        for(int j=0;j<2;j++){
+            w.Width=j==0?1150:878; w.Height=j==0?785:610;
+            for(int i=0;i<pages.Length+2;i++) {
+                Show(i<pages.Length?i:2);
+                if(i==2||i>=pages.Length)ShowGroup(i==2?0:i-pages.Length+1);
+                string page=i<pages.Length?pages[i]:(i==pages.Length?"Memory":"Input");
+                Snapshot(dest,page+j);
+            }
+            // Synthetic snapshots exercise both widths without launching the title.
+            live=new LiveProgress();running=true;Refresh(false);Show(0);
+            live.Feed("in earlier runs are queued listed=12000 queued=12000 quad_mask_variants=200\n"+
+                "host: 30.0 fps, 33.3 ms/frame (copies), 14 draws/frame (4700 being made)\n",0);
+            ShowLive();Snapshot(dest,"Warmup"+j);
+            live.Feed("every queued one is made, the title gets its input made=12200\n"+
+                "host: 30.0 fps, 33.3 ms/frame (copies), 14 draws/frame (2500 being made)\n",0);
+            ShowLive();Snapshot(dest,"World"+j);
+            live.Feed("render phases are built\nhost: 20.0 fps, 50.0 ms/frame (copies), 3000 draws/frame (0 being made)\n"+
+                "host: ChanceFrame: 40.0 Present calls/s, 20.0 title frames/s (all results)\n",0);
+            ShowLive();Snapshot(dest,"Game"+j);
+            if(!B("Run").IsEnabled||T("PlayLabel").Text!="Закрыть игру")throw new Exception("Close button unavailable");
+            running=false;live=null;Refresh(false);
+        }
+        for(int i=0;i<3;i++) {
+            profiles[i].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if(s.Matching!=i)throw new Exception("Profile mismatch");
+            if(s.Plan().EnvironmentVariables["LARP_UPSCALER_SCALE"]!=Session.Scale[s.Pick[0]])throw new Exception("Scale mismatch");
+        }
+        nav[2].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        foreach(var tab in tabs){
+            tab.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            int j=0;
+            foreach(StackPanel col in Find<Panel>("Details").Children){
+                var cb=(ComboBox)col.Children[1];
+                int idx=Array.IndexOf(Tuning.All,Tuning.GroupsData[category][j++]);
+                cb.SelectedIndex=cb.Items.Count-1;
+                if(s.Tune.Pick[idx]!=cb.SelectedIndex)throw new Exception("Widget mismatch");
+            }
+            B("ResetGroup").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if(Tuning.GroupsData[category].Any(k=>s.Tune.Pick[Array.IndexOf(Tuning.All,k)]!=0))throw new Exception("Reset mismatch");
+        }
+        C("Stripes").IsChecked=true;C("Stripes").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if(s.Plan().EnvironmentVariables["LARP_SDR_STRIPES"]!="1")throw new Exception("Filter mismatch");
+        if(s.Problem()==null&&!B("Run").IsEnabled)throw new Exception("Run button unavailable");
+        w.Close();
+    }
+}
+}

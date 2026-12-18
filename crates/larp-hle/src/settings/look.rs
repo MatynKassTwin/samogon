@@ -1,5 +1,5 @@
 //! The settings menu's new look, as Darner's F1 menu draws it: the whole
-//! picture in a plum gradient, the tabs along the top, the rows of the tab
+//! picture in a graphite gradient, the tabs along the top, the rows of the tab
 //! on the left and what the row picked does on the right. The rows, their
 //! values and what changing them does are the menu's (`super::menu`); this
 //! file says which tab and section a row is in and how it all looks.
@@ -112,7 +112,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            ("look.section.detail", &["taa", "texture_detail", "+sdr_stripes", "+graphics_preset"]),
         ],
     ),
     (
@@ -322,10 +322,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.choosing = None;
             return;
         };
-        if act & UP != 0 {
-            s.menu.look.choosing = Some((k + n - 1) % n);
-        } else if act & DOWN != 0 {
-            s.menu.look.choosing = Some((k + 1) % n);
+        if act & (UP | DOWN) != 0 {
+            let back = act & UP != 0;
+            s.menu.look.choosing = Some(match list[at] {
+                Item::Opt(o) => menu::next_option(s, o, k, back, true),
+                _ if back => (k + n - 1) % n,
+                _ => (k + 1) % n,
+            });
         } else if act & CONFIRM != 0 {
             s.menu.look.choosing = None;
             set_to(s, list[at], k);
@@ -443,9 +446,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
-                    let count = s.opts[o].def.choices.len() + 1;
                     let now = menu::index(s.opts[o].wanted);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
+                    let next = menu::next_option(s, o, now, back, false);
                     menu::change(s, o, menu::pick(next));
                 }
             },
@@ -761,6 +763,7 @@ fn view(s: &State) -> View {
                 o.key,
                 "display_mode"
                     | "graphics_preset"
+                    | "sdr_stripes"
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
@@ -817,6 +820,7 @@ fn view(s: &State) -> View {
             };
             let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
             options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            menu::explain_options(s, o, &mut options);
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
@@ -835,7 +839,7 @@ fn view(s: &State) -> View {
                     } else {
                         super::ours_status(opt.def.target)
                     };
-                    // A line after a tab: plain help under the pink note, in white.
+                    // A line after a tab: plain help under the orange note, in white.
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
                 }
             }
@@ -979,16 +983,16 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
-const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
-const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
-const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
+const PANEL_TL: Rgb = (0x18, 0x1B, 0x21);
+const PANEL_BL: Rgb = (0x0B, 0x0D, 0x12);
+const PANEL_TR: Rgb = (0x2D, 0x32, 0x3D);
+const PANEL_BR: Rgb = (0x12, 0x15, 0x1C);
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
 const IVORY: Rgb = (0xFB, 0xF3, 0xED);
-const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
-const INK: Rgb = (0x24, 0x00, 0x38);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
-const DIM: Rgb = (0xB8, 0x9C, 0xC0);
+const PEACH: Rgb = (0xFF, 0x9B, 0x75);
+const INK: Rgb = (0x22, 0x18, 0x14);
+const ACCENT: Rgb = (0xFF, 0x89, 0x5F);
+const DIM: Rgb = (0xA9, 0xB3, 0xC1);
 
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
@@ -1380,7 +1384,7 @@ fn draw_control(
         Control::Switch(on) => {
             // The word, then the switch at the right.
             let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
-            let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
+            let track = if on { ACCENT } else if picked { (0x87, 0x8F, 0x9D) } else { (0x55, 0x5F, 0x70) };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
@@ -1458,14 +1462,14 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
+    // The background: the graphite gradient (darkest bottom left, lightest top right), see-through.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
         let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
         let px = c.px();
         for y in 0..h as usize {
             let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+            let (l, r) = (mix_rgb(PANEL_TL, PANEL_BL, t), mix_rgb(PANEL_TR, PANEL_BR, t));
             for x in 0..w as usize {
                 let col = mix_rgb(l, r, x as f32 / fw);
                 let i = (y * w as usize + x) * 4;
@@ -1618,12 +1622,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 let picked = i == v.picked;
                 let ink = if picked { INK } else if *dim { DIM } else { WHITE };
                 if picked {
-                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
+                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, PEACH);
                 } else {
                     c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
                 }
                 if *pending {
-                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
+                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), ACCENT);
                 }
                 let label = c.fitted(label, label_font, geo.s(520.0));
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
@@ -1651,12 +1655,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.rect(bx0, geo.y(t0), bx1, geo.y(t1), WHITE, 0.3, true);
     }
 
-    // The help on the right: the title level with the first heading, a pink line under it,
+    // The help on the right: the title level with the first heading, a orange line under it,
     // then the text 39 a line.
     let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let mut hy = top;
     c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
+    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, ACCENT, 0.9, true);
     hy += 109.0;
     let step = 39.0;
     for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
@@ -1673,18 +1677,27 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             }
             if v.choosing == Some(n) {
                 c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
+                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), ACCENT, 0.9, true);
             }
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
+            // Localized defaults plus device availability can exceed the
+            // right column. Keep one row per item so focus and notes stay put.
+            let room = geo.s(hx1 - hx0 - 30.0);
+            let mut font = if *current { help_strong } else { help_font };
+            let width = c.width(o, font);
+            if width > room && width > 0.0 {
+                font.1 = ((font.1 as f32 * room / width).floor() as u32).max(geo.px(18.0));
+            }
+            let label = c.fitted(o, font, room);
+            c.text(geo.x(hx0 + 26.0), geo.y(hy), &label, font, if *current { IVORY } else { WHITE });
             hy += 38.0;
         }
     }
     if !v.notes.is_empty() {
         hy += 18.0;
         for note in &v.notes {
-            // A line after a tab: plain help under the pink warning, in white.
+            // A line after a tab: plain help under the orange warning, in white.
             let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
+            for (part, ink, f) in [(warn, ACCENT, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
                 for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
                     if hy > 990.0 {
                         break;
@@ -1709,12 +1722,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let beside = right - geo.x(33.0);
         let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
         let note = c.fitted(note, f, room);
-        c.text(geo.x(33.0), mid, &note, f, PINK);
+        c.text(geo.x(33.0), mid, &note, f, ACCENT);
     }
 
     // Reset the tab? Over all of it.
     if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
+        c.rect(0.0, 0.0, w as f32, h as f32, (0x21, 0x25, 0x2C), 1.0, true);
         let big = (HEAD_FACE, geo.px(80.0), 400);
         let mut yy = 448.0;
         for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
@@ -1722,7 +1735,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             yy += 86.0;
         }
         let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
+        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), ACCENT, mix_rgb(ACCENT, (0x21, 0x25, 0x2C), 0.8));
         let mut ty = ly + 45.0;
         for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
             c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
@@ -1762,6 +1775,62 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    /// Runs alone with launcher variables against an isolated, synthetic profile.
+    #[test]
+    #[ignore = "writes menu previews in SAMOGON_TEST_PREVIEW"]
+    fn desktop_menu_roundtrip() {
+        use crate::settings::{input_with_state, load, TOGGLE};
+        let Some(dir) = std::env::var_os("SAMOGON_TEST_PREVIEW") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        std::fs::write(&path, "[picture]\nupscaler_mode = native\nframe_generator = xess\n").unwrap();
+        load(path.clone());
+        let press = |key| {
+            assert!(input_with_state(key, 0, &[]));
+            input_with_state(0, 0, &[]);
+        };
+        let screenshot = |name| {
+            let guard = crate::settings::state();
+            let s = guard.as_ref().unwrap();
+            assert!(!menu::classic(s));
+            let v = view(s);
+            assert!(v.title.contains("SAMOGON"));
+            let (w, h, px) = paint(&v, 1600, 900).unwrap();
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for p in px {
+                ppm.extend_from_slice(&p[..3]);
+            }
+            std::fs::write(dir.join(name), ppm).unwrap();
+        };
+        assert!(larp_gpu::dlss::chance_selected());
+        assert_eq!(larp_gpu::cardmem::texture_drop(), 1);
+        press(TOGGLE);
+        for _ in 0..4 { press(NEXT_PAGE); }
+        press(DOWN);
+        press(DOWN);
+        press(LEFT);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("upscaler_mode = ultra quality"));
+        press(RIGHT);
+        for _ in 0..4 { press(DOWN); }
+        press(RIGHT);
+        assert!(larp_gpu::planes::repair_requested());
+        screenshot("upscale.ppm");
+        press(LEFT);
+        assert!(!larp_gpu::planes::repair_requested());
+        press(NEXT_PAGE);
+        press(RIGHT);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("frame_generation = 3x"));
+        press(DOWN);
+        screenshot("frames.ppm");
+        for _ in 0..3 { press(LEFT); }
+        assert!(std::fs::read_to_string(&path).unwrap().contains("frame_generator = mvfg"));
+        for _ in 0..3 { press(RIGHT); }
+        assert!(std::fs::read_to_string(&path).unwrap().contains("frame_generator = chanceframe"));
+        press(TOGGLE);
+        assert!(!crate::settings::is_open());
     }
 
     fn sample(ask_reset: bool) -> View {

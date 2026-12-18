@@ -155,6 +155,21 @@ enum Place {
 
 const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 
+// The painted settings page occupies the whole frame. Keep the corner
+// panel's selection, but skip its upload and draw until the menu closes.
+fn panel_visible(place: Place, enabled: bool, menu: bool) -> bool {
+    enabled && !(menu && place == Place::Corner)
+}
+
+#[test]
+fn menu_covers_the_fps_panel_without_toggling_it() {
+    assert!(!panel_visible(Place::Corner, true, true));
+    assert!(panel_visible(Place::Corner, true, false));
+    assert!(!panel_visible(Place::Corner, false, false));
+    assert!(panel_visible(Place::Middle, true, true));
+    assert!(panel_visible(Place::Top, true, true));
+}
+
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
 struct Slot {
@@ -978,11 +993,13 @@ mod copy {
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
         let shown = |place: Place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire);
+        let menu = shown(Place::Middle);
+        let visible = |place| super::panel_visible(place, shown(place), menu);
         // Read once per present, and only while the corner panel shows.
-        let fade = if shown(Place::Corner) { super::alt_fade::multiplier() } else { 1.0 };
+        let fade = if visible(Place::Corner) { super::alt_fade::multiplier() } else { 1.0 };
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
-            .filter(|&&place| shown(place))
+            .filter(|&&place| visible(place))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place, fade))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
@@ -1238,7 +1255,7 @@ mod tests {
         };
         let mut rows = vec![head];
         if title {
-            let t = Span { column: 0, text: "Самогон Лаунчер".into(), tone: Tone::Rgb([255, 179, 71]) };
+            let t = Span { column: 0, text: "Samogon Launcher".into(), tone: Tone::Rgb([255, 179, 71]) };
             rows.insert(0, Row { band: Band::Plain, spans: vec![t] });
         }
         Panel { columns: 30, rows }.fit(30)

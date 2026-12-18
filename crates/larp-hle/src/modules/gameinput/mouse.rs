@@ -2589,6 +2589,22 @@ pub fn handle_window_message(
 
     reconcile_thread_cursor();
 
+    // The title window already receives these messages. Keep just a
+    // short navigation tap that could otherwise fall between two polls.
+    if matches!(message, wm::WM_KILLFOCUS | wm::WM_DESTROY | wm::WM_NCDESTROY)
+        || (message == wm::WM_ACTIVATE && wparam & 0xffff == 0)
+    {
+        super::menu_taps::clear();
+    } else if matches!(message, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN)
+        && lparam & (1 << 30) == 0
+        && (message == wm::WM_KEYDOWN || wparam == 0x79)
+        && !REBIND_CAPTURING.load(Ordering::Relaxed)
+        && !hwnd.is_null()
+        && unsafe { wm::GetForegroundWindow() == hwnd }
+    {
+        super::menu_taps::note(wparam, crate::settings::is_open(), super::now());
+    }
+
     let target = hwnd as usize;
     let cleared_raw_target = if matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY) {
         clear_raw_input_hwnd(target)

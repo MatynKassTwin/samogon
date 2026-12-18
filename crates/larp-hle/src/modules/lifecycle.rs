@@ -244,7 +244,7 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 fn hook(hwnd: HWND) {
     #[cfg(windows)]
     {
-        larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
+        larp_gpu::on_presenter_message(Some(handle_presenter_message));
     }
     if hwnd.is_null() {
         return;
@@ -309,15 +309,39 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+// Destruction alone may be a swap-chain transition. Only explicit requests
+// should suspend the title. Bit 29 records Alt at the time of the key event.
+fn close_request(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    const VK_F4: WPARAM = 0x73;
+    message == wm::WM_CLOSE
+        || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+        || (message == wm::WM_SYSKEYDOWN && wparam == VK_F4 && lparam & (1 << 29) != 0)
+}
+
+// The host-owned window has no title procedure. Letting DefWindowProc
+// destroy it would just cause the presenter to create a replacement.
+#[cfg(windows)]
+pub(crate) fn handle_presenter_message(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> bool {
+    if close_request(message, wparam, lparam) {
+        end_title("presenter window closed", Box::new(|| {}));
+        return true;
+    }
+    super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam)
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // The title can also own hidden helper windows with the same hook.
+    if close_request(message, wparam, lparam) && larp_gpu::is_shown_window(hwnd) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -493,6 +517,19 @@ mod wndproc_tests {
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
     use windows_sys::core::w;
+
+    #[test]
+    fn explicit_close_does_not_include_window_recreation_or_other_shortcuts() {
+        assert!(close_request(wm::WM_CLOSE, 0, 0));
+        assert!(close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 3, 0));
+        assert!(close_request(wm::WM_SYSKEYDOWN, 0x73, 1 << 29));
+        assert!(!close_request(wm::WM_SYSKEYDOWN, 0x73, 0));
+        assert!(!close_request(wm::WM_SYSKEYDOWN, 0x0d, 1 << 29));
+        assert!(!close_request(wm::WM_SYSCOMMAND, wm::SC_RESTORE as usize, 0));
+        assert!(!close_request(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize, 0));
+        assert!(!close_request(wm::WM_DESTROY, 0, 0));
+        assert!(!close_request(wm::WM_NCDESTROY, 0, 0));
+    }
 
     const CUSTOM_MSG: u32 = wm::WM_APP + 0x42;
     static PAINT_COUNT: AtomicUsize = AtomicUsize::new(0);

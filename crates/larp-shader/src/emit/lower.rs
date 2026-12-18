@@ -2467,6 +2467,35 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Whether a descriptor load that no instruction uses may stand for an empty structure
+/// descriptor (address 0): only in `LARP_SOFT_RT_MISS` mode (`miss`, where every node test
+/// answers a miss and no structure is built), for at most four dwords, and in a program that
+/// has node tests (`walks`). Any other case keeps the refusal ([`ONLY_DATA`]).
+pub(super) fn empty_structure_descriptor(miss: bool, count: u32, walks: bool) -> bool {
+    miss && walks && count <= 4
+}
+
+#[cfg(test)]
+mod empty_structure_descriptor_tests {
+    use super::empty_structure_descriptor as f;
+
+    #[test]
+    fn only_a_walk_in_miss_mode_with_a_buffer_sized_descriptor_is_taken() {
+        assert!(f(true, 4, true));
+        assert!(f(true, 2, true));
+        assert!(f(true, 1, true));
+    }
+
+    #[test]
+    fn every_other_case_keeps_the_refusal() {
+        assert!(!f(false, 4, true), "soft RT without miss mode: structures are real");
+        assert!(!f(true, 4, false), "a program with no node tests");
+        assert!(!f(true, 8, true), "an image-sized descriptor");
+        assert!(!f(true, 16, true));
+        assert!(!f(false, 4, false));
+    }
+}
+
 /// The refusal of a descriptor load that no instruction uses.
 pub(super) const ONLY_DATA: &str = "a descriptor read only as data";
 
@@ -8832,6 +8861,31 @@ impl<'a> Lower<'a> {
                                 self.stale.insert(v);
                             }
                         }
+                    }
+                }
+                return Ok(());
+            }
+            // A structure descriptor of a walk in `LARP_SOFT_RT_MISS` mode: the code picks a
+            // buffer descriptor out of a table at a computed place and reads only its address
+            // dwords as numbers, to walk the memory behind it (the descriptor's base address,
+            // a pointer; the dynamic place is why `view_address` has no host word for it).
+            // Every node test of such a program answers a miss and nothing builds the
+            // structures ([`crate::soft_rt_miss`]), so no address is of use: the dwords are
+            // those of an empty descriptor, address 0. A read of the root node's pointer
+            // behind it finds no page and gives 0 (`memory.rs`: a page not there reads 0), and
+            // the walk's loop is not entered: a ray that leaves the scene unblocked, as the
+            // node tests answer it. The other dwords (record count, flags) have no value.
+            // Only for a program that has node tests (`Resources::bvh`) and only for a
+            // descriptor of at most four dwords.
+            if empty_structure_descriptor(crate::soft_rt_miss(), count, !self.x.res.bvh.is_empty()) {
+                let zero = self.s.m.i32(0);
+                for k in 0..count {
+                    let reg = Reg::S(code + k as u8);
+                    if k < 2 {
+                        self.write(inst, reg, zero, None);
+                    } else if let Some(v) = inst.write(reg) {
+                        self.vals.insert(v, Val::Missing(OTHER));
+                        self.stale.insert(v);
                     }
                 }
                 return Ok(());

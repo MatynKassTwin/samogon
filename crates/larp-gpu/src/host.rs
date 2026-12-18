@@ -12145,6 +12145,10 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // The last submission has finished. An idle list may never reach
+        // run_deferred again, so drop its copies of the flight's references now.
+        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -14792,6 +14796,11 @@ impl Headline {
         }
     }
 
+    /// Count calls over the same interval as the title frame rate.
+    fn present_rate(&self, before: u64, after: u64) -> f64 {
+        if self.secs > 0.0 { after.saturating_sub(before) as f64 / self.secs } else { 0.0 }
+    }
+
     /// Over all its seconds: frames a second, ms a frame, the per-frame
     /// figures, the card's busy percent (if any second counted it).
     fn figures(&self) -> (f64, f64, [f64; HEADLINE_FIGURES], Option<f64>) {
@@ -14812,6 +14821,7 @@ struct Meter {
     /// that only that line takes are divided by. `frames` is the last
     /// second's, and the line is logged every fifth second.
     line_frames: u64,
+    logged_presents: u64,
     /// The logged line's figures since it was last logged.
     headline: Headline,
     drawn: u64,
@@ -14833,6 +14843,7 @@ impl Meter {
             since: now,
             frames: 0,
             line_frames: 0,
+            logged_presents: crate::overlay::perf::present_calls(),
             headline: Headline::default(),
             drawn: crate::draw::drawn(),
             logged: now,
@@ -15008,6 +15019,7 @@ impl Meter {
             [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect],
             busy,
         );
+        crate::pace::sample(busy, fps);
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
@@ -15072,6 +15084,10 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if now.saturating_duration_since(self.logged) >= std::time::Duration::from_secs(5) {
             self.logged = now;
+            // Keep the baseline current even when generation is switched off.
+            let presents = crate::overlay::perf::present_calls();
+            let present_rate = self.headline.present_rate(self.logged_presents, presents);
+            self.logged_presents = presents;
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
@@ -15199,6 +15215,11 @@ impl Meter {
                 larp_core::runinfo::set("card memory", line.trim_start());
                 tracing::info!("{line}");
             }
+            if let Some(g @ (crate::dlssfg::Generator::Mvfg | crate::dlssfg::Generator::ChanceFrame)) = crate::dlssfg::running() {
+                tracing::info!(
+                    "{}: {present_rate:.1} Present calls/s, {fps:.1} title frames/s (all results)", g.name()
+                );
+            }
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
@@ -15272,7 +15293,7 @@ impl Meter {
 }
 
 /// The product name every window caption starts with.
-const PRODUCT_TITLE: &str = "Самогон";
+const PRODUCT_TITLE: &str = "Samogon";
 
 /// The longest `LARP_WINDOW_TITLE`, in UTF-16 units.
 const MAX_TITLE_UNITS: usize = 64;
@@ -15326,6 +15347,16 @@ mod headline_tests {
         let name = super::build_name();
         assert!(!name.is_empty());
         assert_eq!(name, name.trim());
+    }
+
+    #[test]
+    fn present_rate_counts_calls_independently_of_the_title_rate() {
+        let mut h = Headline::default();
+        assert_eq!(h.present_rate(10, 52), 0.0);
+        h.add(5.5, 110.0, [0.0; HEADLINE_FIGURES], None);
+        assert_eq!(h.figures().0, 20.0);
+        assert_eq!(h.present_rate(123, 310), 34.0);
+        assert_eq!(h.present_rate(310, 0), 0.0);
     }
 
     #[test]
@@ -17287,7 +17318,7 @@ impl Host {
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
-            && !crate::planes::exposure_active()
+            && !crate::planes::filter_active()
             && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -17368,6 +17399,7 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
+        crate::pace::before_generation();
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
@@ -17723,6 +17755,11 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// True only for the window currently showing the title's swap chain.
+pub fn is_shown_window(hwnd: *mut std::ffi::c_void) -> bool {
+    !hwnd.is_null() && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
@@ -18997,6 +19034,9 @@ mod presenter_window_proc_tests {
         // Alt+Enter on SHOWN_IN takes precedence over the presenter handler,
         // while F10 (WM_SYSKEYDOWN VK_F10) falls through to the presenter handler.
         SHOWN_IN.store(fake_hwnd as usize, Ordering::Release);
+        assert!(super::is_shown_window(fake_hwnd));
+        assert!(!super::is_shown_window(std::ptr::null_mut()));
+        assert!(!super::is_shown_window((fake_hwnd as usize + 1) as *mut _));
         assert_eq!(
             window_proc(
                 HWND(fake_hwnd),
@@ -19722,6 +19762,37 @@ pub(crate) mod pix_test_support {
 }
 
 #[cfg(test)]
+mod idle_list_tests {
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn release_drops_card_copy_references_without_a_second_submit() {
+        let host = super::host().expect("a D3D12 device");
+        let copy = |base: usize| {
+            let size = 1u64 << 16;
+            let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size).expect("a buffer");
+            Arc::new(crate::shadow::Shadow::pieces(buffer, base as u64, size))
+        };
+        let (list, log) = super::pix_test_support::mock_host_list();
+        let (declared, closed, source) = (copy(0x10000), copy(0x20000), copy(0x30000));
+        let others = source.clone();
+        let refs = [Arc::downgrade(&declared), Arc::downgrade(&closed), Arc::downgrade(&source)];
+        list.card_declared.lock().unwrap().push((declared, 0x10000, 4));
+        list.card_closed.lock().unwrap().push((closed, 0x20000, 4, source));
+        list.close();
+        assert!(refs.iter().all(|r| r.upgrade().is_some()));
+        list.release();
+        assert!(refs[0].upgrade().is_none());
+        assert!(refs[1].upgrade().is_none());
+        assert_eq!(Arc::strong_count(&others), 1);
+        drop(others);
+        assert!(refs[2].upgrade().is_none());
+        log.assert_no_failures();
+    }
+}
+
+#[cfg(test)]
 mod nvidia_driver_version_tests {
     use super::Host;
 
@@ -19800,13 +19871,13 @@ mod window_title_tests {
     fn game_setting_is_trimmed_and_format_chars_are_dropped() {
         assert_eq!(window_title(Some("  game  "), &u("Orig")), u("Orig"));
         assert_eq!(window_title(Some("a\u{202E}b\u{200B}c\u{FEFF}"), &[]), u("abc"));
-        assert_eq!(window_title(Some("\u{202E}\u{200B}"), &[]), u("Самогон"));
+        assert_eq!(window_title(Some("\u{202E}\u{200B}"), &[]), u("Samogon"));
     }
 
     #[test]
     fn default_and_empty_give_product_name() {
         for s in [None, Some(""), Some("  "), Some("default"), Some("DEFAULT"), Some("\u{1}\n")] {
-            assert_eq!(window_title(s, &u("Orig")), u("Самогон"), "{s:?}");
+            assert_eq!(window_title(s, &u("Orig")), u("Samogon"), "{s:?}");
         }
     }
 

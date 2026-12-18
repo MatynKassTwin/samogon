@@ -10,7 +10,8 @@
 //! screen, text outside the interface plane).
 //!
 //! It is given what FSR's generation is given ([`Frame`]) and keeps the rest itself: the frame before's picture,
-//! depth and motion vectors, copied at the end of each generation into textures of its own. The first frame after it
+//! depth and (for MVFG only) motion vectors, copied after generating the intermediate frames. ChanceFrame
+//! only needs the vectors of the current frame to find its correspondence with the last. The first frame after it
 //! is made, or after a reset, has no frame before: the generated frames are the title's picture.
 //!
 //! The passes are recorded on [`crate::dlssfg`]'s list, with a root signature, pipelines and a shader-visible heap of
@@ -32,6 +33,82 @@ const SOURCE: &str = include_str!("mvfg.hlsl");
 
 /// The most frames generated to one of the title's.
 pub(crate) const MOST: u32 = 5;
+
+// A context chooses its path once. F10 can replace it while the old lists retire.
+// Both paths use the same camera, presentation clock and HUD.
+const CHANCE_SOURCE: &str = include_str!("chanceframe_pass.hlsl");
+
+#[test]
+#[ignore = "requires a D3D12 device"]
+fn chanceframe_records_a_pair_without_motion_history() {
+    // Exercise the real cs_5_1 pipeline and both descriptor layouts (u2 null or live).
+    // Only record the commands here. WARP tests the output with known input images.
+    let host = crate::host::host().expect("a D3D12 device");
+    let device = &host.device;
+    let size = [63, 47];
+    let render = [42, 31];
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let input = |dims, fmt| {
+        make_resource(&texture_desc(dims, fmt, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "test input").unwrap()
+    };
+    let picture = input(size, format);
+    let depth = input(render, DXGI_FORMAT_R32_FLOAT);
+    let vectors = input(render, DXGI_FORMAT_R16G16_FLOAT);
+    let outputs = std::array::from_fn::<_, 2, _>(|_| {
+        make_resource(
+            &texture_desc(size, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            "test output",
+        )
+        .unwrap()
+    });
+    let ctx = Context::make(size, format, render, true).unwrap();
+    // SAFETY: fresh allocator and list on the same device as the resources. No work is submitted.
+    let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }.unwrap();
+    for (count, reset) in [(1, true), (2, false), (1, false)] {
+        let frame = Frame {
+            depth: &depth,
+            vectors: &vectors,
+            picture: &picture,
+            outputs: &outputs[..count],
+            size,
+            format,
+            render,
+            vectors_scale: [1.0; 2],
+            planes: [0.1, 1000.0],
+            depth_inverted: false,
+            reset,
+        };
+        ctx.generate(&list, &frame).unwrap();
+        let history = ctx.history.lock().unwrap();
+        assert!(history.valid && history.depth.is_some() && history.vectors.is_none());
+    }
+    // SAFETY: the list is open. It will be dropped before the allocator and resources.
+    unsafe { list.Close() }.unwrap();
+}
+
+pub(crate) fn output_limit(chance: bool) -> u32 {
+    if chance { 2 } else { MOST }
+}
+
+// One table names both outputs in the fast path. A second table would
+// repeat all the input views and is unnecessary for the same dispatch.
+fn tables_needed(chance: bool, outputs: usize) -> usize {
+    if chance { outputs.min(1) } else { outputs }
+}
+
+#[test]
+fn chanceframe_two_outputs_share_one_table() {
+    assert_eq!(output_limit(true), 2);
+    assert_eq!(output_limit(false), 5);
+    for n in 0..=2 {
+        assert_eq!(tables_needed(true, n), usize::from(n > 0));
+        assert_eq!(tables_needed(false, n), n);
+    }
+    assert_eq!(tables_needed(false, 5), 5);
+}
 
 /// Pyramid levels below the render size (7 textures in all).
 const LEVELS: usize = 6;
@@ -143,13 +220,20 @@ unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
 
-fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
+fn shared(device: &ID3D12Device, fast: bool) -> Result<&'static Shared, String> {
     static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
-    SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+    static FAST: OnceLock<Result<Shared, String>> = OnceLock::new();
+    let slot = if fast { &FAST } else { &SHARED };
+    slot.get_or_init(|| Shared::new(device, fast)).as_ref().map_err(Clone::clone)
+}
+
+/// The same OnceLock as Context::make, without creating any frame textures.
+pub(crate) fn warm_chanceframe(device: &ID3D12Device) -> Result<(), String> {
+    shared(device, true).map(|_| ())
 }
 
 impl Shared {
-    fn new(device: &ID3D12Device) -> Result<Shared, String> {
+    fn new(device: &ID3D12Device, fast: bool) -> Result<Shared, String> {
         let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: count,
@@ -215,9 +299,13 @@ impl Shared {
             (root, views)
         };
         let started = std::time::Instant::now();
-        let mut pipelines = Vec::with_capacity(PASSES);
-        for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
+        let mut pipelines = Vec::with_capacity(if fast { 1 } else { PASSES });
+        for pass in if fast { RESOLVE..RESOLVE + 1 } else { 0..PASSES } {
+            let source = if fast && pass == RESOLVE {
+                format!("#define CHANCEFRAME 1\n{SOURCE}\n{CHANCE_SOURCE}")
+            } else {
+                format!("#define PASS {pass}\n{SOURCE}")
+            };
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
@@ -231,7 +319,8 @@ impl Shared {
             .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
             pipelines.push(pso);
         }
-        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
+        let path = if fast { "ChanceFrame" } else { "MVFG" };
+        tracing::info!(ms = started.elapsed().as_millis() as u64, "{path} frame generation: {} passes compiled", pipelines.len());
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -247,8 +336,8 @@ impl Shared {
     }
 }
 
-/// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
-/// scale; `valid` once a generation has copied them.
+/// The frame before. Only the scatter path uses the older motion field.
+/// ChanceFrame deliberately has no motion history outside the current pair.
 struct History {
     picture: ID3D12Resource,
     depth: Option<ID3D12Resource>,
@@ -258,15 +347,20 @@ struct History {
     valid: bool,
 }
 
+/// Only the original generator scatters vectors and fills holes through a pyramid.
+struct Scatter {
+    dilated: ID3D12Resource,
+    keys: ID3D12Resource,
+    levels: Vec<ID3D12Resource>,
+    level_size: Vec<[u32; 2]>,
+}
+
 /// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
 pub(crate) struct Context {
     size: [u32; 2],
     format: DXGI_FORMAT,
     render: [u32; 2],
-    dilated: ID3D12Resource,
-    keys: ID3D12Resource,
-    levels: Vec<ID3D12Resource>,
-    level_size: Vec<[u32; 2]>,
+    scratch: Option<Scatter>,
     history: Mutex<History>,
     /// The card memory it took, in bytes.
     pub(crate) memory: u64,
@@ -339,46 +433,53 @@ pub(crate) fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
 
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
-    pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
+    pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], fast: bool) -> Result<Context, String> {
         let host = crate::host::host().ok_or("no host device")?;
-        shared(&host.device)?;
-        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
-        let elements = u64::from(render[0].max(1)) * u64::from(render[1].max(1));
-        let keys_desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: elements * 4,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: uav,
-            ..Default::default()
-        };
-        let keys = make_resource(&keys_desc, state, "the scatter keys")?;
-        let mut levels = Vec::with_capacity(LEVELS + 1);
-        let mut level_size = Vec::with_capacity(LEVELS + 1);
-        let mut s = render;
-        for l in 0..=LEVELS {
-            if l > 0 {
-                s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
+        shared(&host.device, fast)?;
+        let scratch = if fast {
+            None
+        } else {
+            let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
+            let elements = u64::from(render[0].max(1)) * u64::from(render[1].max(1));
+            let keys_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: elements * 4,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: uav,
+                ..Default::default()
+            };
+            let keys = make_resource(&keys_desc, state, "the scatter keys")?;
+            let mut levels = Vec::with_capacity(LEVELS + 1);
+            let mut level_size = Vec::with_capacity(LEVELS + 1);
+            let mut s = render;
+            for l in 0..=LEVELS {
+                if l > 0 {
+                    s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
+                }
+                levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
+                level_size.push(s);
             }
-            levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
-            level_size.push(s);
-        }
+            Some(Scatter { dilated, keys, levels, level_size })
+        };
         let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
-        let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
+        if scratch.is_none() {
+            tracing::info!("ChanceFrame: one dispatch per pair, A/B interpolation with current vectors only");
+        }
+        let pixels = |s: [u32; 2]| u64::from(s[0]) * u64::from(s[1]);
+        let memory = pixels(size) * if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 }
+            + scratch.as_ref().map_or(0, |s| 12 * pixels(render) + 8 * s.level_size.iter().copied().map(pixels).sum::<u64>());
         Ok(Context {
             size,
             format,
             render,
-            dilated,
-            keys,
-            levels,
-            level_size,
+            scratch,
             history: Mutex::new(History {
                 picture,
                 depth: None,
@@ -396,14 +497,17 @@ impl Context {
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
-        let shared = shared(device)?;
+        let shared = shared(device, self.scratch.is_none())?;
         if f.size != self.size || f.format != self.format || f.render[0] > self.render[0] || f.render[1] > self.render[1] {
             return Err(format!(
                 "the frame ({}x{} format {}, render {}x{}) does not fit the context",
                 f.size[0], f.size[1], f.format.0, f.render[0], f.render[1]
             ));
         }
-        let count = f.outputs.len().min(MOST as usize);
+        let count = f.outputs.len();
+        if count > output_limit(self.scratch.is_none()) as usize {
+            return Err("too many frame generation outputs".into());
+        }
         if count == 0 {
             return Ok(());
         }
@@ -424,14 +528,18 @@ impl Context {
                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
             })
         };
-        if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
+        let needs_vectors = self.scratch.is_some();
+        if !fits(&history.depth, f.depth) || (needs_vectors && !fits(&history.vectors, f.vectors)) {
             history.valid = false;
+            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
+            if needs_vectors {
+                history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
+            }
         }
-        let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
-            return Err("no copies of the frame before".to_owned());
+        let Some(depth_a) = history.depth.clone() else {
+            return Err("no copy of the previous depth".to_owned());
         };
+        let vectors_a = history.vectors.clone();
         let show_b = !history.valid || f.reset;
         let mut flags = switches();
         if f.depth_inverted {
@@ -459,8 +567,8 @@ impl Context {
             pad: 0,
         };
 
-        // The tables: one per generated frame, alike but for the output.
-        let first = shared.next.fetch_add(count as u32, Relaxed);
+        let table_count = tables_needed(self.scratch.is_none(), count);
+        let first = shared.next.fetch_add(table_count as u32, Relaxed);
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: read_format(format),
@@ -486,8 +594,8 @@ impl Context {
             // SAFETY: a live resource.
             unsafe { r.GetDesc() }.Format
         };
-        let mut tables = Vec::with_capacity(count);
-        for k in 0..count {
+        let mut tables = Vec::with_capacity(table_count);
+        for k in 0..table_count {
             let slot = (first + k as u32) % TABLES * TABLE;
             let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
             srv(&history.picture, f.format, cpu(0));
@@ -495,23 +603,38 @@ impl Context {
             srv(f.depth, format_of(f.depth), cpu(2));
             srv(f.vectors, format_of(f.vectors), cpu(3));
             srv(&depth_a, format_of(&depth_a), cpu(4));
-            srv(&vectors_a, format_of(&vectors_a), cpu(5));
-            uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
-            let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_UINT,
-                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_UAV {
-                        FirstElement: 0,
-                        NumElements: self.render[0].max(1) * self.render[1].max(1),
-                        ..Default::default()
+            // Keep the shared root table fully defined. ChanceFrame never reads t5.
+            let previous = vectors_a.as_ref().unwrap_or(f.vectors);
+            srv(previous, format_of(previous), cpu(5));
+            if let Some(scratch) = &self.scratch {
+                uav_tex(&scratch.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
+                let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: self.render[0].max(1) * self.render[1].max(1),
+                            ..Default::default()
+                        },
                     },
-                },
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
-            for (l, level) in self.levels.iter().enumerate() {
-                uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
+                };
+                // SAFETY: a live buffer and a slot of our heap.
+                unsafe { device.CreateUnorderedAccessView(&scratch.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
+                for (l, level) in scratch.levels.iter().enumerate() {
+                    uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
+                }
+            } else if let Some(second) = f.outputs.get(1) {
+                uav_tex(second, write_format(f.format), cpu(8));
+            } else {
+                // A defined null u2 for the one-output variant. Never alias u9.
+                let null = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: write_format(f.format),
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+                };
+                // SAFETY: explicit typed null descriptor in this table's u2 slot.
+                unsafe { device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&null), cpu(8)) };
             }
             uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
             tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
@@ -539,27 +662,35 @@ impl Context {
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
-            if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
-            }
-            for (k, &table) in tables.iter().enumerate() {
-                let mut c = base;
-                c.t = (k + 1) as f32 / (count + 1) as f32;
+            if let Some(scratch) = &self.scratch {
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
-                    for l in 0..LEVELS {
-                        c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
-                    }
-                    for l in (0..LEVELS).rev() {
-                        c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
-                    }
-                    c.level = 0;
+                    dispatch(PREP, tables[0], &base, f.render);
                 }
-                dispatch(RESOLVE, table, &c, f.size);
+                for (k, &table) in tables.iter().enumerate() {
+                    let mut c = base;
+                    c.t = (k + 1) as f32 / (count + 1) as f32;
+                    if !show_b {
+                        dispatch(CLEAR, table, &c, f.render);
+                        dispatch(KEYS, table, &c, f.render);
+                        dispatch(SCATTER, table, &c, f.render);
+                        for l in 0..LEVELS {
+                            c.level = l as u32;
+                            dispatch(DOWN, table, &c, scratch.level_size[l + 1]);
+                        }
+                        for l in (0..LEVELS).rev() {
+                            c.level = l as u32;
+                            dispatch(UP, table, &c, scratch.level_size[l]);
+                        }
+                        c.level = 0;
+                    }
+                    dispatch(RESOLVE, table, &c, f.size);
+                }
+            } else {
+                // The fast path has a single PSO. Its shader
+                // writes B on reset and samples the pair once per dispatch.
+                let mut c = base;
+                c.level = count as u32;
+                dispatch(0, tables[0], &c, f.size);
             }
             // This frame becomes the frame before.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
@@ -575,7 +706,9 @@ impl Context {
             };
             copy(f.picture, &history.picture);
             copy(f.depth, &depth_a);
-            copy(f.vectors, &vectors_a);
+            if let Some(previous) = &vectors_a {
+                copy(f.vectors, previous);
+            }
         }
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
@@ -586,7 +719,7 @@ impl Context {
 
 /// Whether [`interface`] can run: its shader compiled (the first call compiles it).
 pub(crate) fn interface_ready() -> bool {
-    crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
+    crate::host::host().is_some_and(|host| shared(&host.device, false).is_ok())
 }
 
 /// Records on `list` the title's interface put back over `outputs`, frames generated from its pictures without it:
@@ -604,7 +737,7 @@ pub(crate) fn interface(
 ) -> Result<(), String> {
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
-    let shared = shared(device)?;
+    let shared = shared(device, false)?;
     // SAFETY: live resources.
     let (a, b) = unsafe { (picture.GetDesc(), hudless.GetDesc()) };
     if (a.Width, a.Height) != (b.Width, b.Height) || read_format(a.Format) != read_format(b.Format) {

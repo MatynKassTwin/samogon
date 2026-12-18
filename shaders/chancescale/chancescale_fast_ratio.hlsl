@@ -44,7 +44,7 @@ cbuffer Params : register(b0)
     float OutScale;
     float RatioX;    // OutW / InW
     float RatioY;    // OutH / InH
-    uint  InMode;    // 0 identity, 1 sRGB encode/decode around the filter
+    uint  InMode;    // 0 identity, 1 linear via sRGB, 2 linear via sRGB with HDR highlights
     uint  Pad0;
 };
 
@@ -100,6 +100,17 @@ groupshared float4 WXw[CT_N];
 groupshared float4 WYw[CT_N];
 groupshared int WXb[CT_N];
 groupshared int WYb[CT_N];
+
+#ifdef SAMOGON_HDR_FAST
+// Keep the input's half-float RGB in the same clamped halo as the filter.
+// Recover the excess in linear space, without extra texture reads or a second dispatch.
+groupshared uint2 Scene[LT_N * LT_N];
+float3 Excess(int index)
+{
+    uint2 packed = Scene[index];
+    return max(0.0, f16tof32(uint3(packed.x & 0xFFFFu, packed.x >> 16, packed.y)) - 1.0);
+}
+#endif
 
 uint TensorBucket(float3 J)
 {
@@ -162,7 +173,14 @@ void CSFR(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
         int x = clamp(lx0 + (int)(i % LT_N), 0, w - 1);
         int y = clamp(ly0 + (int)(i / LT_N), 0, h - 1);
         float3 c = InColor.Load(int3(x, y, 0)).rgb;
-        if (InMode == 1) c = SrgbEnc(c);
+#ifdef SAMOGON_HDR_FAST
+        if (InMode == 2)
+        {
+            uint3 bits = f32tof16(c);
+            Scene[i] = uint2(bits.x | (bits.y << 16), bits.z);
+        }
+#endif
+        if (InMode != 0) c = SrgbEnc(c);
         c *= InScale;
         LY[i] = dot(c, float3(0.299, 0.587, 0.114));
         CBt[i] = dot(c, float3(-0.168736, -0.331264, 0.5));
@@ -266,6 +284,18 @@ void CSFR(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     }
     float3 rgb = float3(v + 1.402 * cr, v - 0.344136 * cb - 0.714136 * cr, v + 1.772 * cb);
     rgb = clamp(rgb, 0.0, 255.0);
-    if (InMode == 1) rgb = SrgbDec(rgb * (1.0 / 255.0)) * 255.0;
-    STORE_OUT(X, Y, float4(rgb * OutScale, 1.0));
+    if (InMode != 0) rgb = SrgbDec(rgb * (1.0 / 255.0)) * 255.0;
+    rgb *= OutScale;
+#ifdef SAMOGON_HDR_FAST
+    if (InMode == 2)
+    {
+        // Central 2x2 taps of the cubic footprint. Nonnegative weights keep
+        // bright spots bounded, even when the learned filter overshoots.
+        int top = (cy0 + 1) * LT_N + cx0 + 1;
+        float3 a = lerp(Excess(top), Excess(top + 1), frac(sx));
+        float3 d = lerp(Excess(top + LT_N), Excess(top + LT_N + 1), frac(sx));
+        rgb = min(65504.0, rgb + lerp(a, d, frac(sy)));
+    }
+#endif
+    STORE_OUT(X, Y, float4(rgb, 1.0));
 }

@@ -21,10 +21,94 @@
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Sleep up to this long before a slot, then spin.
 const SPIN: Duration = Duration::from_millis(2);
+
+// Optional desktop mode. Estimate the GPU work of a title frame using the
+// queue clocks the meter already samples. A soft target for our queues,
+// never a hardware utilization guarantee or a limit on other programs.
+const FAST_US: u64 = 33_334;
+const SLOW_US: u64 = 100_000;
+static DESKTOP_US: AtomicU64 = AtomicU64::new(FAST_US);
+
+fn desktop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var("LARP_PACE_FPS").is_ok_and(|s| s.trim().eq_ignore_ascii_case("desktop"));
+        if enabled {
+            tracing::info!("frame pacing: desktop, 10 to 30 base fps, aiming at 82% queue occupancy");
+        }
+        enabled
+    })
+}
+
+fn next_us(current: u64, busy: Option<f64>, fps: f64) -> u64 {
+    let Some(busy) = busy else { return current };
+    // Ignore stalls and missing/invalid clocks. Keep a dead band and
+    // recover gradually to avoid bouncing between two frame rates.
+    if !(0.0..=100.0).contains(&busy) || !(6.0..=240.0).contains(&fps) || (78.0..=86.0).contains(&busy) {
+        return current;
+    }
+    let target = (1_000_000.0 * busy / (82.0 * fps)).round() as u64;
+    if busy > 86.0 {
+        target.clamp(current, SLOW_US)
+    } else {
+        target.clamp((current * 9 / 10).max(FAST_US), current)
+    }
+}
+
+pub(crate) fn sample(busy: Option<f64>, fps: f64) {
+    if desktop() {
+        let current = DESKTOP_US.load(Ordering::Relaxed);
+        DESKTOP_US.store(next_us(current, busy, fps), Ordering::Relaxed);
+    }
+}
+
+// Called once per title frame, before the generator can take over. Its
+// own presents must remain free to land between two title frames.
+pub(crate) fn before_generation() {
+    if desktop() {
+        wait_for_slot(Duration::from_micros(DESKTOP_US.load(Ordering::Relaxed)), Duration::ZERO);
+    } else if let Some(duration) = fixed_slot(true) {
+        // A sleeping wait avoids occupying a logical CPU for the last
+        // 2 ms of every frame on the low-end desktop profiles.
+        wait_for_slot(duration, Duration::ZERO);
+    }
+}
+
+// A built-in generator can own the entire present and return without
+// reaching before_present(). Put the launcher cap on its input instead.
+// The SAMOGON_MENU flag also exists when users lock the menu (value 0).
+// Preserve the regular command-line wait site for non-launcher sessions.
+fn fixed_slot(before: bool) -> Option<Duration> {
+    static LAUNCHER: OnceLock<bool> = OnceLock::new();
+    let active = *LAUNCHER.get_or_init(|| std::env::var_os("SAMOGON_MENU").is_some());
+    fixed_slot_for(interval(), active, before)
+}
+
+fn fixed_slot_for(grid: Option<Duration>, launcher: bool, before: bool) -> Option<Duration> {
+    grid.filter(|_| launcher == before)
+}
+
+#[test]
+fn a_fixed_launcher_limit_waits_once_even_when_the_generator_owns_present() {
+    for launcher in [false, true] {
+        for ms in [40, 50, 67] {
+            let slot = Some(Duration::from_millis(ms));
+            let early = fixed_slot_for(slot, launcher, true);
+            let late = fixed_slot_for(slot, launcher, false);
+            assert_ne!(early.is_some(), late.is_some());
+            assert_eq!(early.is_some(), launcher);
+            assert_eq!(early.or(late), slot);
+        }
+        for before in [false, true] {
+            assert_eq!(fixed_slot_for(None, launcher, before), None);
+        }
+    }
+}
 
 /// The interval asked for (`LARP_PACE_FPS`, 5 to 120; anything else: off).
 fn interval() -> Option<Duration> {
@@ -67,7 +151,11 @@ fn plan_with(next: Option<Instant>, now: Instant, interval: Duration, even: bool
 
 /// Before the title's present: waits for its slot on the grid.
 pub(crate) fn before_present() {
-    let Some(interval) = interval() else { return };
+    let Some(interval) = fixed_slot(false) else { return };
+    wait_for_slot(interval, SPIN);
+}
+
+fn wait_for_slot(interval: Duration, spin: Duration) {
     let now = Instant::now();
     let wait = {
         let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
@@ -80,11 +168,24 @@ pub(crate) fn before_present() {
     }
     let _zone = larp_tracy::zone!("frame pacing: wait");
     let deadline = now + wait;
-    if wait > SPIN {
-        std::thread::sleep(wait - SPIN);
+    if wait > spin {
+        std::thread::sleep(wait - spin);
     }
     while Instant::now() < deadline {
         std::hint::spin_loop();
+    }
+}
+
+#[test]
+fn desktop_pacing_uses_the_measured_queue_time_and_recovers_gradually() {
+    let loaded = next_us(FAST_US, Some(98.0), 14.0);
+    assert_eq!(loaded, 85_366);
+    assert_eq!(next_us(loaded, Some(82.0), 11.7), loaded);
+    assert_eq!(next_us(loaded, Some(30.0), 11.7), loaded * 9 / 10);
+    assert_eq!(next_us(FAST_US, Some(5.0), 30.0), FAST_US);
+    assert_eq!(next_us(FAST_US, Some(100.0), 8.0), SLOW_US);
+    for (busy, fps) in [(None, 14.0), (Some(f64::NAN), 14.0), (Some(99.0), 2.0), (Some(99.0), f64::NAN)] {
+        assert_eq!(next_us(loaded, busy, fps), loaded);
     }
 }
 

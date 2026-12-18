@@ -1,0 +1,200 @@
+using System;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace Samogon {
+// Read each byte of a run at most once. Tracing may split a record across
+// writes, including the ANSI escapes bracketing the field names.
+internal sealed class LiveProgress {
+    internal enum Stage { Starting, Warmup, Menu, World, Scene, Playing, Idle, Stopping }
+    internal Stage Phase {get; private set;}
+    internal int Remaining=-1, Planned=-1, Completed=-1;
+    internal string Generator="";
+    internal double Fps, Calls;
+    internal bool Paired;
+    double measured;
+    bool skipPair, phasesBuilt, upscaled;
+    double candidate;
+    string tail="";
+    long offset;
+    readonly byte[] buffer=new byte[65536];
+    static readonly Regex Ansi=new Regex(@"\x1b\[[0-?]*[ -/]*[@-~]");
+    static readonly Regex Queue=new Regex(@"in earlier runs are queued .*?\bqueued=(\d+)\s+quad_mask_variants=(\d+)");
+    static readonly Regex Done=new Regex(@"\bmade=(\d+)");
+    static readonly Regex Rate=new Regex(@"host: ([0-9.]+) fps, [0-9.]+ ms/frame.*? (\d+) draws/frame");
+    static readonly Regex Left=new Regex(@"\((\d+) being made\)");
+    static readonly Regex Mode=new Regex(@"\b(ChanceFrame|MVFG|DLSS|FSR|DittoSR|XeSS) frame generation: on\b");
+    static readonly Regex Present=new Regex(@"host: (ChanceFrame|MVFG): ([0-9.]+) Present calls/s, ([0-9.]+) title frames/s");
+    static readonly CultureInfo Ru=CultureInfo.GetCultureInfo("ru-RU");
+    static string Count(int x) {return x<0?"—":x.ToString("N0",Ru);}
+    static string RateText(double x) {return x.ToString("0.#",Ru);}
+    static bool Number(string s,out double v) {
+        return double.TryParse(s,NumberStyles.AllowDecimalPoint,CultureInfo.InvariantCulture,out v) && v>=0 && v<100000;
+    }
+    internal void Read(string file,double now) {
+        using(var f=File.Open(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
+            long end=f.Length;
+            if(end<offset) {
+                offset=0; tail=""; Phase=Stage.Starting;
+                Remaining=Planned=Completed=-1; Generator=""; Calls=Fps=0; Paired=skipPair=false;
+                phasesBuilt=upscaled=false; candidate=0;
+            }
+            f.Position=offset;
+            // Bound work during a burst to 256 KiB per poll. Only ASCII
+            // tracing markers are parsed, never any paths or user values.
+            for(int i=0;i<4 && offset<end;i++) {
+                int n=f.Read(buffer,0,(int)Math.Min(end-offset,buffer.Length));
+                if(n==0)break;
+                offset+=n; Feed(Encoding.UTF8.GetString(buffer,0,n),now);
+            }
+        }
+    }
+    internal void Feed(string chunk,double now) {
+        string text=tail+chunk;
+        int start=0,end;
+        while((end=text.IndexOf('\n',start))>=0) {
+            if(end-start<=16384) {
+                string line=text.Substring(start,end-start);
+                Record(line.IndexOf('\x1b')<0?line:Ansi.Replace(line,""),now);
+            }
+            start=end+1;
+        }
+        tail=text.Length-start>16384?"":text.Substring(start);
+    }
+    void Record(string line,double now) {
+        if(line.Contains("title: constraining then suspending")||line.Contains("title: ending (suspended)")){
+            Phase=Stage.Stopping; return;
+        }
+        if(Phase==Stage.Stopping)return;
+        int n,k;
+        Match m;
+        if(line.Contains("in earlier runs are queued")) {
+            m=Queue.Match(line);
+            if(m.Success && int.TryParse(m.Groups[1].Value,out n) && int.TryParse(m.Groups[2].Value,out k) && n<=int.MaxValue-k) {
+                Planned=n+k;
+                if(Planned>0)Phase=Stage.Warmup;
+            }
+        }else if(line.Contains("every queued one is made")) {
+            m=Done.Match(line);
+            Completed=m.Success && int.TryParse(m.Groups[1].Value,out n)?n:-1;
+            Remaining=0; Phase=Stage.Menu; phasesBuilt=upscaled=false; candidate=0;
+        }else if(line.Contains("render phases are built")||line.Contains("the world's load is over")) {
+            Remaining=0; Phase=Stage.Scene; phasesBuilt=true; candidate=0;
+        }else if(line.Contains("ChanceScale: pass recorded for these sizes")) {
+            upscaled=phasesBuilt && line.Contains("stretch_only=false");
+        }else if(line.Contains("ChanceScale: input mode chosen by ")) {
+            // Older runs print the pass record only once, while still stretching.
+            // chancescale.rs calls input_mode() only on the full model path.
+            upscaled=phasesBuilt;
+        }else if(line.Contains("ChanceScale: given up") || line.Contains("ChanceScale cannot answer") ||
+                 line.Contains("ChanceScale: a dispatch got a plain stretch")) {
+            upscaled=false;
+        }else if(line.Contains("frame generation: on")) {
+            m=Mode.Match(line);
+            if(m.Success) {
+                skipPair=Generator!="";
+                Generator=m.Groups[1].Value; Paired=false;
+            }
+        }else if(line.Contains("frame generation: off")||line.Contains("no frame generation in this run")) {
+            Generator="Выкл."; Paired=false; candidate=0;
+        }else if(line.Contains(" fps, ")) {
+            m=Rate.Match(line);
+            double fps;
+            if(!m.Success || !Number(m.Groups[1].Value,out fps) || !int.TryParse(m.Groups[2].Value,out k))return;
+            m=Left.Match(line); Remaining=m.Success && int.TryParse(m.Groups[1].Value,out n)?n:-1;
+            Paired=false; Calls=Fps=candidate=0;
+            // Keep the 2,000-draw heavy gate. For the live panel only, also
+            // allow lighter 3D scenes after world load with a full upscale or
+            // extra presents in THIS sample. Menu frames here have 1–14 draws.
+            if(Phase==Stage.Starting && Remaining>0)Phase=Stage.Warmup;
+            if(Phase==Stage.Warmup)return;
+            if(Phase==Stage.Menu && Remaining>0)Phase=Stage.World;
+            if(Phase==Stage.Menu || Phase==Stage.World)return;
+            bool lighter=phasesBuilt && k>500 && fps>0;
+            measured=now;
+            if(k>=2000 || (lighter && upscaled)) {
+                Phase=Stage.Playing; Fps=fps;
+            }else {
+                if(lighter)candidate=fps;
+                if(Phase==Stage.Playing)Phase=Stage.Idle;
+            }
+        }else if(line.Contains(" Present calls/s")) {
+            m=Present.Match(line);
+            if(!m.Success)return;
+            if(skipPair){skipPair=false;return;}
+            double calls,source;
+            if(now-measured>3 || !Number(m.Groups[2].Value,out calls) ||
+               !Number(m.Groups[3].Value,out source))return;
+            if(candidate>0 && Math.Abs(source-candidate)<=0.05 && calls>source+0.1) {
+                Phase=Stage.Playing; Fps=candidate; candidate=0;
+            }
+            if(Phase!=Stage.Playing || Math.Abs(source-Fps)>0.05)return;
+            Generator=m.Groups[1].Value; Calls=calls; Paired=true;
+        }
+    }
+    internal bool IsLive(double now) {return Phase==Stage.Playing && now-measured<=15;}
+    internal string Hint(double now) {
+        switch(Phase) {
+            case Stage.Warmup:
+                if(Remaining==0)return "Очередь пуста. Движок ещё не подтвердил завершение.";
+                return "PSO — объекты рендеринга. Размер очереди может меняться.";
+            case Stage.Menu:return "Показатели меню не входят в игровой FPS.";
+            case Stage.World:return "Общее число объектов мира заранее неизвестно.";
+            case Stage.Scene:return "Загрузка уровня может продолжаться после подготовки PSO.";
+            case Stage.Idle:return "Ждём следующий замер трёхмерной сцены.";
+            case Stage.Playing:
+                if(!IsLive(now))return "Свежих замеров пока нет.";
+                if(Paired && Calls>Fps+0.1)return "Генерация добавляет вызовы Present. Их частота может отличаться от FPS на экране.";
+                if(Paired)return "В этом интервале дополнительных вызовов Present нет.";
+                return Generator=="Выкл."?"Показана частота кадров самой игры.":"Ждём подтверждения работы генератора.";
+            case Stage.Stopping:return "После выхода появится отчёт на вкладке «Данные».";
+            default:return "Счётчики появятся после формирования очереди.";
+        }
+    }
+    internal string Title {
+        get {
+            switch(Phase) {
+                case Stage.Warmup:return "Подготовка шейдеров";
+                case Stage.Menu:return "Меню игры";
+                case Stage.World:return "Загрузка мира";
+                case Stage.Scene:return "Подготовка сцены";
+                case Stage.Playing:return "Игра";
+                case Stage.Idle:return "Меню или лёгкая сцена";
+                case Stage.Stopping:return "Завершение";
+                default:return "Чтение кэша";
+            }
+        }
+    }
+    internal string Summary {
+        get {
+            switch(Phase) {
+                case Stage.Warmup:return Remaining==0?"Проверяем готовность к запуску…":"Игра примет ввод после прогрева.";
+                case Stage.Menu:return "Прогрев завершён. Можно продолжить в окне игры.";
+                case Stage.World:return "Новые объекты добавляются по мере загрузки мира.";
+                case Stage.Scene:return "Очередь мира обработана. Ждём кадры сцены.";
+                case Stage.Playing:return "F9   Статистика     ·     F10   Меню";
+                case Stage.Idle:return "Показатели появятся при возвращении к игре.";
+                case Stage.Stopping:return "Ожидаем закрытия игры.";
+                default:return "Ожидаем данные движка…";
+            }
+        }
+    }
+    // The initial queue may grow. Only the final made= field is exact.
+    // The world has no known total, so it never gets a percentage.
+    internal double Fraction {
+        get {return Phase==Stage.Warmup && Planned>0 && Remaining>0 && Remaining<=Planned?1.0-(double)Remaining/Planned:-1;}
+    }
+    internal string[] Stats(double now) {
+        if(Phase==Stage.Playing || Phase==Stage.Idle) {
+            bool fresh=IsLive(now);
+            return new[]{"Базовый FPS",fresh?RateText(Fps):"—","Генератор",Generator==""?"—":Generator,
+                "Вызовов Present/с",fresh&&Paired?RateText(Calls):"—"};
+        }
+        bool approx=Fraction>=0;
+        return new[]{approx?"Готово PSO, оценка":"Готово при прогреве",approx?"≈ "+Count(Planned-Remaining):Count(Completed),
+            Phase==Stage.World?"Осталось для мира":"Осталось PSO",Count(Remaining),"В начале прогрева",Count(Planned)};
+    }
+}
+}

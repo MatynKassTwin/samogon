@@ -275,3 +275,34 @@ fn new_and_empty_quad_files_start_with_the_first_key() {
     append_quads(&path, &keys).unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), "first\nsecond\n");
 }
+
+#[test]
+fn history_ignores_zeroed_records_and_preserves_surviving_bytes() {
+    let scratch = TestDir::new();
+    let dir = &scratch.0;
+    let a = "a".repeat(32);
+    let b = "b".repeat(32);
+    let c = "c".repeat(32);
+    let old = format!("{a}\n{}\n{b}\n", "\0".repeat(33 * 728));
+    for name in [DRAWN_FILE, QUADS_FILE] {
+        fs::write(dir.join(name), &old).unwrap();
+    }
+    let expected = HashSet::from([a.clone(), b.clone()]);
+    assert_eq!(drawn_index(old.as_bytes()), (expected.clone(), old.len()));
+    assert_eq!(try_read_key_file(dir, QUADS_FILE).unwrap(), expected);
+    save_draws(dir, &mut None, &[&a, &b, &c]);
+    append_quads(&dir.join(QUADS_FILE), std::slice::from_ref(&c)).unwrap();
+    for name in [DRAWN_FILE, QUADS_FILE] {
+        assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), format!("{old}{c}\n"));
+    }
+}
+
+#[test]
+fn changed_key_file_is_not_overwritten() {
+    let scratch = TestDir::new();
+    let path = scratch.0.join(QUADS_FILE);
+    fs::write(&path, "other\n").unwrap();
+    let mut file = OpenOptions::new().read(true).append(true).open(&path).unwrap();
+    assert!(append_key_bytes(&mut file, 0, b"new\n").is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "other\n");
+}

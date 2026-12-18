@@ -1,0 +1,243 @@
+<DrawingImage xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
+  <DrawingImage.Drawing>
+   <DrawingGroup>
+    <!-- Graphite enamel -->
+    <GeometryDrawing Geometry="M59,0 H197 Q256,0 256,59 V197 Q256,256 197,256 H59 Q0,256 0,197 V59 Q0,0 59,0 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0.15,0" EndPoint="0.8,1">
+          <GradientStop Offset="0" Color="#6F7178"/>
+          <GradientStop Offset="0.26" Color="#363B43"/>
+          <GradientStop Offset="0.7" Color="#272B32"/>
+          <GradientStop Offset="1" Color="#16181C"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M59,3 H197 Q253,3 253,59 V197 Q253,253 197,253 H59 Q3,253 3,197 V59 Q3,3 59,3 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0.15,0" EndPoint="0.8,1">
+          <GradientStop Offset="0" Color="#343844"/>
+          <GradientStop Offset="0.37" Color="#20242C"/>
+          <GradientStop Offset="0.8" Color="#12161D"/>
+          <GradientStop Offset="1" Color="#1F1E22"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M14,188 a119,63 0 1 1 238,0 a119,63 0 1 1 -238,0 Z">
+      <GeometryDrawing.Brush>
+        <RadialGradientBrush Center=".5,.5" GradientOrigin=".5,.5" RadiusX=".5" RadiusY=".5">
+          <GradientStop Offset="0" Color="#A8090A0E"/>
+          <GradientStop Offset="0.64" Color="#76080B11"/>
+          <GradientStop Offset="1" Color="#00070809"/>
+        </RadialGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M76,154 a90,100 0 1 1 180,0 a90,100 0 1 1 -180,0 Z">
+      <GeometryDrawing.Brush>
+        <RadialGradientBrush Center=".5,.5" GradientOrigin=".5,.5" RadiusX=".5" RadiusY=".5">
+          <GradientStop Offset="0" Color="#B6FD792D"/>
+          <GradientStop Offset="0.7" Color="#31E05A2F"/>
+          <GradientStop Offset="1" Color="#00A84224"/>
+        </RadialGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <!-- Bent copper condenser and tap -->
+    <GeometryDrawing Geometry="M76,74 V54 Q76,30 101,30 H204 C219,30 220,50 204,50 H166 C151,50 151,70 166,70 H172 V75">
+      <GeometryDrawing.Pen>
+        <Pen Brush="#AE101218" Thickness="21" LineJoin="Round" StartLineCap="Round" EndLineCap="Round"/>
+      </GeometryDrawing.Pen>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M76,74 V54 Q76,30 101,30 H204 C219,30 220,50 204,50 H166 C151,50 151,70 166,70 H172 V75">
+      <GeometryDrawing.Pen>
+        <Pen Brush="#A04326" Thickness="16" LineJoin="Round" StartLineCap="Round" EndLineCap="Round"/>
+      </GeometryDrawing.Pen>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M74,68 V53 Q74,28 100,28 H204 C220,28 220,48 204,48 H165 C149,48 149,68 165,68 H170 V74">
+      <GeometryDrawing.Pen>
+        <Pen Brush="#F38644" Thickness="12" LineJoin="Round" StartLineCap="Round" EndLineCap="Round"/>
+      </GeometryDrawing.Pen>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M72,54 Q72,25 100,25 H204 Q211,25 214,31 M161,46 Q153,47 151,55 M166,45 H205">
+      <GeometryDrawing.Pen>
+        <Pen Brush="#FFD59A" Thickness="3.3" LineJoin="Round" StartLineCap="Round" EndLineCap="Round"/>
+      </GeometryDrawing.Pen>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M87,27 Q92,25 103,25 H115 M179,45 H189">
+      <GeometryDrawing.Pen>
+        <Pen Brush="#FFEDD3" Thickness="2" LineJoin="Round" StartLineCap="Round" EndLineCap="Round"/>
+      </GeometryDrawing.Pen>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M156,70 Q156,67 160,67 H184 Q188,67 188,70 V77 Q188,81 184,81 H160 Q156,81 156,77 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Offset="0" Color="#D26A36"/>
+          <GradientStop Offset="0.14" Color="#FFA153"/>
+          <GradientStop Offset="0.27" Color="#FFE1A8"/>
+          <GradientStop Offset="0.48" Color="#FFA953"/>
+          <GradientStop Offset="0.71" Color="#E06C31"/>
+          <GradientStop Offset="0.89" Color="#A64228"/>
+          <GradientStop Offset="1" Color="#E77C49"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Brush="#FFE2AA" Geometry="M160,67 H185 V69 H160 Z"/>
+    <GeometryDrawing Geometry="M61,56 H91 Q95,56 95,60 V68 H57 V60 Q57,56 61,56 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Offset="0" Color="#D26A36"/>
+          <GradientStop Offset="0.14" Color="#FFA153"/>
+          <GradientStop Offset="0.27" Color="#FFE1A8"/>
+          <GradientStop Offset="0.48" Color="#FFA953"/>
+          <GradientStop Offset="0.71" Color="#E06C31"/>
+          <GradientStop Offset="0.89" Color="#A64228"/>
+          <GradientStop Offset="1" Color="#E77C49"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Brush="#FFE4B2" Geometry="M62,57 H89 V59 H62 Z"/>
+    <!-- Domed still -->
+    <GeometryDrawing Geometry="M66,66 H86 C87,85 130,84 130,123 H22 C22,84 65,85 66,66 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Offset="0" Color="#923E26"/>
+          <GradientStop Offset="0.1" Color="#E3783B"/>
+          <GradientStop Offset="0.25" Color="#FFB170"/>
+          <GradientStop Offset="0.38" Color="#F69148"/>
+          <GradientStop Offset="0.58" Color="#D65B27"/>
+          <GradientStop Offset="0.76" Color="#923526"/>
+          <GradientStop Offset="0.93" Color="#58222A"/>
+          <GradientStop Offset="1" Color="#C96834"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M25,115 C29,87 64,87 66,66 H74 C69,91 42,86 40,115 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+          <GradientStop Offset="0" Color="#36FFE3A0"/>
+          <GradientStop Offset="1" Color="#74FFDE93"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Brush="#FFDC9D" Geometry="M62,78 C51,89 35,91 29,106 Q36,94 57,87 Z"/>
+    <GeometryDrawing Brush="#72EA6D2D" Geometry="M103,91 C121,100 123,109 123,115 H111 Q112,104 103,91 Z"/>
+    <GeometryDrawing Geometry="M24,120 H128 V189 Q128,218 106,218 H46 Q24,218 24,189 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Offset="0" Color="#923E26"/>
+          <GradientStop Offset="0.1" Color="#E3783B"/>
+          <GradientStop Offset="0.25" Color="#FFB170"/>
+          <GradientStop Offset="0.38" Color="#F69148"/>
+          <GradientStop Offset="0.58" Color="#D65B27"/>
+          <GradientStop Offset="0.76" Color="#923526"/>
+          <GradientStop Offset="0.93" Color="#58222A"/>
+          <GradientStop Offset="1" Color="#C96834"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Brush="#563D1820" Geometry="M24,125 H128 V148 Q73,133 24,138 Z"/>
+    <GeometryDrawing Geometry="M30,131 H47 L43,197 H30 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Offset="0" Color="#08FFF5CE"/>
+          <GradientStop Offset="1" Color="#45FFF2BE"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M24,192 H128 Q128,219 108,219 H44 Q24,219 24,192 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+          <GradientStop Offset="0" Color="#50A63724"/>
+          <GradientStop Offset="1" Color="#9B6F261D"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Brush="#E37139" Geometry="M27,201 Q31,217 52,217 H89 Q58,222 42,219 Q30,216 27,201 Z"/>
+    <GeometryDrawing Geometry="M22,114 H130 Q135,114 135,120 V124 Q135,130 130,130 H22 Q17,130 17,124 V120 Q17,114 22,114 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Offset="0" Color="#D26A36"/>
+          <GradientStop Offset="0.14" Color="#FFA153"/>
+          <GradientStop Offset="0.27" Color="#FFE1A8"/>
+          <GradientStop Offset="0.48" Color="#FFA953"/>
+          <GradientStop Offset="0.71" Color="#E06C31"/>
+          <GradientStop Offset="0.89" Color="#A64228"/>
+          <GradientStop Offset="1" Color="#E77C49"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Brush="#CCFFDCA6" Geometry="M20,115 H115 L114,117 H20 Z"/>
+    <GeometryDrawing Brush="#B8A64525" Geometry="M23,127 H128 V130 H23 Z"/>
+    <GeometryDrawing Geometry="M24,187 H123 V200 H24 Q20,200 20,195 V192 Q20,187 24,187 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Offset="0" Color="#D26A36"/>
+          <GradientStop Offset="0.14" Color="#FFA153"/>
+          <GradientStop Offset="0.27" Color="#FFE1A8"/>
+          <GradientStop Offset="0.48" Color="#FFA953"/>
+          <GradientStop Offset="0.71" Color="#E06C31"/>
+          <GradientStop Offset="0.89" Color="#A64228"/>
+          <GradientStop Offset="1" Color="#E77C49"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Brush="#C2FFDBA0" Geometry="M23,188 H113 V190 H23 Z"/>
+    <GeometryDrawing Brush="#A79E3922" Geometry="M23,198 H111 V201 H24 Z"/>
+    <GeometryDrawing Brush="#75462623" Geometry="M44,160 a20,20 0 1 1 40,0 a20,20 0 1 1 -40,0 Z"/>
+    <GeometryDrawing Geometry="M44,158 a20,20 0 1 1 40,0 a20,20 0 1 1 -40,0 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0.15,0" EndPoint="0.8,1">
+          <GradientStop Offset="0" Color="#FFE0A4"/>
+          <GradientStop Offset="0.45" Color="#FFC276"/>
+          <GradientStop Offset="1" Color="#D57742"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Brush="#24212A" Geometry="M49,158 a15,15 0 1 1 30,0 a15,15 0 1 1 -30,0 Z"/>
+    <GeometryDrawing Geometry="M54,157 A10,10 0 0 1 70,150">
+      <GeometryDrawing.Pen>
+        <Pen Brush="#FFD18A" Thickness="2.4" LineJoin="Round" StartLineCap="Round" EndLineCap="Round"/>
+      </GeometryDrawing.Pen>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M63,160 L73,153">
+      <GeometryDrawing.Pen>
+        <Pen Brush="#FEA155" Thickness="3" LineJoin="Round" StartLineCap="Round" EndLineCap="Round"/>
+      </GeometryDrawing.Pen>
+    </GeometryDrawing>
+    <GeometryDrawing Brush="#FFD699" Geometry="M60,159 a3,3 0 1 1 6,0 a3,3 0 1 1 -6,0 Z"/>
+    <!-- Amber spirit and the cut-out monogram -->
+    <GeometryDrawing Geometry="M172,88 C157,112 110,140 110,176 C110,211 137,235 172,235 C208,235 234,211 234,176 C234,141 188,113 172,88 Z">
+      <GeometryDrawing.Pen>
+        <Pen Brush="#ED14161A" Thickness="16" LineJoin="Round" StartLineCap="Round" EndLineCap="Round"/>
+      </GeometryDrawing.Pen>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M172,88 C157,112 110,140 110,176 C110,211 137,235 172,235 C208,235 234,211 234,176 C234,141 188,113 172,88 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0.15,0" EndPoint="0.8,1">
+          <GradientStop Offset="0" Color="#FFEFAE"/>
+          <GradientStop Offset="0.29" Color="#FFD075"/>
+          <GradientStop Offset="0.55" Color="#FF974D"/>
+          <GradientStop Offset="0.86" Color="#EF5A2D"/>
+          <GradientStop Offset="1" Color="#FA8634"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Brush="#FFEBAB" Geometry="M172,88 C157,112 110,140 110,176 C110,190 115,203 122,210 C101,163 147,128 172,97 C195,125 225,145 234,175 C232,140 188,112 172,88 Z"/>
+    <GeometryDrawing Brush="#CEFFF2BC" Geometry="M117,179 C117,155 137,134 154,120 Q119,161 121,181 Q120,186 117,179 Z"/>
+    <GeometryDrawing Brush="#AEBC3B25" Geometry="M118,198 C136,235 207,246 230,187 Q225,230 176,234 Q139,236 118,198 Z"/>
+    <GeometryDrawing Brush="#DAFFAB51" Geometry="M132,211 C158,236 198,230 217,205 Q202,231 172,231 Q146,231 132,211 Z"/>
+    <GeometryDrawing Geometry="M208,143 L194,157 C188,151 180,148 171,148 C162,148 157,151 157,155 C157,160 163,161 177,164 C200,169 209,176 207,190 C205,207 190,217 169,217 C153,217 139,212 129,202 L142,187 C150,195 160,199 171,199 C181,199 186,196 186,191 C186,187 180,184 166,181 C144,177 134,169 136,155 C138,139 153,130 173,130 C188,130 200,135 208,143 Z">
+      <GeometryDrawing.Brush>
+        <LinearGradientBrush StartPoint="0.15,0" EndPoint="0.8,1">
+          <GradientStop Offset="0" Color="#31212A"/>
+          <GradientStop Offset="0.4" Color="#181A22"/>
+          <GradientStop Offset="1" Color="#301A22"/>
+        </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+    </GeometryDrawing>
+    <GeometryDrawing Geometry="M139,167 C146,180 188,180 186,191 M142,212 Q162,222 183,216">
+      <GeometryDrawing.Pen>
+        <Pen Brush="#90FFE095" Thickness="1.8" LineJoin="Round" StartLineCap="Round" EndLineCap="Round"/>
+      </GeometryDrawing.Pen>
+    </GeometryDrawing>
+   </DrawingGroup>
+  </DrawingImage.Drawing>
+</DrawingImage>

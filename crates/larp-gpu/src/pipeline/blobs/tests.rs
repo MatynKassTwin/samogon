@@ -74,6 +74,46 @@ fn scratch_folders_made_at_once_on_many_threads_are_all_different() {
     }
 }
 
+#[test]
+fn the_warm_directory_index_is_a_temporary_positive_hint() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let dir = store.entries.as_deref().unwrap();
+    let file = path_of(dir, PSO);
+    let shard = file.parent().unwrap();
+    fs::create_dir_all(shard).unwrap();
+    fs::write(&file, [0; HEADER + 1]).unwrap();
+    let short = "0123456789abcdef0123456789abcdea";
+    let empty = "0123456789abcdef0123456789abcdeb";
+    let folder = "0123456789abcdef0123456789abcdec";
+    fs::write(path_of(dir, short), [0; HEADER]).unwrap();
+    fs::write(path_of(dir, empty), []).unwrap();
+    fs::create_dir(path_of(dir, folder)).unwrap();
+    fs::write(file.with_extension("tmp"), [0; HEADER + 1]).unwrap();
+    fs::write(shard.join("x".repeat(30)), [0; HEADER + 1]).unwrap();
+    assert_eq!(scan_shard(shard).unwrap().len(), 1);
+    let index = Arc::new(WarmIndex::new());
+    *store.warm_index.lock().unwrap() = Some(index.clone());
+    assert!(index.contains(dir, PSO));
+    for name in [short, empty, folder] {
+        assert!(!store.has_file(name, true));
+    }
+    // Both a new entry in an existing shard and a failed enumeration fall back to stat.
+    fs::write(path_of(dir, short), [0; HEADER + 1]).unwrap();
+    assert!(store.has_file(short, true));
+    let late = "f123456789abcdef0123456789abcdea";
+    assert!(!store.has_file(late, true));
+    fs::create_dir(dir.join("f1")).unwrap();
+    fs::write(path_of(dir, late), [0; HEADER + 1]).unwrap();
+    assert!(store.has_file(late, true));
+    fs::remove_file(file).unwrap();
+    assert!(index.contains(dir, PSO));
+    assert!(!store.has_file(PSO, false));
+    store.discard_index();
+    assert!(!store.has_file(PSO, true));
+    assert_eq!(Arc::strong_count(&index), 1);
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Call<T> {
     Accepted(T),

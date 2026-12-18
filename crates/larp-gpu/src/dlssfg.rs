@@ -138,10 +138,12 @@ pub enum Generator {
     Mvfg,
     /// DittoSR's, through its runtime, on the same path as AMD's.
     Ditto,
+    /// A one-dispatch alternative with a separate PSO, history and output limit.
+    ChanceFrame,
 }
 
 impl Generator {
-    const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
+    const ALL: [Generator; 5] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto, Generator::ChanceFrame];
 
     fn index(self) -> usize {
         self as usize
@@ -152,6 +154,7 @@ impl Generator {
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
             Generator::Mvfg => "MVFG",
+            Generator::ChanceFrame => "ChanceFrame",
             Generator::Ditto => "DittoSR",
         }
     }
@@ -163,6 +166,7 @@ impl Generator {
             Generator::Dlss => "layer: DLSS frame generation",
             Generator::Fsr => "layer: FSR frame generation",
             Generator::Mvfg => "layer: MVFG frame generation",
+            Generator::ChanceFrame => "layer: ChanceFrame frame generation",
             Generator::Ditto => "layer: DittoSR frame generation",
         }
     }
@@ -187,7 +191,7 @@ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 /// each generates to one of the title's, or why it is not there.
 /// (`crate::mfg::effective_max_generated` is applied dynamically so late
 /// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
-static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
+static OFFERED: [OnceLock<Result<u32, String>>; Generator::ALL.len()] = [const { OnceLock::new() }; Generator::ALL.len()];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -195,7 +199,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+static GAVE_UP: [OnceLock<String>; Generator::ALL.len()] = [const { OnceLock::new() }; Generator::ALL.len()];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -213,7 +217,7 @@ fn not_prepared(generator: Generator) -> String {
         Generator::Dlss => Some(crate::dlss::DLSS),
         Generator::Fsr => Some(crate::dlss::FSR),
         Generator::Ditto => Some(crate::dlss::DITTO),
-        Generator::Mvfg => None,
+        Generator::Mvfg | Generator::ChanceFrame => None,
     };
     no_upscaler(upscaler.and_then(crate::dlss::why_missing))
 }
@@ -251,6 +255,7 @@ fn chosen() -> Generator {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
+        6 => Generator::ChanceFrame,
         4 => Generator::Ditto,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
@@ -274,6 +279,41 @@ pub fn offered() -> Result<(Generator, u32), String> {
     })
 }
 
+/// Read-only choices for the desktop menu. Numeric IDs are the option values
+/// in larp-game, not array offsets into Generator::ALL.
+pub struct MenuOffers {
+    pub upscalers: [bool; 5],
+    pub generators: [bool; 7],
+    pub most: u32,
+    pub fast: bool,
+}
+
+/// Do not restrict the picker before preparation or for a proxy swap chain.
+/// No DLL loading, setting changes or premature selection of an upscaler.
+pub fn menu_offers() -> Option<MenuOffers> {
+    if OFFERED.iter().any(|slot| slot.get().is_none()) || crate::slfg::live() || crate::xefg::on() {
+        return None;
+    }
+    use crate::dlss::{CHANCE, DITTO, DLSS, FSR, OWN, ready};
+    let dlss = can(Generator::Dlss);
+    let fsr = can(Generator::Fsr);
+    // A restart is required for XeSS. Probe only the files xefg::load needs.
+    static XESS: OnceLock<bool> = OnceLock::new();
+    let xess = *XESS.get_or_init(|| {
+        std::env::var("LARP_XESS_PATH").is_ok_and(|dir| {
+            !dir.trim().is_empty() && ["libxell.dll", "libxess_fg.dll"].iter().all(|file| std::path::Path::new(&dir).join(file).is_file())
+        })
+    });
+    Some(MenuOffers {
+        upscalers: [OWN, DLSS, FSR, DITTO, CHANCE].map(ready),
+        generators: [dlss || fsr, dlss, fsr, can(Generator::Mvfg), can(Generator::Ditto), xess, can(Generator::ChanceFrame)],
+        most: if crate::xefg::picked() { 3 } else { offered_by(chosen()).unwrap_or(0) },
+        // ready() guarantees that model() reads only the populated OnceLock.
+        fast: crate::dlss::chance_selected() && ready(CHANCE)
+            && matches!(crate::chancescale::model(), Ok(crate::chancescale::Loaded::Fast(_))),
+    })
+}
+
 /// Asks for `count` frames generated to each of the title's (0: off), from
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
@@ -282,7 +322,7 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Intel XeSS;
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Intel XeSS, 6 ChanceFrame;
 /// `None`: the default, DLSS where it can generate, else FSR), from any
 /// thread at any time; taken at the title's next present. XeSS is a swap
 /// chain made at the game's start ([`crate::xefg`]): picked, it generates
@@ -291,7 +331,7 @@ pub fn ask_generator(which: Option<u32>) {
     crate::xefg::pick(which == Some(5));
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=4 | 6)) => n,
             Some(5) => 3,
             _ => 0,
         },
@@ -341,6 +381,7 @@ pub fn status() -> String {
             Generator::Dlss => larp_core::i18n::format("status.fg_dlss_active", &[&count, &(count + 1)]),
             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
             Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
+            Generator::ChanceFrame => format!("ChanceFrame {}x", count + 1),
             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
         }
     };
@@ -432,7 +473,7 @@ pub fn prepare() -> Vec<String> {
         let _ = OFFERED[generator.index()].get_or_init(|| match generator {
             Generator::Dlss => available_dlss(),
             Generator::Fsr => available_fsr(),
-            Generator::Mvfg => available_mvfg(),
+            Generator::Mvfg | Generator::ChanceFrame => available_mvfg(generator == Generator::ChanceFrame),
             Generator::Ditto => available_ditto(),
         });
         let found = offered_by(generator);
@@ -442,7 +483,7 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss | Generator::Mvfg | Generator::Ditto => String::new(),
+                    Generator::Dlss | Generator::Mvfg | Generator::ChanceFrame | Generator::Ditto => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -459,7 +500,49 @@ pub fn prepare() -> Vec<String> {
             n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
         },
     ));
+    warm_desktop_pipelines(generator, start);
     lines
+}
+
+/// After the upscaler and device have been prepared but before the title runs.
+/// Compiles only the selected PSOs. No command lists, GPU submissions, texture
+/// allocation or model uploads here. The normal lazy path remains the consumer.
+fn warm_desktop_pipelines(generator: Generator, start: u32) {
+    // The launcher sets SAMOGON_MENU even when the profile is locked (0).
+    if std::env::var_os("SAMOGON_MENU").is_none()
+        || !crate::dlss::chance_selected()
+        || crate::dlss::upscaler() != crate::dlss::CHANCE
+    {
+        return;
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return };
+    let frame = generator == Generator::ChanceFrame && start != 0 && !crate::slfg::ready() && !crate::xefg::on();
+    static START: Once = Once::new();
+    START.call_once(|| {
+        let spawned = std::thread::Builder::new().name("samogon-pso-warmup".into()).spawn(move || {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            // SAFETY: only the current thread's own pseudo handle.
+            if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } == 0 {
+                tracing::debug!("Samogon: background priority unavailable, using lazy compilation");
+                return;
+            }
+            let began = Instant::now();
+            if let Err(why) = crate::chancescale::warm_pipelines(&host.device) {
+                tracing::warn!(%why, "Samogon: ChanceScale pipeline warmup failed");
+                return;
+            }
+            if frame && let Err(why) = crate::mvfg::warm_chanceframe(&host.device) {
+                tracing::warn!(%why, "Samogon: ChanceFrame pipeline warmup failed");
+                return;
+            }
+            tracing::info!(chanceframe = frame, ms = began.elapsed().as_millis() as u64, "Samogon: selected pipelines ready");
+        });
+        if let Err(why) = spawned {
+            tracing::debug!(%why, "Samogon: no warmup thread, using lazy compilation");
+        }
+    });
 }
 
 /// The most frames NGX's feature generates to one of the title's, or why
@@ -760,11 +843,11 @@ mod dlssg_version_tests {
 /// The most frames FSR generates to one of the title's, or why it is not
 /// there: AMD's runtime, and a version of its frame generation for the card.
 /// The layer's own generator needs only the frame's inputs, which come with the title's upscaler dispatch.
-fn available_mvfg() -> Result<u32, String> {
+fn available_mvfg(fast: bool) -> Result<u32, String> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
-    Ok(crate::mvfg::MOST)
+    Ok(crate::mvfg::output_limit(fast))
 }
 
 fn available_fsr() -> Result<u32, String> {
@@ -852,11 +935,11 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static GENERATED: [AtomicU64; Generator::ALL.len()] = [const { AtomicU64::new(0) }; Generator::ALL.len()];
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static FAILED: [AtomicU64; Generator::ALL.len()] = [const { AtomicU64::new(0) }; Generator::ALL.len()];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -866,7 +949,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
-static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static FEATURES: [AtomicU64; Generator::ALL.len()] = [const { AtomicU64::new(0) }; Generator::ALL.len()];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
@@ -1505,7 +1588,7 @@ impl Presenting {
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
-            && !crate::planes::exposure_active()
+            && !crate::planes::filter_active()
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
@@ -1661,13 +1744,15 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 None
             }
         },
-        Generator::Mvfg => match crate::mvfg::Context::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render) {
+        Generator::Mvfg | Generator::ChanceFrame => match crate::mvfg::Context::make(
+            [picture.0, picture.1], DXGI_FORMAT(picture.2), render, made.generator == Generator::ChanceFrame,
+        ) {
             Ok(context) => Some(Of::Mvfg(context)),
             Err(why) => {
                 tracing::error!(
                     picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
                     render = format_args!("{}x{}", render[0], render[1]),
-                    "MVFG frame generation: {why}; the title's frames are presented as they are"
+                    "{} frame generation: {why}; the title's frames are presented as they are", made.generator.name()
                 );
                 None
             }
@@ -1702,7 +1787,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
             render = format_args!("{}x{}", render[0], render[1]),
             card_memory_mb = context.memory / (1 << 20),
             generated_each = generated_each(),
-            "MVFG frame generation: context made"
+            "{} frame generation: context made", made.generator.name()
         ),
     }
     Some(Feature { of, made_for: made })
@@ -2154,8 +2239,15 @@ pub(crate) fn present(
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
-        let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        if generator == Generator::ChanceFrame && stale_pair(p.step, p.interval) {
+            // A stall is not a new cadence. Restart history on B instead
+            // of interpolating across a cut or delaying the next frame.
+            p.anew = true;
+            p.earlier = None;
+        } else {
+            let step = clamp_step(p.step);
+            p.interval = (p.interval + step) / 2;
+        }
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -2206,7 +2298,7 @@ pub(crate) fn present(
         picture,
         render: inputs.render,
         flags: match generator {
-            Generator::Dlss | Generator::Mvfg => 0,
+            Generator::Dlss | Generator::Mvfg | Generator::ChanceFrame => 0,
             Generator::Fsr | Generator::Ditto => {
                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
             }
@@ -2403,7 +2495,7 @@ pub(crate) fn present(
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
-            static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+            static SAID: [AtomicBool; Generator::ALL.len()] = [const { AtomicBool::new(false) }; Generator::ALL.len()];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
                     "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
@@ -2471,6 +2563,19 @@ pub(crate) fn before_resize() {
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+}
+
+fn stale_pair(elapsed: Duration, normal: Duration) -> bool {
+    elapsed >= Duration::from_millis(220).max(normal * 3)
+}
+
+#[test]
+fn chanceframe_does_not_blend_across_a_stall() {
+    let ms = Duration::from_millis;
+    assert!(!stale_pair(ms(95), ms(50)));
+    assert!(!stale_pair(ms(225), ms(90)));
+    assert!(stale_pair(ms(240), ms(80)));
+    assert!(stale_pair(ms(1991), ms(67)));
 }
 
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
@@ -2561,8 +2666,8 @@ pub(crate) fn report(frames: f64) {
     }
     let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
-    let [dlss, fsr, mvfg, ditto] = Generator::ALL.map(|g| g.index());
-    for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto)] {
+    let [dlss, fsr, mvfg, ditto, chance] = Generator::ALL.map(|g| g.index());
+    for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto), ("ChanceFrame", chance)] {
         tracing::debug!(
             "  frame generation by {name}: per second {:.1} frames generated; per frame of the title {:.2} failed; \
              since the start {} contexts made",
@@ -3064,6 +3169,7 @@ mod card_time_tests {
     /// is read by.
     #[test]
     fn each_generator_and_each_list_of_ours_has_a_card_name_of_its_own() {
+        assert_ne!(Generator::Mvfg.index(), Generator::ChanceFrame.index());
         let mut names: Vec<&str> = Generator::ALL.iter().map(|g| g.card_name()).collect();
         names.extend([CARD_KEPT, CARD_SHOWN]);
         let wanted = [
@@ -3071,6 +3177,7 @@ mod card_time_tests {
             "layer: FSR frame generation",
             "layer: MVFG frame generation",
             "layer: DittoSR frame generation",
+            "layer: ChanceFrame frame generation",
             "layer: frame generation's copies of the title's picture",
             "layer: frame generation's pictures into the window",
         ];

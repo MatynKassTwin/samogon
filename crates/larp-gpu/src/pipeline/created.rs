@@ -363,7 +363,7 @@ impl Disk {
     }
 
     fn append_drawn(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
         // A failed write can leave whole keys before a torn one. Re-index on the
         // first nonempty file or a changed length. Normal saves reuse the index.
         if file.metadata()?.len() != self.drawn_whole {
@@ -379,7 +379,7 @@ impl Disk {
                 }
                 repair.set_len(end)?;
             } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-                file.write_all(b"\n")?;
+                append_key_bytes(&mut file, end, b"\n")?;
                 end += 1;
             }
             self.drawn = keys;
@@ -387,7 +387,7 @@ impl Disk {
         }
         pending.retain(|key| !self.drawn.contains(key));
         let batch: String = pending.iter().map(|key| format!("{key}\n")).collect();
-        file.write_all(batch.as_bytes())?;
+        append_key_bytes(&mut file, self.drawn_whole, batch.as_bytes())?;
         self.drawn_whole += batch.len() as u64;
         Ok(())
     }
@@ -617,7 +617,8 @@ fn append_quads(path: &Path, keys: &[String]) -> io::Result<()> {
     let mut batch = String::new();
     // Check the file on every append. A failed write since Disk::read
     // may have left the last key without its newline.
-    if file.metadata()?.len() != 0 {
+    let start = file.metadata()?.len();
+    if start != 0 {
         file.seek(SeekFrom::End(-1))?;
         let mut last = [0];
         file.read_exact(&mut last)?;
@@ -629,7 +630,29 @@ fn append_quads(path: &Path, keys: &[String]) -> io::Result<()> {
         batch.push_str(key);
         batch.push('\n');
     }
-    file.write_all(batch.as_bytes())
+    append_key_bytes(&mut file, start, batch.as_bytes())
+}
+
+/// Keep the append handle and never rewrite old history. A crash can leave
+/// the new EOF visible with a zero-filled extent. Flush each nonempty batch
+/// like the binary catalogs, then verify its exact bytes before publishing
+/// the in-memory index. Failure follows the normal save/retry path.
+fn append_key_bytes(file: &mut File, start: u64, bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if file.metadata()?.len() != start {
+        return Err(io::Error::other("pipeline history changed before append"));
+    }
+    file.write_all(bytes)?;
+    file.sync_data()?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut actual = vec![0; bytes.len()];
+    file.read_exact(&mut actual)?;
+    if actual != bytes {
+        return Err(io::Error::other("pipeline history append failed verification"));
+    }
+    Ok(())
 }
 
 fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
@@ -843,7 +866,7 @@ fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
         .split(|&b| b == b'\n')
         .filter_map(|line| std::str::from_utf8(line).ok())
         .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .filter(|line| !line.is_empty() && !line.contains('\0'))
         .map(str::to_owned)
         .collect();
     (keys, whole)
@@ -860,7 +883,12 @@ fn try_read_key_file(dir: &Path, file: &str) -> io::Result<HashSet<String>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
-    Ok(listed.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+    Ok(listed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.contains('\0'))
+        .map(str::to_owned)
+        .collect())
 }
 
 /// One creation read back from the file, borrowing its raw subobject bytes

@@ -157,6 +157,11 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// Present calls on either path, including any that returned an error.
+pub(crate) fn present_calls() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 /// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
@@ -229,7 +234,7 @@ mod sampler {
 
     /// The name shown at the top of the panel (Cyrillic: drawn by the
     /// system font fallback, as every non-ASCII text of the panels is).
-    pub(super) const PANEL_TITLE: &str = "Самогон Лаунчер";
+    pub(super) const PANEL_TITLE: &str = "Samogon Launcher";
     /// Its colour: the launcher's amber, lighter.
     pub(super) const PANEL_TITLE_COLOUR: [u8; 3] = [255, 179, 71];
     /// The frames the graph has bars for at a panel `columns` wide.

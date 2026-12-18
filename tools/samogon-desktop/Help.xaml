@@ -1,0 +1,158 @@
+<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+            Background="#101216" TextElement.FontFamily="Segoe UI" TextElement.FontSize="14"
+            TextElement.Foreground="#ABB2C0" UseLayoutRounding="True">
+    <StackPanel.Resources>
+        <Style x:Key="HelpText" TargetType="TextBlock">
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Foreground" Value="#ABB2C0"/>
+            <Setter Property="LineHeight" Value="21"/>
+            <Setter Property="Margin" Value="0,0,0,7"/>
+        </Style>
+        <Style x:Key="HelpKey" TargetType="Border">
+            <Setter Property="Background" Value="#242831"/>
+            <Setter Property="BorderBrush" Value="#343A45"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="5"/>
+            <Setter Property="Padding" Value="8,2"/>
+            <Setter Property="Margin" Value="0,0,8,0"/>
+            <Setter Property="TextElement.Foreground" Value="#F6F7F9"/>
+            <Setter Property="TextElement.FontWeight" Value="SemiBold"/>
+            <Setter Property="TextElement.FontSize" Value="13"/>
+        </Style>
+        <Style x:Key="HelpSection" TargetType="Expander">
+            <Setter Property="Margin" Value="0,0,0,10"/>
+            <Setter Property="Foreground" Value="#ABB2C0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Expander">
+                        <Border Background="#191C23" CornerRadius="11" BorderThickness="1" BorderBrush="#2A2F39">
+                            <StackPanel>
+                                <ToggleButton Content="{TemplateBinding Header}" Cursor="Hand"
+                                              IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+                                    <ToggleButton.Template>
+                                        <ControlTemplate TargetType="ToggleButton">
+                                            <Border x:Name="HeaderFace" CornerRadius="10" Background="Transparent"
+                                                    BorderThickness="1" BorderBrush="Transparent" Padding="17,12">
+                                                <DockPanel>
+                                                    <Path x:Name="Chevron" DockPanel.Dock="Right" VerticalAlignment="Center"
+                                                          Data="M 0,0 L 5,5 10,0" Stroke="#ABB2C0" StrokeThickness="1.7"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                          StrokeLineJoin="Round" RenderTransformOrigin="0.5,0.5"/>
+                                                    <ContentPresenter VerticalAlignment="Center" TextElement.Foreground="#F6F7F9"
+                                                                      TextElement.FontSize="16" TextElement.FontWeight="SemiBold"/>
+                                                </DockPanel>
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="HeaderFace" Property="Background" Value="#222630"/>
+                                                </Trigger>
+                                                <Trigger Property="IsKeyboardFocused" Value="True">
+                                                    <Setter TargetName="HeaderFace" Property="BorderBrush" Value="#FF885F"/>
+                                                </Trigger>
+                                                <Trigger Property="IsChecked" Value="True">
+                                                    <Setter TargetName="Chevron" Property="Stroke" Value="#FF885F"/>
+                                                    <Setter TargetName="Chevron" Property="RenderTransform">
+                                                        <Setter.Value><RotateTransform Angle="180"/></Setter.Value>
+                                                    </Setter>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </ToggleButton.Template>
+                                </ToggleButton>
+                                <ContentPresenter x:Name="Body" Margin="18,0,18,10" Visibility="Collapsed"/>
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsExpanded" Value="True">
+                                <Setter TargetName="Body" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </StackPanel.Resources>
+
+    <Expander Style="{StaticResource HelpSection}" Header="Первый запуск и клавиши" IsExpanded="True">
+        <StackPanel>
+            <TextBlock Style="{StaticResource HelpText}">На вкладке «Запуск» выберите EXE-файл игры и профиль «Баланс». Запустите игру и дождитесь подготовки шейдеров.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">Первый запуск после обновления может занять больше времени. Движок заново готовит кэш. Сохраните его для следующих запусков.</TextBlock>
+            <WrapPanel Margin="0,4,0,0">
+                <StackPanel Orientation="Horizontal" Margin="0,0,22,6">
+                    <Border Style="{StaticResource HelpKey}"><TextBlock Text="F9"/></Border>
+                    <TextBlock VerticalAlignment="Center" Text="Статистика"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,0,22,6">
+                    <Border Style="{StaticResource HelpKey}"><TextBlock Text="F10"/></Border>
+                    <TextBlock VerticalAlignment="Center" Text="Настройки и управление"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                    <Border Style="{StaticResource HelpKey}"><TextBlock Text="Alt + Enter"/></Border>
+                    <TextBlock VerticalAlignment="Center" Text="Режим окна"/>
+                </StackPanel>
+            </WrapPanel>
+        </StackPanel>
+    </Expander>
+
+    <Expander Style="{StaticResource HelpSection}" Header="Какой профиль выбрать" IsExpanded="True">
+        <StackPanel>
+            <TextBlock Style="{StaticResource HelpText}">При выводе в 1080p профиль задаёт разрешение, в котором игра рисует сцену.</TextBlock>
+            <Grid Margin="0,2,0,4">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" Foreground="#F6F7F9" FontWeight="SemiBold" Text="Баланс"/>
+                <TextBlock Grid.Row="1" Foreground="#F6F7F9" FontWeight="SemiBold" Text="Качество"/>
+                <TextBlock Grid.Row="2" Foreground="#F6F7F9" FontWeight="SemiBold" Text="Лёгкий"/>
+                <TextBlock Grid.Row="0" Grid.Column="1" Foreground="#FF885F" Margin="20,0" Text="720p"/>
+                <TextBlock Grid.Row="1" Grid.Column="1" Foreground="#FF885F" Margin="20,0" Text="864p"/>
+                <TextBlock Grid.Row="2" Grid.Column="1" Foreground="#FF885F" Margin="20,0" Text="624p"/>
+                <TextBlock Grid.Row="0" Grid.Column="2" Style="{StaticResource HelpText}" Text="Начните с него и оцените плавность в движении."/>
+                <TextBlock Grid.Row="1" Grid.Column="2" Style="{StaticResource HelpText}" Text="Больше деталей, выше нагрузка на видеокарту."/>
+                <TextBlock Grid.Row="2" Grid.Column="2" Style="{StaticResource HelpText}" Text="Попробуйте при низком FPS. Картинка станет мягче."/>
+            </Grid>
+            <TextBlock Style="{StaticResource HelpText}">На вкладке «Графика» можно выбрать масштаб 90 %. В этом режиме изображение увеличивает кубический фильтр Catmull–Rom.</TextBlock>
+        </StackPanel>
+    </Expander>
+
+    <Expander Style="{StaticResource HelpSection}" Header="Меню F10 во время игры">
+        <StackPanel>
+            <TextBlock Style="{StaticResource HelpText}">Нажмите F10. Клавиши Q и E переключают вкладки. Стрелки вверх и вниз выбирают строку, влево и вправо меняют значение. Если у вас сохранился классический вид, переключите стиль меню на новый.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">На вкладке «Апскейл» выберите ChanceScale и масштаб. Для 720p при выводе в 1080p подходит «Качество» в меню движка. В лаунчере этот режим называется «Баланс».</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">На вкладке «Кадры» выберите ChanceFrame или MVFG, затем 2×, 3× или «Выкл.». ChanceFrame ограничен 3×. Для генерации нужен активный апскейлер. Дополнительные библиотеки DLSS, FSR и XeSS в этот пакет не входят.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">Масштаб 90% и выходное разрешение выбираются при запуске. Для смены режима движку иногда нужно пересоздать ресурсы. Если действие недоступно, проверьте пояснение в F10. При следующем старте приоритет имеют значения лаунчера.</TextBlock>
+        </StackPanel>
+    </Expander>
+    <Expander Style="{StaticResource HelpSection}" Header="ChanceFrame и базовый FPS">
+        <StackPanel>
+            <TextBlock Style="{StaticResource HelpText}">Сначала отключите генерацию и проверьте FPS по F9. Это базовая частота кадров, от которой зависит отклик управления.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">В разделе «Графика» можно ограничить базовую частоту до 15, 18, 20, 24 или 25 FPS. Выбирайте значение, которое ПК обычно выдерживает. Если нужно 30 кадров в секунду с генерацией 2×, начните с 15. Для 40 кадров попробуйте 20.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">Лимиты ниже 30 задаются в лаунчере до запуска. В F10 при этом виден внутренний предел игры 30 FPS. Изменение его в F10 не отменит лимит лаунчера. В режиме «Резерв для системы» применяется автоматическая регулировка.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">В экспериментальном режиме ChanceFrame 2× добавляет один кадр между соседними кадрами игры, а 3× — два. При 15 базовых FPS режим 2× может дать около 30 кадров в секунду на экране. Зависания генерация не устраняет.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">Если Windows с трудом реагирует на действия, попробуйте «Резерв для системы» для CPU или GPU. Частота кадров в игре может снизиться.</TextBlock>
+        </StackPanel>
+    </Expander>
+
+    <Expander Style="{StaticResource HelpSection}" Header="Сохранения и резервные копии">
+        <StackPanel>
+            <TextBlock Style="{StaticResource HelpText}">Сохраните прогресс в игре и дождитесь окончания записи. Закройте игру и создайте резервную копию на вкладке «Данные».</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">Копия хранит уже записанный прогресс. При ручном переносе держите папки <Run Foreground="#F6F7F9">saves</Run> и <Run Foreground="#F6F7F9">storage</Run> вместе. Кэш шейдеров для переноса не нужен.</TextBlock>
+        </StackPanel>
+    </Expander>
+
+    <Expander Style="{StaticResource HelpSection}" Header="Фиолетовые полосы или яркая подсветка">
+        <StackPanel>
+            <TextBlock Style="{StaticResource HelpText}">Если объекты выделены ярким цветом, отключите высокий контраст в настройках доступности самой игры.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">Если нужен высокий контраст, попробуйте «F10 → Апскейл → Фильтр полос в SDR». Сравните картинку здесь же. Чтобы оставить фильтр на следующие запуски, включите в «Графике» переключатель «Смягчить фиолетовые полосы в SDR». Фильтр может приглушить мелкие цветные детали. В HDR он отключён.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">При проблемах с освещением сравните «Простой свет» и «Без замен шейдеров» в одном месте. Запуск после переключения может занять больше времени.</TextBlock>
+        </StackPanel>
+    </Expander>
+</StackPanel>
