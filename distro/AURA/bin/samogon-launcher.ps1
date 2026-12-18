@@ -170,8 +170,13 @@ $S = @{
     KnownGeneric = 'Игра закрылась с ошибкой, причина не распознана. Нажмите «Собрать отчёт» и отправьте архив автору.'
     LaunchFail   = 'Не удалось запустить игру: {0}. Подробности записаны в logs\launcher.log.'
     ProblemTitle = 'Самогон'
-    OptToggleShow = 'Оптимизации (по умолчанию выключено, кроме подсказки для Ryzen)  ▼'
-    OptToggleHide = 'Оптимизации (по умолчанию выключено, кроме подсказки для Ryzen)  ▲'
+    OptToggleShow = 'Оптимизации и диагностика  ▼'
+    OptToggleHide = 'Оптимизации и диагностика  ▲'
+    LblOvl       = 'Панель статистики в игре'
+    OvlLabels    = @('Выключена', 'Малая', 'Средняя')
+    OvlHint      = 'В игре панель включается и выключается клавишей F9; в новых сборках при зажатом Alt она полупрозрачная.'
+    ChkGpuProf   = 'Профиль GPU в логе (диагностика)'
+    FgNeedUp     = 'Генерации кадров нужен апскейлер: не хватает файлов fsr'
     LblPrio      = 'Приоритет игры'
     PrioLabels   = @('Как у лаунчера (выше обычного)', 'Обычный', 'Высокий')
     PrioNote     = 'Ставится после старта игры.'
@@ -317,6 +322,7 @@ $UpValues    = @('off', 'fsr')
 if ($script:ChanceInfo.Offered) { $UpValues += 'chancescale' }
 $script:CpuInfo = Get-CpuInfo
 $FgValues    = @('off', 'mvfg', 'xess')
+$OvlValues   = @('off', 'mini', 'medium')
 $ResValues   = @('default', '720p', '936p', '1080p', '1440p', '2160p')
 $WinValues   = @('windowed', 'borderless')
 
@@ -821,6 +827,22 @@ function Invoke-ClearDriverCache {
 # ============================================================================
 # Выбор режима и сборка команды / choices -> env and command
 # ============================================================================
+# Генерации кадров нужен апскейлер: без файлов fsr при апскейлере FSR или «выключен» она не работает
+function Test-FsrFiles([string]$binDir) { return (Test-Path -LiteralPath (Join-Path $binDir 'fsr\amd_fidelityfx_loader_dx12.dll')) }
+function Test-FgCanWork([string]$upscaler, [string]$binDir) {
+    if (Test-FsrFiles $binDir) { return $true }
+    return ($upscaler -ne 'fsr' -and $upscaler -ne 'off')
+}
+function Update-FgState {
+    if (-not $ui.Fg) { return }
+    $up = $UpValues[[Math]::Max(0, $ui.Up.SelectedIndex)]
+    $can = Test-FgCanWork $up $bin
+    if (-not $can -and $ui.Fg.SelectedIndex -ne 0) { $ui.Fg.SelectedIndex = 0 }
+    $ui.Fg.Enabled = ($can -and (-not $script:Busy))
+    if ($can) { $ui.FgNote.Text = $S.FgNote; $ui.FgNote.ForeColor = $cMuted }
+    else { $ui.FgNote.Text = $S.FgNeedUp; $ui.FgNote.ForeColor = $cWarn }
+}
+
 function Get-Choices {
     $c = @{}
     $c.Fps      = $FpsValues[$ui.Fps.SelectedIndex]
@@ -830,6 +852,8 @@ function Get-Choices {
     $c.SoftRt   = [bool]$ui.Rt.Checked
     $c.Res      = $ResValues[$ui.Res.SelectedIndex]
     $c.Win      = $WinValues[$ui.Win.SelectedIndex]
+    $c.Overlay  = $OvlValues[[Math]::Max(0, $ui.Ovl.SelectedIndex)]
+    $c.GpuProf  = [bool]$ui.Gpu.Checked
     return $c
 }
 
@@ -848,6 +872,7 @@ function Set-Choices([hashtable]$c) {
     $ui.Rt.Checked = [bool]$c.SoftRt
     $ui.Res.SelectedIndex = [Math]::Max(0, [array]::IndexOf($ResValues, $c.Res))
     $ui.Win.SelectedIndex = [Math]::Max(0, [array]::IndexOf($WinValues, $c.Win))
+    Update-FgState
 }
 
 function New-LaunchPlan([string]$gameExe, [hashtable]$c) {
@@ -862,13 +887,21 @@ function New-LaunchPlan([string]$gameExe, [hashtable]$c) {
     $e['LARP_TRAINER'] = '1'
     $e['LARP_UPSCALER'] = $c.Upscaler
     $e['LARP_UPSCALER_SCALE'] = $c.Scale
-    if ($c.FrameGen -eq 'mvfg') {
-        $e['LARP_FRAME_GENERATION'] = '2x'
-        $e['LARP_FRAME_GENERATOR'] = 'mvfg'
-    } else {
-        $e['LARP_FRAME_GENERATION'] = 'off'
+    # без апскейлера генерация кадров не работает (движок: no frame generation in this run): переменные не ставим
+    if (Test-FgCanWork $c.Upscaler $bin) {
+        if ($c.FrameGen -eq 'mvfg') {
+            $e['LARP_FRAME_GENERATION'] = '2x'
+            $e['LARP_FRAME_GENERATOR'] = 'mvfg'
+        } else {
+            $e['LARP_FRAME_GENERATION'] = 'off'
+        }
+        if ($c.FrameGen -eq 'xess') { $e['LARP_XESS_FG'] = '2' }
     }
-    if ($c.FrameGen -eq 'xess') { $e['LARP_XESS_FG'] = '2' }
+    # панель статистики: по умолчанию средняя, «выключена» — переменная не ставится
+    $ovl = 'medium'
+    if ($c.Overlay) { $ovl = $c.Overlay }
+    if ($ovl -eq 'mini' -or $ovl -eq 'medium') { $e['LARP_PERF_OVERLAY'] = $ovl }
+    if ($c.GpuProf) { $e['LARP_GPU_PROFILE'] = '1' }
     # разрешение и режим окна: только если выбрано не «по умолчанию»
     if ($c.Res -and $c.Res -ne 'default') { $e['LARP_RESOLUTION'] = $c.Res }
     if ($c.Win -eq 'borderless') { $e['LARP_DISPLAY_MODE'] = 'borderless' }
@@ -1552,7 +1585,8 @@ function Set-BusyState([bool]$on) {
     $ui.Progress.Visible = $on
     # во время работы игры настройки не меняем: игра уже получила свои значения
     $ui.File.ReadOnly = $on
-    foreach ($ctl in @($ui.RBal, $ui.RQual, $ui.RMax, $ui.Adv, $ui.Fps, $ui.Scale, $ui.Up, $ui.Fg, $ui.Res, $ui.Win, $ui.Rt, $ui.Prio, $ui.Aff, $ui.Hints, $ui.ClrLogs, $ui.ClrCache)) { $ctl.Enabled = (-not $on) }
+    foreach ($ctl in @($ui.RBal, $ui.RQual, $ui.RMax, $ui.Adv, $ui.Fps, $ui.Scale, $ui.Up, $ui.Fg, $ui.Res, $ui.Win, $ui.Rt, $ui.Prio, $ui.Aff, $ui.Hints, $ui.Ovl, $ui.Gpu, $ui.ClrLogs, $ui.ClrCache)) { $ctl.Enabled = (-not $on) }
+    Update-FgState
 }
 
 function Sync-PresetRadio {
@@ -1591,6 +1625,7 @@ function Update-Warnings {
     if ($c.FrameGen -ne 'off' -and $c.Upscaler -ne 'fsr' -and $c.FrameGen -ne 'xess') { $msgs += $S.WarnFgFsr }
     if ($c.Upscaler -eq 'chancescale' -and $c.Scale -eq 'native') { $msgs += $S.WarnChance }
     $ui.Warn.Text = ($msgs -join ' ')
+    Update-FgState
     $ui.Warn.ForeColor = $(if ($peBad) { $cErr } else { $cWarn })
     Set-RunEnabled ($okFile -and (-not $script:Busy) -and $script:PackageOk)
     Sync-PresetRadio
@@ -1608,7 +1643,7 @@ function Update-Layout {
     # высота окна подстраивается под видимые строки; ничего не обрезается
     $expanded = $script:AdvOpen
     $ui.OptBox.Visible = $script:OptOpen
-    if ($script:OptOpen) { $ui.AdvPanel.Height = 190 + 88 + 36 + 220 } else { $ui.AdvPanel.Height = 190 + 88 + 36 }
+    if ($script:OptOpen) { $ui.AdvPanel.Height = 190 + 88 + 36 + 302 } else { $ui.AdvPanel.Height = 190 + 88 + 36 }
     Set-Round $ui.AdvPanel 14
     if ($script:OptOpen) { $ui.OptToggle.Text = $S.OptToggleHide } else { $ui.OptToggle.Text = $S.OptToggleShow }
     if ($expanded) { $base = $ui.AdvPanel.Bottom + 14 } else { $base = $ui.Adv.Bottom + 14 }
@@ -2005,7 +2040,8 @@ function New-MainForm {
         $cb.Add_SelectedIndexChanged({ Invoke-Safe { Update-Warnings } })
         $ui.AdvPanel.Controls.Add($cb)
     }
-    $ui.AdvPanel.Controls.Add((New-Lbl $S.FgNote 600 ($rowY[3] + 2) 226 40 $fSmall $cMuted))
+    $ui.FgNote = New-Lbl $S.FgNote 600 ($rowY[3] + 2) 226 40 $fSmall $cMuted
+    $ui.AdvPanel.Controls.Add($ui.FgNote)
 
     # разрешение вывода и режим окна (под генерацией кадров)
     $ui.AdvPanel.Controls.Add((New-Lbl $S.LblRes 18 160 170 24 $fBody $cCream))
@@ -2070,7 +2106,7 @@ function New-MainForm {
 
     $ui.OptBox = New-Object Windows.Forms.Panel
     $ui.OptBox.Location = [Drawing.Point]::new(0, 314)
-    $ui.OptBox.Size = [Drawing.Size]::new(840, 218)
+    $ui.OptBox.Size = [Drawing.Size]::new(840, 302)
     $ui.OptBox.BackColor = $cPanel
     $ui.OptBox.Visible = $false
     $ui.AdvPanel.Controls.Add($ui.OptBox)
@@ -2114,6 +2150,14 @@ function New-MainForm {
 
     $ui.Hints = New-Toggle $S.ChkHints 16 186 808 26 $fSmall
     $ui.OptBox.Controls.Add($ui.Hints)
+
+    $ui.OptBox.Controls.Add((New-Lbl $S.LblOvl 18 224 170 24 $fBody $cCream))
+    $ui.Ovl = New-Combo ([string[]]$S.OvlLabels) 200 220 380
+    $ui.Ovl.SelectedIndex = 2
+    $ui.OptBox.Controls.Add($ui.Ovl)
+    $ui.OptBox.Controls.Add((New-Lbl $S.OvlHint 18 250 808 20 $fSmall $cMuted))
+    $ui.Gpu = New-Toggle $S.ChkGpuProf 16 274 808 26 $fSmall
+    $ui.OptBox.Controls.Add($ui.Gpu)
 
     # нижняя часть / lower part (смещается по высоте, когда расширенные скрыты)
     $ui.Run = New-Object Windows.Forms.Button
@@ -2311,6 +2355,32 @@ try {
         $pc.SoftRt = $false
         $pe = (New-LaunchPlan 'C:\Fake\test.exe' $pc).Env
         Write-Output ('SOFTRT выключен: LARP_SOFT_RT=[' + $pe['LARP_SOFT_RT'] + '] LARP_SOFT_RT_MISS=[' + $pe['LARP_SOFT_RT_MISS'] + '] LARP_SHADER_REPLACE=[' + $pe['LARP_SHADER_REPLACE'] + ']')
+        # новые переменные: панель статистики и генерация кадров с файлами fsr и без них
+        foreach ($ov in $OvlValues) {
+            $oc3 = Get-Choices; $oc3.Overlay = $ov
+            $oe = (New-LaunchPlan 'C:\Fake\test.exe' $oc3).Env
+            Write-Output ('OVERLAY ' + $ov + ': LARP_PERF_OVERLAY=[' + $oe['LARP_PERF_OVERLAY'] + ']')
+        }
+        $gc = Get-Choices; $gc.GpuProf = $true
+        Write-Output ('GPUPROFILE вкл: LARP_GPU_PROFILE=[' + (New-LaunchPlan 'C:\Fake\test.exe' $gc).Env['LARP_GPU_PROFILE'] + '] выкл: [' + (New-LaunchPlan 'C:\Fake\test.exe' (Get-Choices)).Env['LARP_GPU_PROFILE'] + ']')
+        $fgRoot = 'D:\samogon-opt\selftest-fg'
+        $realBin = $bin
+        foreach ($withFsr in @($false, $true)) {
+            $tb = Join-Path $fgRoot $(if ($withFsr) { 'with' } else { 'without' })
+            if (Test-Path -LiteralPath $tb) { Remove-Item -LiteralPath $tb -Recurse -Force }
+            New-Item -ItemType Directory -Path (Join-Path $tb 'fsr') -Force | Out-Null
+            if ($withFsr) { Set-Content -LiteralPath (Join-Path $tb 'fsr\amd_fidelityfx_loader_dx12.dll') -Value 'fake' }
+            $bin = $tb
+            foreach ($fgv in @('mvfg', 'off')) {
+                foreach ($upv in @('fsr', 'off')) {
+                    $fc = Get-Choices; $fc.FrameGen = $fgv; $fc.Upscaler = $upv
+                    $fe = (New-LaunchPlan 'C:\Fake\test.exe' $fc).Env
+                    Write-Output ('FG fsr_files=' + $withFsr + ' fg=' + $fgv + ' upscaler=' + $upv + ': LARP_FRAME_GENERATION=[' + $fe['LARP_FRAME_GENERATION'] + '] LARP_FRAME_GENERATOR=[' + $fe['LARP_FRAME_GENERATOR'] + '] can_work=' + (Test-FgCanWork $upv $tb))
+                }
+            }
+        }
+        $bin = $realBin
+        Remove-Item -LiteralPath $fgRoot -Recurse -Force -ErrorAction SilentlyContinue
         Write-Output ('PKGWARN: missing=' + ($script:PkgMissing -join ','))
         # Оптимизации: выбранные по умолчанию значения и результаты проверок
         $tc = Get-Choices; $tc.Res = '1080p'; $tc.Win = 'borderless'
