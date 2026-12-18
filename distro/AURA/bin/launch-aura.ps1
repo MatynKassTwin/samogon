@@ -84,17 +84,17 @@ $env:LARP_SHADER_REPLACE = Join-Path $bin 'shader-replace-softrt'
 try {
     $heap = & (Join-Path $bin 'aura.exe') nv-profile 2>$null | Out-String
     if ($heap -match "aura\.exe: in no profile|aura\.exe: [^\r\n]*512 MiB") {
-        Write-Host 'AURA: heap de shaders da NVIDIA em 512 MiB (causa o crash 0x887A0005). Aceite o pedido de administrador para corrigir (uma vez so).'
+        Write-Host 'Samogon: heap de shaders da NVIDIA em 512 MiB (causa o crash 0x887A0005). Aceite o pedido de administrador para corrigir (uma vez so).'
         Start-Process -FilePath (Join-Path $bin 'aura.exe') -ArgumentList 'nv-profile', '--mb', '1024' -Verb RunAs -Wait -WindowStyle Hidden
     }
-} catch { Write-Warning "AURA: heap de shaders nao corrigido ($($_.Exception.Message)). Rode fix-nvidia-crash-ADMIN.cmd como administrador." }
+} catch { Write-Warning "Samogon: heap de shaders nao corrigido ($($_.Exception.Message)). Rode fix-nvidia-crash-ADMIN.cmd como administrador." }
 
 # Memoria: RAM + arquivo de paginacao abaixo de 32 GB fecha o jogo ou deixa texturas sem carregar.
 try {
     $os = Get-CimInstance Win32_OperatingSystem
     $commitGb = [math]::Round($os.TotalVirtualMemorySize / 1MB)
     if ($commitGb -lt 32) {
-        Write-Warning ("AURA: RAM + arquivo de paginacao = $commitGb GB. O jogo precisa de 32 GB ou mais (40 recomendado): " +
+        Write-Warning ("Samogon: RAM + arquivo de paginacao = $commitGb GB. O jogo precisa de 32 GB ou mais (40 recomendado): " +
             "aumente o arquivo de paginacao (Sistema > Sobre > Configuracoes avancadas > Desempenho > Memoria virtual). " +
             "RAM + page file = $commitGb GB; the game needs 32 GB or more (40 recommended): raise the page file.")
     }
@@ -146,7 +146,7 @@ if ($text) { $text = $text -replace '\x1b\[[0-9;]*m', '' }
 if ($text) {
     $why = $null
     if ($text -match '(?m)^build\s+unknown \(') {
-        $why = "A VERSAO DO SEU JOGO NAO E SUPORTADA: o AURA so funciona com a build b99f876b do game_scarlett_master.exe (veja a linha 'build' no log). Use os arquivos do jogo dessa build.`nYOUR GAME VERSION IS NOT SUPPORTED: AURA only runs build b99f876b of game_scarlett_master.exe (see the 'build' line in the log)."
+        $why = "A VERSAO DO SEU JOGO NAO E SUPORTADA: o Samogon so funciona com a build b99f876b do game_scarlett_master.exe (veja a linha 'build' no log). Use os arquivos do jogo dessa build.`nYOUR GAME VERSION IS NOT SUPPORTED: Samogon only runs build b99f876b of game_scarlett_master.exe (see the 'build' line in the log)."
     } elseif ($text -match '(?m)^gpu\s+[^\r\n]*vendor 0x1002' -or ($text -notmatch '(?m)^gpu\s' -and $text -match 'vendor=0x1002')) {
         $why = "ESTA E A VERSAO PARA NVIDIA E SUA PLACA E AMD. RX 6000 ou mais nova: baixe a release 'AURA AMD'. RX 580 / RX 570: baixe a release 'AURA RX 580'. RX 5000 e Vega nao funcionam.`nTHIS IS THE NVIDIA BUILD AND YOUR CARD IS AMD. RX 6000 and newer: get the 'AURA AMD' release. RX 580 / RX 570: get the 'AURA RX 580' release."
     } elseif ($text -match 'enhanced barriers|host device: unsupported GPU' -or $p.ExitCode -eq 78) {
@@ -157,8 +157,8 @@ if ($text) {
     if ($why) {
         Write-Host ''
         Write-Host $why -ForegroundColor Yellow
-        "AURA launcher: $($why -replace "`n", ' / ')" | Add-Content -LiteralPath $log
-        "AURA launcher: $($why -replace "`n", ' / ')" | Add-Content -LiteralPath $kept
+        "Samogon launcher: $($why -replace "`n", ' / ')" | Add-Content -LiteralPath $log
+        "Samogon launcher: $($why -replace "`n", ' / ')" | Add-Content -LiteralPath $kept
     }
 }
 exit $p.ExitCode
