@@ -209,7 +209,9 @@ internal sealed class Session {
         if(paced)e["LARP_PACE_FPS"]=new[]{"15","18","20","24","25"}[Pick[6]-3];
         e["LARP_FRAME_GENERATION"]=new[]{"off","2x","3x","2x","3x"}[Pick[1]];
         // Explicit generator also overrides the package's saved XeSS choice.
-        e["LARP_FRAME_GENERATOR"]=(Pick[1]==1||Pick[1]==2)?"chanceframe":"mvfg";
+        // Turning generation on later in F10 should start with the pair
+        // interpolator. Keep MVFG as its own explicit selection.
+        e["LARP_FRAME_GENERATOR"]=Pick[1]<=2?"chanceframe":"mvfg";
         e["LARP_TEXTURE_DETAIL"]=Pick[4].ToString();
         if(Pick[3]!=2)e["LARP_MOTION_BLUR"]=Pick[3]==0?"off":"low";
         e["LARP_PERF_OVERLAY"]=new[]{"off","mini","medium"}[Pick[7]];

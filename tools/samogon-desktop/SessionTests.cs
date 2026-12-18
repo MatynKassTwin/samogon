@@ -54,7 +54,7 @@ internal static class SessionTests {
             var ps=s.Plan(); var e=ps.EnvironmentVariables;
             Check(e["LARP_UPSCALER"]=="chancescale" && e["LARP_RESOLUTION"]=="1080p","upscale");
             Check(e["LARP_UPSCALER_SCALE"]==new[]{"0.5","0.58","quality","0.77","0.8","0.9"}[a],"scale");
-            Check(e["LARP_FRAME_GENERATOR"]==((b==1||b==2)?"chanceframe":"mvfg"),"generator");
+            Check(e["LARP_FRAME_GENERATOR"]==(b<=2?"chanceframe":"mvfg"),"generator");
             Check(e["LARP_FRAME_GENERATION"]==new[]{"off","2x","3x","2x","3x"}[b],"factor");
             Check(e["LARP_FRAME_RATE"]==(s.Reserve?"30":new[]{"30","40","60"}[(b+c)%3]),"fps");
             Check(e["LARP_SDR_STRIPES"]==(s.Stripes?"1":null),"stripes");

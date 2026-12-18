@@ -23,6 +23,7 @@ mod file;
 mod look;
 mod menu;
 mod share;
+mod world;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -273,6 +274,13 @@ fn seed_menu(o: &mut Opt, enabled: bool) {
 }
 
 #[test]
+fn generation_labels_stay_distinct_from_their_ini_keys() {
+    assert_eq!(display_choice(Target::FrameGenerator, "mvfg"), "MVFG");
+    assert_eq!(display_choice(Target::FrameGenerator, "chanceframe"), "ChanceFrame");
+    assert_eq!(display_choice(Target::Upscaler, "chancescale"), "ChanceScale");
+}
+
+#[test]
 fn desktop_seeds_f10_while_cli_and_boot_only_controls_stay_locked() {
     for (key, value, editable) in [
         ("upscaler", 4.0, true), ("upscaler_mode", 0.8, true),
@@ -435,6 +443,19 @@ fn ours(target: Target, value: Option<f64>) {
 }
 
 fn display_choice(target: Target, text: &str) -> String {
+    if matches!(target, Target::Upscaler | Target::FrameGenerator) {
+        return match text {
+            "chancescale" => "ChanceScale",
+            "chanceframe" => "ChanceFrame",
+            "mvfg" => "MVFG",
+            "fsr" => "FSR",
+            "dlss" => "DLSS",
+            "xess" => "XeSS",
+            "ditto" => "DittoSR",
+            "taa" => "TAA",
+            _ => text,
+        }.to_owned();
+    }
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -742,6 +763,7 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    world::configure(&mut opts);
     let desktop = std::env::var("SAMOGON_MENU").is_ok_and(|v| v == "1");
     for o in &mut opts {
         seed_menu(o, desktop);
