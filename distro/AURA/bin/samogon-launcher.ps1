@@ -18,6 +18,30 @@ public static class SamogonDpi {
 '@
 [void][SamogonDpi]::SetProcessDPIAware()
 
+# Оперативная память: GlobalMemoryStatusEx (без запуска процессов и WMI)
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SamogonMem {
+    [StructLayout(LayoutKind.Sequential)]
+    struct MEMORYSTATUSEX {
+        public uint dwLength; public uint dwMemoryLoad;
+        public ulong ullTotalPhys; public ulong ullAvailPhys;
+        public ulong ullTotalPageFile; public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual; public ulong ullAvailVirtual; public ulong ullAvailExtendedVirtual;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX b);
+    // возвращает {всего, свободно} в байтах; {0, 0} при ошибке
+    public static double[] Get() {
+        MEMORYSTATUSEX m = new MEMORYSTATUSEX();
+        m.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+        if (!GlobalMemoryStatusEx(ref m)) return new double[] { 0, 0 };
+        return new double[] { (double)m.ullTotalPhys, (double)m.ullAvailPhys };
+    }
+}
+'@
+
 # ============================================================================
 # ВСЕ ТЕКСТЫ / ALL TEXT (меняйте здесь, интерфейс читает отсюда)
 # ============================================================================
@@ -128,6 +152,13 @@ $S = @{
     ClrCacheDone = 'Кэш шейдеров драйвера очищен: удалено {0}, не удалось (занято системой) файлов: {1}.'
     ClrBusy      = 'Пока игра запущена, очистка недоступна.'
     ChkHints     = 'Записывать подсказки по кадрам из play.log в журнал лаунчера (после игры)'
+    StatCpu      = 'ЦП по ядрам'
+    StatGpu      = 'Видеокарта'
+    StatGpuSub   = '3D-нагрузка'
+    StatVram     = 'Видеопамять'
+    StatRam      = 'ОЗУ'
+    StatNa       = 'н/д'
+    StatGb       = 'ГБ'
     HintsNone    = 'в play.log не нашлось строк с временем кадра или FPS (формат не распознан)'
 }
 
@@ -862,6 +893,302 @@ function Draw-ProgressBar($g, [int]$w, [int]$h) {
     $fill.Dispose()
 }
 
+# ============================================================================
+# Живая статистика / live stats strip (счётчики читает фоновый поток раз в секунду, окно только рисует)
+# ============================================================================
+$script:StatSync = $null
+$script:StatPs = $null
+$script:StatRs = $null
+$script:StatRes = $null
+$script:StatWorker = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$ci = [Globalization.CultureInfo]::InvariantCulture
+function Clamp([double]$v) { if ($v -lt 0) { return 0.0 }; if ($v -gt 100) { return 100.0 }; return $v }
+# --- ЦП: постоянные счётчики по логическим ядрам ---
+$coreCtr = @(); $totCtr = $null
+try {
+    foreach ($cfg in @(@('Processor Information', '^\d+,\d+$', '_Total'), @('Processor', '^\d+$', '_Total'))) {
+        $names = @((New-Object Diagnostics.PerformanceCounterCategory($cfg[0])).GetInstanceNames() | Where-Object { $_ -match $cfg[1] })
+        if ($names.Count -eq 0) { continue }
+        $names = @($names | Sort-Object { [int](($_ -split ',')[0]) }, { [int](($_ -split ',')[-1]) })
+        foreach ($n in $names) { $coreCtr += New-Object Diagnostics.PerformanceCounter($cfg[0], '% Processor Time', $n, $true) }
+        $totCtr = New-Object Diagnostics.PerformanceCounter($cfg[0], '% Processor Time', $cfg[2], $true)
+        break
+    }
+    foreach ($c in $coreCtr) { [void]$c.NextValue() }
+    if ($totCtr) { [void]$totCtr.NextValue() }
+} catch { $coreCtr = @(); $totCtr = $null }
+# --- ВРАМ всего: реестр (HardwareInformation.qwMemorySize), иначе один раз nvidia-smi ---
+$vramTotal = $null
+try {
+    $best = 0.0
+    $root = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    foreach ($k in (Get-ChildItem $root)) {
+        if ($k.PSChildName -notmatch '^\d{4}$') { continue }
+        $v = (Get-ItemProperty -LiteralPath $k.PSPath).'HardwareInformation.qwMemorySize'
+        if ($v -is [byte[]]) { $v = [BitConverter]::ToUInt64(($v + (New-Object byte[] 8))[0..7], 0) }
+        if ($null -ne $v -and [double]$v -gt $best) { $best = [double]$v }
+    }
+    if ($best -gt 0) { $vramTotal = $best / 1MB }
+} catch { }
+if (-not $vramTotal) {
+    try {
+        $smi = Join-Path $env:SystemRoot 'System32\nvidia-smi.exe'
+        if (-not (Test-Path -LiteralPath $smi)) { $smi = 'nvidia-smi' }
+        $psi = New-Object Diagnostics.ProcessStartInfo($smi, '--query-gpu=memory.total --format=csv,noheader,nounits')
+        $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
+        $pr = [Diagnostics.Process]::Start($psi)
+        if ($pr.WaitForExit(4000)) {
+            $m = [regex]::Match($pr.StandardOutput.ReadToEnd(), '\d+')
+            if ($m.Success) { $vramTotal = [double]$m.Value }
+        } else { try { $pr.Kill() } catch { } }
+    } catch { }
+}
+$sync.VramTotalMb = $vramTotal
+# --- Видеокарта: GPU Engine (сумма 3D) и GPU Adapter Memory (выделенная память) читаются одной выборкой категории ---
+$engCat = $null; $memCat = $null
+try { if ([Diagnostics.PerformanceCounterCategory]::Exists('GPU Engine')) { $engCat = New-Object Diagnostics.PerformanceCounterCategory('GPU Engine') } } catch { }
+try { if ([Diagnostics.PerformanceCounterCategory]::Exists('GPU Adapter Memory')) { $memCat = New-Object Diagnostics.PerformanceCounterCategory('GPU Adapter Memory') } } catch { }
+$prev = @{}
+function Read-Engine {
+    # возвращает @{ luid = сумма 3D-нагрузки } или $null, если счётчиков нет / нет предыдущей выборки
+    $col = $engCat.ReadCategory()
+    $dc = $col['Utilization Percentage']
+    if ($null -eq $dc) { return $null }
+    $sums = @{}; $cur = @{}; $have = $false
+    foreach ($key in $dc.Keys) {
+        $smp = $dc[$key].Sample
+        $cur[$key] = $smp
+        if ($key -notmatch 'engtype_3D') { continue }
+        if (-not $prev.ContainsKey($key)) { continue }
+        $have = $true
+        $l = [regex]::Match($key, 'luid_0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+').Value
+        $val = [Diagnostics.CounterSample]::Calculate($prev[$key], $smp)
+        if (-not $sums.ContainsKey($l)) { $sums[$l] = 0.0 }
+        $sums[$l] += $val
+    }
+    $script:prev = $cur
+    return $sums
+}
+if ($engCat) { try { [void](Read-Engine) } catch { } }
+$sync.Ready = $true
+while (-not $sync.Stop) {
+    if (-not $sync.Pause) {
+        # ЦП
+        try {
+            if ($coreCtr.Count -gt 0) {
+                $arr = New-Object 'double[]' $coreCtr.Count
+                for ($i = 0; $i -lt $coreCtr.Count; $i++) { $arr[$i] = Clamp $coreCtr[$i].NextValue() }
+                $sync.Cores = $arr
+                if ($totCtr) { $sync.CpuTotal = Clamp $totCtr.NextValue() } else { $sync.CpuTotal = ($arr | Measure-Object -Average).Average }
+            }
+        } catch { $sync.Cores = $null; $sync.CpuTotal = $null }
+        # память и видеокарта
+        $luid = $null; $vramUsed = $null
+        try {
+            if ($memCat) {
+                $dc = $memCat.ReadCategory()['Dedicated Usage']
+                if ($dc) {
+                    $mx = -1.0
+                    foreach ($key in $dc.Keys) {
+                        $raw = [double]$dc[$key].Sample.RawValue
+                        if ($raw -gt $mx) { $mx = $raw; $vramUsed = $raw / 1MB; $luid = [regex]::Match($key, 'luid_0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+').Value }
+                    }
+                }
+            }
+        } catch { $vramUsed = $null }
+        $sync.VramUsedMb = $vramUsed
+        $gpu = $null
+        try {
+            if ($engCat) {
+                $sums = Read-Engine
+                if ($null -ne $sums -and $sums.Count -gt 0) {
+                    if ($luid -and $sums.ContainsKey($luid)) { $gpu = Clamp $sums[$luid] }
+                    elseif (-not $luid) { $gpu = Clamp (($sums.Values | Measure-Object -Maximum).Maximum) }
+                    else { $gpu = 0.0 }
+                }
+            }
+        } catch { $gpu = $null }
+        $sync.Gpu = $gpu
+        # ОЗУ
+        try {
+            $m = [SamogonMem]::Get()
+            if ($m[0] -gt 0) { $sync.RamTotalMb = $m[0] / 1MB; $sync.RamUsedMb = ($m[0] - $m[1]) / 1MB }
+        } catch { $sync.RamTotalMb = $null; $sync.RamUsedMb = $null }
+        $sync.Stamp = [Environment]::TickCount
+    }
+    for ($t = 0; $t -lt 10 -and -not $sync.Stop; $t++) { Start-Sleep -Milliseconds 100 }
+}
+foreach ($c in $coreCtr) { try { $c.Dispose() } catch { } }
+if ($totCtr) { try { $totCtr.Dispose() } catch { } }
+'@
+
+function Start-StatWorker {
+    try {
+        $sync = [hashtable]::Synchronized(@{
+            Stop = $false; Pause = $false; Ready = $false; Stamp = 0
+            Cores = $null; CpuTotal = $null; Gpu = $null
+            VramUsedMb = $null; VramTotalMb = $null; RamUsedMb = $null; RamTotalMb = $null
+        })
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.ApartmentState = 'MTA'
+        $rs.Open()
+        $rs.SessionStateProxy.SetVariable('sync', $sync)
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript($script:StatWorker)
+        [void]$ps.BeginInvoke()
+        $script:StatSync = $sync
+        $script:StatPs = $ps
+        $script:StatRs = $rs
+    } catch { Write-LauncherLog ('stats start: ' + $_.Exception.Message) }
+}
+
+function Stop-StatWorker {
+    try { if ($script:StatSync) { $script:StatSync.Stop = $true } } catch { }
+    try {
+        if ($script:StatPs) {
+            $h = $script:StatPs.BeginStop($null, $null)
+            [void]$h.AsyncWaitHandle.WaitOne(1500)
+            $script:StatPs.Dispose()
+        }
+    } catch { }
+    try { if ($script:StatRs) { $script:StatRs.Dispose() } } catch { }
+    $script:StatPs = $null; $script:StatRs = $null
+    if ($script:StatRes) {
+        foreach ($o in $script:StatRes.Values) { try { $o.Dispose() } catch { } }
+        $script:StatRes = $null
+    }
+}
+
+function Format-Gb([double]$mb) { return (($mb / 1024).ToString('0.0')) }
+
+function Get-StatRes {
+    if (-not $script:StatRes) {
+        $script:StatRes = @{
+            FLabel = [Drawing.Font]::new('Segoe UI', 8.5)
+            FValue = [Drawing.Font]::new('Segoe UI Semibold', 12.5)
+            FSub   = [Drawing.Font]::new('Segoe UI', 9)
+            BTrack = New-Object Drawing.SolidBrush $cTrack
+            BFill  = New-Object Drawing.SolidBrush $cAmber
+            BHot   = New-Object Drawing.SolidBrush $cErr
+            BMuted = New-Object Drawing.SolidBrush $cMuted
+            BCream = New-Object Drawing.SolidBrush $cCream
+            BDim   = New-Object Drawing.SolidBrush $cDim
+            PLine  = New-Object Drawing.Pen $cBorder
+            SfR    = New-Object Drawing.StringFormat
+            SfL    = New-Object Drawing.StringFormat
+        }
+        $script:StatRes.SfR.Alignment = [Drawing.StringAlignment]::Far
+        $script:StatRes.SfR.FormatFlags = [Drawing.StringFormatFlags]::NoWrap
+        $script:StatRes.SfL.FormatFlags = [Drawing.StringFormatFlags]::NoWrap
+    }
+    return $script:StatRes
+}
+
+function Fill-Pill($g, $brush, [double]$x, [double]$y, [double]$w, [double]$h) {
+    if ($w -lt 1) { return }
+    $r = [Math]::Min($h, $w) / 2.0
+    $d = $r * 2
+    $p = New-Object Drawing.Drawing2D.GraphicsPath
+    $p.AddArc([single]$x, [single]$y, [single]$d, [single]$d, 180, 90)
+    $p.AddArc([single]($x + $w - $d), [single]$y, [single]$d, [single]$d, 270, 90)
+    $p.AddArc([single]($x + $w - $d), [single]($y + $h - $d), [single]$d, [single]$d, 0, 90)
+    $p.AddArc([single]$x, [single]($y + $h - $d), [single]$d, [single]$d, 90, 90)
+    $p.CloseFigure()
+    $g.FillPath($brush, $p)
+    $p.Dispose()
+}
+
+function Draw-StatCard($g, $R, [double]$x, [double]$w, [string]$label, $pct, [string]$sub) {
+    $na = ($null -eq $pct)
+    $g.DrawString($label, $R.FLabel, $R.BMuted, [single]$x, [single]10)
+    $valText = $S.StatNa
+    if (-not $na) { $valText = ('{0:0}%' -f $pct) }
+    $vb = $R.BCream
+    if ((-not $na) -and $pct -ge 90) { $vb = $R.BHot }
+    $rect = [Drawing.RectangleF]::new([single]$x, [single]5, [single]$w, [single]24)
+    $g.DrawString($valText, $R.FValue, $vb, $rect, $R.SfR)
+    Fill-Pill $g $R.BTrack $x 38 $w 6
+    if (-not $na) {
+        $fb = $R.BFill
+        if ($pct -ge 90) { $fb = $R.BHot }
+        Fill-Pill $g $fb $x 38 ([Math]::Max(6, $w * $pct / 100.0)) 6
+    }
+    $rect2 = [Drawing.RectangleF]::new([single]$x, [single]52, [single]$w, [single]18)
+    $g.DrawString($sub, $R.FSub, $R.BMuted, $rect2, $R.SfR)
+}
+
+function Draw-StatsStrip($g, [int]$W, [int]$H) {
+    $R = Get-StatRes
+    $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.TextRenderingHint = [Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+    $st = $script:Stat
+    # ЦП по ядрам: по тонкому столбику на каждое логическое ядро
+    $cx = 18.0; $cw = 292.0
+    $g.DrawString($S.StatCpu, $R.FLabel, $R.BMuted, [single]$cx, [single]10)
+    $cores = $st.Cores
+    $ct = $S.StatNa
+    if ($null -ne $st.CpuTotal) { $ct = ('{0:0}%' -f $st.CpuTotal) }
+    $cb = $R.BCream
+    if (($null -ne $st.CpuTotal) -and $st.CpuTotal -ge 90) { $cb = $R.BHot }
+    $g.DrawString($ct, $R.FValue, $cb, [Drawing.RectangleF]::new([single]$cx, [single]5, [single]$cw, [single]24), $R.SfR)
+    if ($cores -and $cores.Count -gt 0) {
+        $n = $cores.Count
+        $gap = 5.0
+        $bw = [Math]::Min(18.0, ($cw - $gap * ($n - 1)) / $n)
+        if ($bw -lt 2) { $bw = 2 }
+        $top = 36.0; $bh = 46.0
+        for ($i = 0; $i -lt $n; $i++) {
+            $bx = $cx + $i * ($bw + $gap)
+            Fill-Pill $g $R.BTrack $bx $top $bw $bh
+            $v = [double]$cores[$i]
+            $fh = [Math]::Max(3.0, $bh * $v / 100.0)
+            $fb = $R.BFill
+            if ($v -ge 90) { $fb = $R.BHot }
+            Fill-Pill $g $fb $bx ($top + $bh - $fh) $bw $fh
+        }
+    } else {
+        $g.DrawString($S.StatNa, $R.FSub, $R.BMuted, [single]$cx, [single]44)
+    }
+    # разделители
+    foreach ($lx in @(328, 498, 668)) { $g.DrawLine($R.PLine, [single]$lx, [single]14, [single]$lx, [single]($H - 14)) }
+    # видеокарта
+    Draw-StatCard $g $R 342 144 $S.StatGpu $st.Gpu $S.StatGpuSub
+    # видеопамять
+    $vp = $null; $vs = $S.StatNa
+    if ($null -ne $st.VramUsedMb) {
+        if ($st.VramTotalMb) {
+            $vp = [Math]::Min(100.0, 100.0 * $st.VramUsedMb / $st.VramTotalMb)
+            $vs = ('{0} / {1} {2}' -f (Format-Gb $st.VramUsedMb), (Format-Gb $st.VramTotalMb), $S.StatGb)
+        } else { $vs = ('{0} {1}' -f (Format-Gb $st.VramUsedMb), $S.StatGb) }
+    }
+    Draw-StatCard $g $R 512 144 $S.StatVram $vp $vs
+    # оперативная память
+    $rp = $null; $rs2 = $S.StatNa
+    if ($st.RamTotalMb) {
+        $rp = [Math]::Min(100.0, 100.0 * $st.RamUsedMb / $st.RamTotalMb)
+        $rs2 = ('{0} / {1} {2}' -f (Format-Gb $st.RamUsedMb), (Format-Gb $st.RamTotalMb), $S.StatGb)
+    }
+    Draw-StatCard $g $R 682 144 $S.StatRam $rp $rs2
+}
+
+function Update-Stats {
+    # раз в секунду: берём готовые числа от фонового потока и перерисовываем полосу; в свёрнутом окне ничего не делаем
+    if (-not $script:StatSync) { return }
+    if ($ui.Form.WindowState -eq [Windows.Forms.FormWindowState]::Minimized) { $script:StatSync.Pause = $true; return }
+    $script:StatSync.Pause = $false
+    $sy = $script:StatSync
+    $script:Stat = @{
+        Cores = $sy.Cores; CpuTotal = $sy.CpuTotal; Gpu = $sy.Gpu
+        VramUsedMb = $sy.VramUsedMb; VramTotalMb = $sy.VramTotalMb
+        RamUsedMb = $sy.RamUsedMb; RamTotalMb = $sy.RamTotalMb
+    }
+    if ($ui.Stats) { $ui.Stats.Invalidate() }
+}
+
+$script:Stat = @{ Cores = $null; CpuTotal = $null; Gpu = $null; VramUsedMb = $null; VramTotalMb = $null; RamUsedMb = $null; RamTotalMb = $null }
+
 function Set-Round([Windows.Forms.Control]$ctl, [int]$r) {
     $w = $ctl.Width
     $h = $ctl.Height
@@ -1359,6 +1686,22 @@ function New-MainForm {
     $hdr.Controls.Add((New-Lbl $S.Title 28 10 480 46 $fTitle $cAmber))
     $hdr.Controls.Add((New-Lbl $S.Subtitle 30 60 640 24 $fSub $cCream))
 
+    # полоса статистики под шапкой: одна скруглённая панель, рисуется вручную
+    $statH = 92
+    $statShift = $statH + 8
+    $sp = New-Object Windows.Forms.Panel
+    $sp.Location = [Drawing.Point]::new(30, 110)
+    $sp.Size = [Drawing.Size]::new(840, $statH)
+    $sp.BackColor = $cPanel
+    try { [Windows.Forms.Control].GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic').SetValue($sp, $true, $null) } catch { }
+    Set-Round $sp 14
+    $sp.Add_Paint({
+        param($snd, $ea)
+        Invoke-Safe { Draw-StatsStrip $ea.Graphics $snd.Width $snd.Height }
+    })
+    $ui.Stats = $sp
+    $form.Controls.Add($sp)
+
     # шаг 1: файл игры / step 1
     $form.Controls.Add((New-Lbl $S.Step1 30 116 400 24 $fStep $cAmber))
 
@@ -1657,10 +2000,24 @@ function New-MainForm {
     $ui.PollTimer.Add_Tick({ Invoke-Safe { Update-Progress } })
     $ui.PollTimer.Start()
 
+    # статистика: фоновый поток собирает счётчики, таймер раз в секунду только перерисовывает
+    Start-StatWorker
+    $ui.StatTimer = New-Object Windows.Forms.Timer
+    $ui.StatTimer.Interval = 1000
+    $ui.StatTimer.Add_Tick({ Invoke-Safe { Update-Stats } })
+    $ui.StatTimer.Start()
+
+    # всё, что ниже шапки и полосы статистики, сдвигаем вниз на высоту полосы
+    foreach ($c0 in @($form.Controls)) {
+        if ($c0 -ne $hdr -and $c0 -ne $sp) { $c0.Top = $c0.Top + $statShift }
+    }
+
     $form.Add_FormClosing({
         Invoke-Safe {
             $ui.AnimTimer.Stop()
             $ui.PollTimer.Stop()
+            $ui.StatTimer.Stop()
+            Stop-StatWorker
             if ($script:Proc) { Write-LauncherLog 'launcher closed while the game runs; the game keeps running' }
         }
     })
@@ -1710,10 +2067,25 @@ try {
         # в снимке раскрыты расширенные настройки и группа «Оптимизации»
         $script:AdvOpen = $true
         $ui.AdvPanel.Visible = $true
-        $script:OptOpen = $true
+        # группа «Оптимизации» свёрнута в снимке: с полосой статистики окно иначе не влезает в экран 1080p целиком
+        $script:OptOpen = $false
         Update-OptInfo $true
         Update-Layout
         if ($ui.Form.AutoScroll) { $ui.Form.AutoScroll = $false; $ui.Form.ClientSize = [Drawing.Size]::new(900, $ui.Form.AutoScrollMinSize.Height) }
+        # статистика: ждём пару выборок фонового потока и печатаем по одному значению
+        $t0 = Get-Date
+        while (((Get-Date) - $t0).TotalSeconds -lt 3.5) { Start-Sleep -Milliseconds 100; [Windows.Forms.Application]::DoEvents() }
+        Update-Stats
+        $sx = $script:Stat
+        function Fmt-Stat($v) { if ($null -eq $v) { return 'n/a' } else { return ([double]$v).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } }
+        $ncores = 0; if ($sx.Cores) { $ncores = $sx.Cores.Count }
+        Write-Output ('STAT: cpu_total=' + (Fmt-Stat $sx.CpuTotal))
+        Write-Output ('STAT: cpu_cores=' + $ncores + ' values=' + $(if ($sx.Cores) { (@($sx.Cores | ForEach-Object { '{0:0}' -f $_ }) -join ',') } else { 'n/a' }))
+        Write-Output ('STAT: gpu_util=' + (Fmt-Stat $sx.Gpu))
+        Write-Output ('STAT: vram_used_mb=' + (Fmt-Stat $sx.VramUsedMb))
+        Write-Output ('STAT: vram_total_mb=' + (Fmt-Stat $sx.VramTotalMb))
+        Write-Output ('STAT: ram_used_mb=' + (Fmt-Stat $sx.RamUsedMb))
+        Write-Output ('STAT: ram_total_mb=' + (Fmt-Stat $sx.RamTotalMb))
         $form.Show()
         $form.Refresh()
         [Windows.Forms.Application]::DoEvents()
