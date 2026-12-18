@@ -64,6 +64,9 @@ $S = @{
     HelpBtn      = 'Справка'
     HelpTitle    = 'Как пользоваться Самогоном'
     HelpText     = "1. Нажмите «Выбрать...» и укажите exe-файл игры. Программа запомнит его.`r`n2. Выберите режим. «Сбалансировано» рекомендуется. «Качество» даёт самую красивую картинку, FPS ниже. «Максимум FPS» даёт самый плавный ход, картинка чуть проще.`r`n3. Нажмите «Запустить». Первый запуск долго перегоняет шейдеры, это нормально.`r`n`r`nЕсли игра закрылась с ошибкой, нажмите «Собрать отчёт» и отправьте архив автору.`r`n«Исправить NVIDIA» нужно один раз и только на видеокарте NVIDIA. Программа попросит права администратора.`r`n«Открыть логи» показывает папку с журналами."
+    ClrLinkSkip  = 'Пропущено папок кэша: {0}. Они оказались ссылками (junction/симлинк), по ссылкам лаунчер ничего не удаляет. Проверьте эти папки вручную.'
+    FixHashWarn  = 'ВНИМАНИЕ: файл исправления изменился с прошлого запуска (хэш не совпадает с logs\fix-hash.txt). Если вы не обновляли пакет, не запускайте его.'
+    FixChanged   = 'Файлы изменились после подтверждения, запуск отменён. Проверьте пакет и попробуйте ещё раз.'
     FixBtn       = 'Исправить NVIDIA (администратор)'
     FixConfirm   = 'Программа попросит права администратора и поднимет лимит памяти шейдеров NVIDIA до 1024 МБ (один раз). Продолжить?'
     FixFail      = 'Не удалось запустить исправление: {0}. Щёлкните правой кнопкой по fix-nvidia-crash-ADMIN.cmd и выберите «Запуск от имени администратора».'
@@ -360,15 +363,24 @@ function Get-DirSize([string]$path) {
     return $r
 }
 
+# LocalLow берём из системы (известная папка), а не из текста LOCALAPPDATA
+function Get-LocalLowPath {
+    try {
+        Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class SamogonKnownFolder { [DllImport("shell32.dll")] static extern int SHGetKnownFolderPath([MarshalAs(UnmanagedType.LPStruct)] Guid id, uint flags, IntPtr token, out IntPtr path); public static string LocalLow() { IntPtr p; if (SHGetKnownFolderPath(new Guid("A520A1A4-1780-4FF6-BD18-167343C5AF16"), 0, IntPtr.Zero, out p) != 0) return null; string s = Marshal.PtrToStringUni(p); Marshal.FreeCoTaskMem(p); return s; } }' -ErrorAction SilentlyContinue
+        return [SamogonKnownFolder]::LocalLow()
+    } catch { Write-LauncherLog ('LocalLow: ' + $_.Exception.Message); return $null }
+}
+
 # Кэши шейдеров драйверов: только эти известные папки, ничего другого не чистится
 function Get-DriverCacheDirs {
     $dirs = @()
-    $la = $env:LOCALAPPDATA
+    $la = [Environment]::GetFolderPath('LocalApplicationData')
     if ($la) {
         $dirs += (Join-Path $la 'NVIDIA\DXCache')
         $dirs += (Join-Path $la 'NVIDIA\GLCache')
         $dirs += (Join-Path $la 'AMD\DxCache')
-        $dirs += (Join-Path (Join-Path (Split-Path -Parent $la) 'LocalLow') 'NVIDIA\PerDriverVersion\DXCache')
+        $ll = Get-LocalLowPath
+        if ($ll) { $dirs += (Join-Path $ll 'NVIDIA\PerDriverVersion\DXCache') }
     }
     return @($dirs | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
 }
@@ -386,8 +398,15 @@ function Test-InsideReparse([string]$dir, [string]$root) {
 
 # Удаляет файлы в папке, оставляя $keepNewest самых новых; возвращает число удалённых, байты и число отказов
 function Remove-FolderFiles([string]$path, [int]$keepNewest, [string]$filter, [switch]$NoRecurse) {
-    $res = @{ Removed = 0; Bytes = [int64]0; Failed = 0 }
+    $res = @{ Removed = 0; Bytes = [int64]0; Failed = 0; Skipped = $false }
     if (-not (Test-Path -LiteralPath $path -PathType Container)) { return $res }
+    # сама корневая папка - junction/симлинк: ничего не удаляем, иначе заденем цель ссылки
+    try { $rootAttr = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).Attributes }
+    catch { Write-LauncherLog ('очистка пропущена, не прочитать ' + $path); $res.Skipped = $true; return $res }
+    if ($rootAttr -band [IO.FileAttributes]::ReparsePoint) {
+        Write-LauncherLog ('ВНИМАНИЕ: очистка пропущена, папка является ссылкой (junction/symlink): ' + $path)
+        $res.Skipped = $true; return $res
+    }
     # junction/симлинки не обходим: файлы по ту сторону ссылки не трогаем
     $files = @(Get-ChildItem -LiteralPath $path -File -Recurse:(-not $NoRecurse) -Filter $filter -Force -ErrorAction SilentlyContinue |
         Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not (Test-InsideReparse $_.DirectoryName $path) } |
@@ -542,8 +561,9 @@ function Invoke-ClearDriverCache {
     if ($dirs.Count -eq 0 -or $sum -eq 0) { Set-Status $S.ClrCacheNone 'info'; return }
     $ans = [Windows.Forms.MessageBox]::Show(($S.ClrCacheAsk -f (Format-Size $sum)), $S.Title, [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Warning, [Windows.Forms.MessageBoxDefaultButton]::Button2)
     if ($ans -ne [Windows.Forms.DialogResult]::Yes) { return }
-    $rem = [int64]0; $fail = 0
-    foreach ($d in $dirs) { $r = Remove-FolderFiles $d 0 '*'; $rem += $r.Bytes; $fail += $r.Failed }
+    $rem = [int64]0; $fail = 0; $skipped = 0
+    foreach ($d in $dirs) { $r = Remove-FolderFiles $d 0 '*'; $rem += $r.Bytes; $fail += $r.Failed; if ($r.Skipped) { $skipped++ } }
+    if ($skipped -gt 0) { Show-Message ($S.ClrLinkSkip -f $skipped) $S.ProblemTitle 'warn' }
     Write-LauncherLog ('driver shader cache cleared by click: ' + $rem + ' bytes, failed ' + $fail)
     Set-Status ($S.ClrCacheDone -f (Format-Size $rem), $fail) 'ok'
     Update-OptInfo $true
@@ -1062,7 +1082,7 @@ function Start-Game {
     try {
         # Окно cmd скрыто, а не «без нового окна»: тогда закрытие окна лаунчера не гасит игру.
         # Рабочая папка = папка пакета, как у launch-aura.ps1 (Set-Location $here).
-        $script:Proc = Start-Process -FilePath $env:ComSpec -ArgumentList ('/d /s /c "' + $plan.Line + '"') -WorkingDirectory $here -WindowStyle Hidden -PassThru
+        $script:Proc = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList ('/d /s /c "' + $plan.Line + '"') -WorkingDirectory $here -WindowStyle Hidden -PassThru
         # Без обращения к Handle код выхода потом не читается (PowerShell 5.1)
         $null = $script:Proc.Handle
     } catch {
@@ -1171,19 +1191,49 @@ function Invoke-Diag {
     if (-not (Test-Path -LiteralPath $diagScript)) { Set-Status $S.DiagMissing 'warn'; return }
     try {
         $script:DiagStart = Get-Date
-        $script:DiagProc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $diagScript + '"'), '-PackageRoot', ('"' + $here + '"')) -PassThru
+        $script:DiagProc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $diagScript + '"'), '-PackageRoot', ('"' + $(if ($here.EndsWith('\')) { $here + '\' } else { $here }) + '"')) -PassThru
         $ui.Diag.Enabled = $false
         Set-Status $S.DiagWait 'info'
     } catch { Write-LauncherLog ('diag: ' + $_.Exception.Message); Set-Status $S.DiagMissing 'warn' }
 }
 
-function Invoke-Fix {
-    $ans = [Windows.Forms.MessageBox]::Show($S.FixConfirm, $S.Title, [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Question)
-    if ($ans -ne [Windows.Forms.DialogResult]::Yes) { return }
-    if (-not (Test-Path -LiteralPath $fixCmd)) { Set-Status $S.FixMissing 'err'; return }
+function Get-FileHash256([string]$path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
     try {
+        $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try { return ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '') } finally { $fs.Dispose() }
+    } finally { $sha.Dispose() }
+}
+
+function Invoke-Fix {
+    if (-not (Test-Path -LiteralPath $fixCmd)) { Set-Status $S.FixMissing 'err'; return }
+    $pin = Join-Path $logsDir 'fix-hash.txt'
+    try {
+        $h1 = Get-FileHash256 $fixCmd
+        $hExe = 'файл не найден'
+        if (Test-Path -LiteralPath $auraExe) { $hExe = Get-FileHash256 $auraExe }
+        $warn = ''
+        if (Test-Path -LiteralPath $pin) {
+            $old = ([IO.File]::ReadAllText($pin)).Trim()
+            if ($old -and $old -ne $h1) { $warn = "`n`n" + $S.FixHashWarn }
+        }
+        $txt = $S.FixConfirm + "`n`n" + $fixCmd + "`nSHA-256: " + $h1 + "`n`n" + $auraExe + "`nSHA-256: " + $hExe + $warn
+        $icon = [Windows.Forms.MessageBoxIcon]::Question
+        $def = [Windows.Forms.MessageBoxDefaultButton]::Button1
+        if ($warn) { $icon = [Windows.Forms.MessageBoxIcon]::Warning; $def = [Windows.Forms.MessageBoxDefaultButton]::Button2 }
+        $ans = [Windows.Forms.MessageBox]::Show($txt, $S.Title, [Windows.Forms.MessageBoxButtons]::YesNo, $icon, $def)
+        if ($ans -ne [Windows.Forms.DialogResult]::Yes) { return }
+        # хэши считаем заново ПОСЛЕ подтверждения и сверяем с показанными; сразу за этим идёт запуск
+        $h2 = Get-FileHash256 $fixCmd
+        $e2 = 'файл не найден'
+        if (Test-Path -LiteralPath $auraExe) { $e2 = Get-FileHash256 $auraExe }
+        if ($h2 -ne $h1 -or $e2 -ne $hExe) {
+            Write-LauncherLog 'fix nvidia: файлы изменились после подтверждения, отмена'
+            Set-Status $S.FixChanged 'err'; return
+        }
+        if (-not (Test-Path -LiteralPath $pin)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null; [IO.File]::WriteAllText($pin, $h1) }
         Start-Process -FilePath $fixCmd -Verb RunAs
-        Write-LauncherLog 'fix nvidia: started (elevated)'
+        Write-LauncherLog ('fix nvidia: started (elevated), sha256 ' + $h1)
     } catch {
         Write-LauncherLog ('fix nvidia: ' + $_.Exception.Message)
         Set-Status ($S.FixFail -f $_.Exception.Message) 'err'
@@ -1630,6 +1680,8 @@ try {
         $cr = Remove-FolderFiles $tmp 3 '*.log'
         $left = @(Get-ChildItem -LiteralPath $tmp -File).Count
         Remove-Item -LiteralPath $tmp -Recurse -Force
+        Write-Output ('OPT: known_folders local=' + [Environment]::GetFolderPath('LocalApplicationData') + ' locallow=' + (Get-LocalLowPath))
+        Write-Output ('OPT: fix_cmd_sha256=' + $(if (Test-Path -LiteralPath $fixCmd) { Get-FileHash256 $fixCmd } else { 'none' }))
         Write-Output ('OPT: selftest_cleanup removed=' + $cr.Removed + ' left=' + $left + ' (expected 3 and 3)')
         $fh = Get-FrameHints ("frame time: 16.6 ms`nframe time = 33.3 ms`n58 fps`n61 fps")
         Write-Output ('OPT: selftest_frame_hints (synthetic text) ' + $fh.Text)
