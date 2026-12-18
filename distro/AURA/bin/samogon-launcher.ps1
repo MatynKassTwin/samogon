@@ -85,6 +85,38 @@ $S = @{
     KnownTitle   = 'Игра не запустилась'
     LaunchFail   = 'Не удалось запустить игру: {0}. Подробности записаны в logs\launcher.log.'
     ProblemTitle = 'Самогон'
+    OptToggleShow = 'Оптимизации (всё выключено по умолчанию)  ▼'
+    OptToggleHide = 'Оптимизации (всё выключено по умолчанию)  ▲'
+    LblPrio      = 'Приоритет игры'
+    PrioLabels   = @('Как у лаунчера (выше обычного)', 'Обычный', 'Высокий')
+    PrioNote     = 'Ставится после старта игры.'
+    ChkAffinity  = 'Только физические ядра (без SMT): подсказка для Ryzen, по умолчанию выключено'
+    AffinityOff  = 'Только физические ядра: SMT не найден, настройка не применяется.'
+    AffinityDone = 'Игра привязана к физическим ядрам (маска {0}).'
+    AffinityFail = 'Не удалось привязать игру к ядрам: {0}.'
+    PowerLine    = 'Схема питания: {0}'
+    PowerOk      = 'Схема питания: {0}. Хорошо для игры.'
+    PowerHint    = 'Схема питания: {0}. Для игры лучше «Высокая производительность»; без вашего нажатия ничего не меняется.'
+    PowerUnknown = 'Схема питания: не удалось прочитать.'
+    PowerBtn     = 'Включить высокую схему'
+    PowerConfirm = 'Сменить схему питания Windows с «{0}» на «Высокая производительность»? Это общесистемная настройка, она останется после закрытия игры. Вернуть можно в Параметры > Система > Питание.'
+    PowerMissing = 'Схемы «Высокая производительность» нет в этой системе. Ничего не изменено.'
+    PowerFail    = 'Не удалось сменить схему питания (код {0}). Ничего не изменено.'
+    PowerDone    = 'Схема питания: высокая производительность. Прежняя схема: {0}.'
+    SizesInit    = 'Размеры папок не считались: нажмите «Обновить размеры».'
+    SizesLine    = "Старые логи: {0} ({1} файлов)`r`nКэш пакета (cache, перегнанные шейдеры игры): {2}.  Кэш шейдеров драйвера: {3}."
+    SizesBtn     = 'Обновить размеры'
+    ClrLogsBtn   = 'Очистить старые логи'
+    ClrCacheBtn  = 'Очистить кэш шейдеров драйвера'
+    ClrLogsNone  = 'Старых логов для очистки нет (оставляю 3 последних).'
+    ClrLogsAsk   = 'Удалить {0} старых логов ({1}) из logs\old? Три последних остаются. Удалённое в корзину не попадает.'
+    ClrLogsDone  = 'Удалено старых логов: {0}, освобождено {1}.'
+    ClrCacheNone = 'Кэш шейдеров драйвера не найден или пуст.'
+    ClrCacheAsk  = 'Удалить кэш шейдеров драйвера ({0})? Игры соберут его заново: первые запуски могут идти рывками. Кэш самой игры (cache) не трогается. Удалённое в корзину не попадает.'
+    ClrCacheDone = 'Кэш шейдеров драйвера очищен: удалено {0}, не удалось (занято системой) файлов: {1}.'
+    ClrBusy      = 'Пока игра запущена, очистка недоступна.'
+    ChkHints     = 'Записывать подсказки по кадрам из play.log в журнал лаунчера (после игры)'
+    HintsNone    = 'в play.log не нашлось строк с временем кадра или FPS (формат не распознан)'
 }
 
 # Цвета / colours (тёплый коричневый фон, янтарные акценты)
@@ -149,7 +181,11 @@ $script:HeapProc = $null
 $script:HeapOut = ''
 $script:HeapErr = ''
 $script:HeapStart = [datetime]::MinValue
+$script:OptOpen = $false
 $ui = @{}
+$GuidHighPerf = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+$GuidUltimate = 'e9a42b02-d5df-448d-aa00-03f14749eb61'
+$PrioValues = @('default', 'Normal', 'High')
 
 # ============================================================================
 # Служебные функции / helpers
@@ -302,6 +338,201 @@ function Test-Memory {
         if ($commitGb -lt 32) { return ($S.MemWarn -f $commitGb) }
     } catch { }
     return $null
+}
+
+# ============================================================================
+# Оптимизации / optimizers (всё по нажатию, ничего общесистемного без подтверждения)
+# ============================================================================
+function Format-Size([double]$bytes) {
+    if ($bytes -ge 1GB) { return ('{0:N1} ГБ' -f ($bytes / 1GB)) }
+    if ($bytes -ge 1MB) { return ('{0:N1} МБ' -f ($bytes / 1MB)) }
+    if ($bytes -ge 1KB) { return ('{0:N0} КБ' -f ($bytes / 1KB)) }
+    return ('{0:N0} Б' -f $bytes)
+}
+
+function Get-DirSize([string]$path) {
+    $r = @{ Bytes = [int64]0; Files = 0 }
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Container)) { return $r }
+    try {
+        $di = New-Object IO.DirectoryInfo($path)
+        foreach ($f in $di.EnumerateFiles('*', [IO.SearchOption]::AllDirectories)) { $r.Bytes += $f.Length; $r.Files++ }
+    } catch { Write-LauncherLog ('dir size ' + $path + ': ' + $_.Exception.Message) }
+    return $r
+}
+
+# Кэши шейдеров драйверов: только эти известные папки, ничего другого не чистится
+function Get-DriverCacheDirs {
+    $dirs = @()
+    $la = $env:LOCALAPPDATA
+    if ($la) {
+        $dirs += (Join-Path $la 'NVIDIA\DXCache')
+        $dirs += (Join-Path $la 'NVIDIA\GLCache')
+        $dirs += (Join-Path $la 'AMD\DxCache')
+        $dirs += (Join-Path (Join-Path (Split-Path -Parent $la) 'LocalLow') 'NVIDIA\PerDriverVersion\DXCache')
+    }
+    return @($dirs | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+}
+
+# Удаляет файлы в папке, оставляя $keepNewest самых новых; возвращает число удалённых, байты и число отказов
+function Remove-FolderFiles([string]$path, [int]$keepNewest, [string]$filter) {
+    $res = @{ Removed = 0; Bytes = [int64]0; Failed = 0 }
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) { return $res }
+    $files = @(Get-ChildItem -LiteralPath $path -File -Recurse -Filter $filter -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    if ($files.Count -le $keepNewest) { return $res }
+    foreach ($f in @($files | Select-Object -Skip $keepNewest)) {
+        try { $len = $f.Length; Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $res.Removed++; $res.Bytes += $len }
+        catch { $res.Failed++ }
+    }
+    return $res
+}
+
+function Get-PowerPlan {
+    # powercfg работает без прав администратора (WMI-класс питания требует их)
+    $r = @{ Name = ''; Guid = '' }
+    try {
+        $out = (& powercfg /getactivescheme | Out-String)
+        $m = [regex]::Match($out, '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})')
+        if ($m.Success) {
+            $r.Guid = $m.Groups[1].Value.ToLowerInvariant()
+            $known = @{
+                '381b4222-f694-41f0-9685-ff5bb260df2e' = 'Сбалансированная'
+                '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' = 'Высокая производительность'
+                'a1841308-3541-4fab-bc81-f71556f20b4a' = 'Экономия энергии'
+                'e9a42b02-d5df-448d-aa00-03f14749eb61' = 'Максимальная производительность'
+            }
+            if ($known.ContainsKey($r.Guid)) { $r.Name = $known[$r.Guid] }
+            else {
+                $n = [regex]::Match($out, '\(([^)]+)\)')
+                if ($n.Success) { $r.Name = $n.Groups[1].Value.Trim() } else { $r.Name = $r.Guid }
+            }
+        }
+    } catch { Write-LauncherLog ('power plan: ' + $_.Exception.Message) }
+    return $r
+}
+
+# Маска физических ядер (без SMT): чётные логические процессоры; $null, если SMT не найден
+function Get-PhysicalCoreMask {
+    try {
+        $cpu = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
+        $cores = [int]$cpu.NumberOfCores
+        $logical = [int]$cpu.NumberOfLogicalProcessors
+        if ($cores -lt 1 -or $logical -ne 2 * $cores -or $logical -gt 62) { return $null }
+        $mask = [int64]0
+        for ($i = 0; $i -lt $cores; $i++) { $mask = $mask -bor ([int64]1 -shl (2 * $i)) }
+        return $mask
+    } catch { return $null }
+}
+
+function Get-OptChoices {
+    $o = @{}
+    $o.Priority = $PrioValues[[Math]::Max(0, $ui.Prio.SelectedIndex)]
+    $o.Affinity = [bool]$ui.Aff.Checked
+    $o.Hints = [bool]$ui.Hints.Checked
+    return $o
+}
+
+# Применяется один раз после старта процесса игры
+function Set-GameTuning([int]$gamePid) {
+    $o = Get-OptChoices
+    $proc = Get-Process -Id $gamePid -ErrorAction Stop
+    $cls = [Diagnostics.ProcessPriorityClass]::AboveNormal
+    if ($o.Priority -eq 'Normal') { $cls = [Diagnostics.ProcessPriorityClass]::Normal }
+    if ($o.Priority -eq 'High') { $cls = [Diagnostics.ProcessPriorityClass]::High }
+    try { $proc.PriorityClass = $cls; Write-LauncherLog ('priority: ' + $cls) } catch { Write-LauncherLog ('priority failed: ' + $_.Exception.Message) }
+    if ($o.Affinity) {
+        $mask = Get-PhysicalCoreMask
+        if ($null -eq $mask) { Write-LauncherLog $S.AffinityOff }
+        else {
+            try {
+                $proc.ProcessorAffinity = [IntPtr]$mask
+                $txt = '0x{0:X}' -f $mask
+                Write-LauncherLog ($S.AffinityDone -f $txt)
+            } catch { Write-LauncherLog ($S.AffinityFail -f $_.Exception.Message) }
+        }
+    }
+}
+
+# Подсказки по кадрам из play.log: формат строк заранее не известен, ищем время кадра (мс) и FPS
+function Get-FrameHints([string]$text) {
+    $ms = @(); $fps = @()
+    foreach ($m in [regex]::Matches($text, '(?im)frame\s*[-_ ]?time\D{0,12}(\d+(?:[.,]\d+)?)\s*ms')) { $ms += [double]($m.Groups[1].Value -replace ',', '.') }
+    foreach ($m in [regex]::Matches($text, '(?im)(\d+(?:[.,]\d+)?)\s*fps')) { $fps += [double]($m.Groups[1].Value -replace ',', '.') }
+    $res = @{ MsCount = $ms.Count; FpsCount = $fps.Count; Text = '' }
+    $parts = @()
+    if ($ms.Count -gt 0) { $a = $ms | Measure-Object -Average -Minimum -Maximum; $parts += ('время кадра, мс: мин {0:N1} / средн {1:N1} / макс {2:N1} ({3} замеров)' -f $a.Minimum, $a.Average, $a.Maximum, $ms.Count) }
+    if ($fps.Count -gt 0) { $a = $fps | Measure-Object -Average -Minimum -Maximum; $parts += ('FPS: мин {0:N1} / средн {1:N1} / макс {2:N1} ({3} замеров)' -f $a.Minimum, $a.Average, $a.Maximum, $fps.Count) }
+    if ($parts.Count -eq 0) { $res.Text = $S.HintsNone } else { $res.Text = ($parts -join '; ') }
+    return $res
+}
+
+function Update-OptInfo([bool]$withSizes) {
+    $pp = Get-PowerPlan
+    $isGood = ($pp.Guid -eq $GuidHighPerf -or $pp.Guid -eq $GuidUltimate)
+    if (-not $pp.Name) {
+        $ui.PowerLbl.Text = $S.PowerUnknown
+        $ui.PowerLbl.ForeColor = $cMuted
+    } elseif ($isGood) {
+        $ui.PowerLbl.Text = ($S.PowerOk -f $pp.Name)
+        $ui.PowerLbl.ForeColor = $cOk
+    } else {
+        $ui.PowerLbl.Text = ($S.PowerHint -f $pp.Name)
+        $ui.PowerLbl.ForeColor = $cWarn
+    }
+    $ui.PowerBtn.Visible = [bool]($pp.Name -and -not $isGood)
+    if ($withSizes) {
+        $oldS = Get-DirSize $oldDir
+        $cacheS = Get-DirSize (Join-Path $here 'cache')
+        $drvBytes = [int64]0
+        foreach ($d in (Get-DriverCacheDirs)) { $drvBytes += (Get-DirSize $d).Bytes }
+        $ui.SizesLbl.Text = ($S.SizesLine -f (Format-Size $oldS.Bytes), $oldS.Files, (Format-Size $cacheS.Bytes), (Format-Size $drvBytes))
+    }
+}
+
+function Invoke-PowerPlan {
+    $pp = Get-PowerPlan
+    $list = ''
+    try { $list = (& powercfg /list | Out-String) } catch { }
+    if ($list -notmatch [regex]::Escape($GuidHighPerf)) { Set-Status $S.PowerMissing 'warn'; Show-Message $S.PowerMissing $S.ProblemTitle 'warn'; return }
+    $nm = $pp.Name
+    if (-not $nm) { $nm = '?' }
+    $ans = [Windows.Forms.MessageBox]::Show(($S.PowerConfirm -f $nm), $S.Title, [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Question, [Windows.Forms.MessageBoxDefaultButton]::Button2)
+    if ($ans -ne [Windows.Forms.DialogResult]::Yes) { return }
+    & powercfg /setactive $GuidHighPerf | Out-Null
+    $code = $LASTEXITCODE
+    if ($code -ne 0) { Write-LauncherLog ('powercfg failed ' + $code); Set-Status ($S.PowerFail -f $code) 'err'; return }
+    Write-LauncherLog ('power plan changed by click: ' + $nm + ' (' + $pp.Guid + ') -> ' + $GuidHighPerf)
+    Set-Status ($S.PowerDone -f $nm) 'ok'
+    Update-OptInfo $false
+}
+
+function Invoke-ClearLogs {
+    if ($script:Busy) { Set-Status $S.ClrBusy 'warn'; return }
+    $files = @()
+    if (Test-Path -LiteralPath $oldDir) { $files = @(Get-ChildItem -LiteralPath $oldDir -File -Filter '*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 3) }
+    if ($files.Count -eq 0) { Set-Status $S.ClrLogsNone 'info'; return }
+    $sum = [int64]0
+    foreach ($f in $files) { $sum += $f.Length }
+    $ans = [Windows.Forms.MessageBox]::Show(($S.ClrLogsAsk -f $files.Count, (Format-Size $sum)), $S.Title, [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Question, [Windows.Forms.MessageBoxDefaultButton]::Button2)
+    if ($ans -ne [Windows.Forms.DialogResult]::Yes) { return }
+    $r = Remove-FolderFiles $oldDir 3 '*.log'
+    Write-LauncherLog ('old logs cleared by click: ' + $r.Removed + ' files, ' + $r.Bytes + ' bytes')
+    Set-Status ($S.ClrLogsDone -f $r.Removed, (Format-Size $r.Bytes)) 'ok'
+    Update-OptInfo $true
+}
+
+function Invoke-ClearDriverCache {
+    if ($script:Busy) { Set-Status $S.ClrBusy 'warn'; return }
+    $dirs = @(Get-DriverCacheDirs)
+    $sum = [int64]0
+    foreach ($d in $dirs) { $sum += (Get-DirSize $d).Bytes }
+    if ($dirs.Count -eq 0 -or $sum -eq 0) { Set-Status $S.ClrCacheNone 'info'; return }
+    $ans = [Windows.Forms.MessageBox]::Show(($S.ClrCacheAsk -f (Format-Size $sum)), $S.Title, [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Warning, [Windows.Forms.MessageBoxDefaultButton]::Button2)
+    if ($ans -ne [Windows.Forms.DialogResult]::Yes) { return }
+    $rem = [int64]0; $fail = 0
+    foreach ($d in $dirs) { $r = Remove-FolderFiles $d 0 '*'; $rem += $r.Bytes; $fail += $r.Failed }
+    Write-LauncherLog ('driver shader cache cleared by click: ' + $rem + ' bytes, failed ' + $fail)
+    Set-Status ($S.ClrCacheDone -f (Format-Size $rem), $fail) 'ok'
+    Update-OptInfo $true
 }
 
 # ============================================================================
@@ -615,6 +846,32 @@ function New-Card([string]$text, [int]$x, [int]$y) {
     return $r
 }
 
+function New-Toggle([string]$text, [int]$x, [int]$y, [int]$w, [int]$h, $font) {
+    # переключатель-кнопка в стиле «Трассировки»: янтарный, когда включён
+    $c = New-Object Windows.Forms.CheckBox
+    $c.Text = $text
+    $c.Appearance = 'Button'
+    $c.TextAlign = 'MiddleCenter'
+    $c.Location = [Drawing.Point]::new($x, $y)
+    $c.Size = [Drawing.Size]::new($w, $h)
+    $c.FlatStyle = 'Flat'
+    $c.FlatAppearance.BorderSize = 1
+    $c.FlatAppearance.BorderColor = $cBorder
+    $c.FlatAppearance.CheckedBackColor = $cAmber
+    $c.FlatAppearance.MouseOverBackColor = $cPanelHi
+    $c.FlatAppearance.MouseDownBackColor = $cPanelDn
+    $c.BackColor = $cPanel
+    $c.ForeColor = $cCream
+    $c.Font = $font
+    $c.Cursor = [Windows.Forms.Cursors]::Hand
+    $c.Checked = $false
+    $c.Add_CheckedChanged({
+        param($snd, $ea)
+        Invoke-Safe { if ($snd.Checked) { $snd.ForeColor = $cBg } else { $snd.ForeColor = $cCream } }
+    })
+    return $c
+}
+
 function New-Combo([string[]]$items, [int]$x, [int]$y, [int]$w) {
     $cb = New-Object Windows.Forms.ComboBox
     $cb.DropDownStyle = 'DropDownList'
@@ -695,7 +952,7 @@ function Set-BusyState([bool]$on) {
     $ui.Progress.Visible = $on
     # во время работы игры настройки не меняем: игра уже получила свои значения
     $ui.File.ReadOnly = $on
-    foreach ($ctl in @($ui.RBal, $ui.RQual, $ui.RMax, $ui.Adv, $ui.Fps, $ui.Scale, $ui.Up, $ui.Fg, $ui.Rt)) { $ctl.Enabled = (-not $on) }
+    foreach ($ctl in @($ui.RBal, $ui.RQual, $ui.RMax, $ui.Adv, $ui.Fps, $ui.Scale, $ui.Up, $ui.Fg, $ui.Rt, $ui.Prio, $ui.Aff, $ui.Hints, $ui.ClrLogs, $ui.ClrCache)) { $ctl.Enabled = (-not $on) }
 }
 
 function Sync-PresetRadio {
@@ -745,6 +1002,10 @@ function Set-Preset([string]$name) {
 function Update-Layout {
     # высота окна подстраивается под видимые строки; ничего не обрезается
     $expanded = $script:AdvOpen
+    $ui.OptBox.Visible = $script:OptOpen
+    if ($script:OptOpen) { $ui.AdvPanel.Height = 190 + 36 + 220 } else { $ui.AdvPanel.Height = 190 + 36 }
+    Set-Round $ui.AdvPanel 14
+    if ($script:OptOpen) { $ui.OptToggle.Text = $S.OptToggleHide } else { $ui.OptToggle.Text = $S.OptToggleShow }
     if ($expanded) { $base = $ui.AdvPanel.Bottom + 14 } else { $base = $ui.Adv.Bottom + 14 }
     $maxB = 0
     foreach ($ctl in $ui.Lower) {
@@ -752,7 +1013,17 @@ function Update-Layout {
         if ($ctl.Bottom -gt $maxB) { $maxB = $ctl.Bottom }
     }
     if ($expanded) { $ui.Adv.Text = $S.AdvHide } else { $ui.Adv.Text = $S.AdvShow }
-    $ui.Form.ClientSize = [Drawing.Size]::new(900, ($maxB + 18))
+    # если окно не помещается на экране, включается прокрутка, а не обрезание
+    $want = $maxB + 18
+    $cap = [Windows.Forms.Screen]::FromControl($ui.Form).WorkingArea.Height - 50
+    if ($want -gt $cap) {
+        $ui.Form.AutoScroll = $true
+        $ui.Form.AutoScrollMinSize = [Drawing.Size]::new(880, $want)
+        $ui.Form.ClientSize = [Drawing.Size]::new(900, $cap)
+    } else {
+        $ui.Form.AutoScroll = $false
+        $ui.Form.ClientSize = [Drawing.Size]::new(900, $want)
+    }
 }
 
 # ============================================================================
@@ -807,6 +1078,9 @@ function Finish-Game {
         }
     } catch { Write-LauncherLog ('log copy: ' + $_.Exception.Message) }
     Write-LauncherLog ('exit ' + $code + ', log ' + $kept)
+    if ($ui.Hints.Checked -and $text) {
+        try { Write-LauncherLog ('frame hints: ' + (Get-FrameHints $text).Text) } catch { Write-LauncherLog ('frame hints: ' + $_.Exception.Message) }
+    }
     $problem = Get-KnownProblem $text $code
     Set-Progress 0
     Set-BusyState $false
@@ -848,7 +1122,7 @@ function Update-Progress {
                     $g = Get-CimInstance Win32_Process -Filter ("ParentProcessId=" + $script:Proc.Id + " AND Name='aura.exe'") -ErrorAction SilentlyContinue
                     if ($g) {
                         $script:GamePid = [int]$g.ProcessId
-                        try { (Get-Process -Id $script:GamePid).PriorityClass = [Diagnostics.ProcessPriorityClass]::AboveNormal } catch { }
+                        try { Set-GameTuning $script:GamePid } catch { Write-LauncherLog ('tuning: ' + $_.Exception.Message) }
                     }
                 } catch { }
             }
@@ -1096,6 +1370,72 @@ function New-MainForm {
     })
     $ui.AdvPanel.Controls.Add($ui.Rt)
 
+    # группа «Оптимизации»: всё выключено или только для чтения, без сохранения между запусками
+    $ui.OptToggle = New-Object Windows.Forms.Button
+    $ui.OptToggle.Location = [Drawing.Point]::new(12, 192)
+    $ui.OptToggle.Size = [Drawing.Size]::new(560, 30)
+    $ui.OptToggle.FlatStyle = 'Flat'
+    $ui.OptToggle.FlatAppearance.BorderSize = 0
+    $ui.OptToggle.FlatAppearance.MouseOverBackColor = $cPanel
+    $ui.OptToggle.FlatAppearance.MouseDownBackColor = $cPanel
+    $ui.OptToggle.BackColor = $cPanel
+    $ui.OptToggle.ForeColor = $cAmberHi
+    $ui.OptToggle.Font = [Drawing.Font]::new('Segoe UI', 10.5, [Drawing.FontStyle]::Bold)
+    $ui.OptToggle.TextAlign = 'MiddleLeft'
+    $ui.OptToggle.Cursor = [Windows.Forms.Cursors]::Hand
+    $ui.OptToggle.Text = $S.OptToggleShow
+    $ui.OptToggle.Add_Click({
+        Invoke-Safe {
+            $script:OptOpen = -not $script:OptOpen
+            if ($script:OptOpen) { Update-OptInfo $false }
+            Update-Layout
+        }
+    })
+    $ui.AdvPanel.Controls.Add($ui.OptToggle)
+
+    $ui.OptBox = New-Object Windows.Forms.Panel
+    $ui.OptBox.Location = [Drawing.Point]::new(0, 226)
+    $ui.OptBox.Size = [Drawing.Size]::new(840, 218)
+    $ui.OptBox.BackColor = $cPanel
+    $ui.OptBox.Visible = $false
+    $ui.AdvPanel.Controls.Add($ui.OptBox)
+
+    $ui.OptBox.Controls.Add((New-Lbl $S.LblPrio 18 4 170 24 $fBody $cCream))
+    $ui.Prio = New-Combo ([string[]]$S.PrioLabels) 200 0 380
+    $ui.Prio.SelectedIndex = 0
+    $ui.OptBox.Controls.Add($ui.Prio)
+    $ui.OptBox.Controls.Add((New-Lbl $S.PrioNote 600 4 226 24 $fSmall $cMuted))
+
+    $ui.Aff = New-Toggle $S.ChkAffinity 16 34 808 26 $fSmall
+    $ui.OptBox.Controls.Add($ui.Aff)
+
+    $ui.PowerLbl = New-Lbl '' 18 68 560 40 $fSmall $cMuted
+    $ui.OptBox.Controls.Add($ui.PowerLbl)
+    $ui.PowerBtn = New-Btn $S.PowerBtn 590 66 234 28 9.5
+    $ui.PowerBtn.Add_Click({ Invoke-Safe { Invoke-PowerPlan } })
+    $ui.OptBox.Controls.Add($ui.PowerBtn)
+
+    $ui.SizesLbl = New-Lbl $S.SizesInit 18 108 808 40 $fSmall $cMuted
+    $ui.OptBox.Controls.Add($ui.SizesLbl)
+
+    $ui.SizesBtn = New-Btn $S.SizesBtn 16 152 170 28 9.5
+    $ui.SizesBtn.Add_Click({
+        Invoke-Safe {
+            $ui.Form.Cursor = [Windows.Forms.Cursors]::WaitCursor
+            try { Update-OptInfo $true } finally { $ui.Form.Cursor = [Windows.Forms.Cursors]::Default }
+        }
+    })
+    $ui.OptBox.Controls.Add($ui.SizesBtn)
+    $ui.ClrLogs = New-Btn $S.ClrLogsBtn 196 152 190 28 9.5
+    $ui.ClrLogs.Add_Click({ Invoke-Safe { Invoke-ClearLogs } })
+    $ui.OptBox.Controls.Add($ui.ClrLogs)
+    $ui.ClrCache = New-Btn $S.ClrCacheBtn 396 152 270 28 9.5
+    $ui.ClrCache.Add_Click({ Invoke-Safe { Invoke-ClearDriverCache } })
+    $ui.OptBox.Controls.Add($ui.ClrCache)
+
+    $ui.Hints = New-Toggle $S.ChkHints 16 186 808 26 $fSmall
+    $ui.OptBox.Controls.Add($ui.Hints)
+
     # нижняя часть / lower part (смещается по высоте, когда расширенные скрыты)
     $ui.Run = New-Object Windows.Forms.Button
     $ui.Run.Text = $S.RunBtn
@@ -1230,6 +1570,13 @@ try {
         # Проверка без интерфейса: фейковая конфигурация, снимок окна, команда и env
         # поле пути пустое: тестовый путь не выводится в снимок (запуск в самотесте всё равно не делается)
         Set-FormValues @{ Game = ''; Preset = 'balanced' }
+        # в снимке раскрыты расширенные настройки и группа «Оптимизации»
+        $script:AdvOpen = $true
+        $ui.AdvPanel.Visible = $true
+        $script:OptOpen = $true
+        Update-OptInfo $true
+        Update-Layout
+        if ($ui.Form.AutoScroll) { $ui.Form.AutoScroll = $false; $ui.Form.ClientSize = [Drawing.Size]::new(900, $ui.Form.AutoScrollMinSize.Height) }
         $form.Show()
         $form.Refresh()
         [Windows.Forms.Application]::DoEvents()
@@ -1247,6 +1594,32 @@ try {
         Write-Output ('SCREENSHOT: ' + $shot)
         Write-Output ('COMMAND: ' + $plan.Line)
         foreach ($k in $plan.Env.Keys) { Write-Output ('ENV: ' + $k + '=' + $plan.Env[$k]) }
+        # Оптимизации: выбранные по умолчанию значения и результаты проверок
+        $oc = Get-OptChoices
+        Write-Output ('OPT: priority=' + $oc.Priority + ' (default = AboveNormal, как раньше)')
+        Write-Output ('OPT: affinity_physical_only=' + $oc.Affinity)
+        Write-Output ('OPT: frame_hints_log=' + $oc.Hints)
+        $mk = Get-PhysicalCoreMask
+        if ($null -eq $mk) { Write-Output 'OPT: physical_core_mask=none (SMT not found)' } else { Write-Output ('OPT: physical_core_mask=0x{0:X}' -f $mk) }
+        $pp = Get-PowerPlan
+        Write-Output ('OPT: power_plan=' + $pp.Name + ' guid=' + $pp.Guid)
+        Write-Output ('OPT: driver_cache_dirs=' + (@(Get-DriverCacheDirs) -join ';'))
+        Write-Output ('OPT: old_logs=' + (Format-Size (Get-DirSize $oldDir).Bytes) + ' package_cache=' + (Format-Size (Get-DirSize (Join-Path $here 'cache')).Bytes))
+        # проверка очистки на временной папке внутри logs (не на настоящих данных)
+        $tmp = Join-Path $logsDir 'selftest-tmp'
+        New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+        for ($n = 1; $n -le 6; $n++) {
+            $tf = Join-Path $tmp ("f$n.log")
+            [IO.File]::WriteAllText($tf, ('x' * 100))
+            (Get-Item -LiteralPath $tf).LastWriteTime = (Get-Date).AddMinutes(-$n)
+        }
+        $cr = Remove-FolderFiles $tmp 3 '*.log'
+        $left = @(Get-ChildItem -LiteralPath $tmp -File).Count
+        Remove-Item -LiteralPath $tmp -Recurse -Force
+        Write-Output ('OPT: selftest_cleanup removed=' + $cr.Removed + ' left=' + $left + ' (expected 3 and 3)')
+        $fh = Get-FrameHints ("frame time: 16.6 ms`nframe time = 33.3 ms`n58 fps`n61 fps")
+        Write-Output ('OPT: selftest_frame_hints (synthetic text) ' + $fh.Text)
+        Write-Output ('OPT: selftest_frame_hints_empty ' + (Get-FrameHints 'nothing here').Text)
         $form.Dispose()
         exit 0
     }
