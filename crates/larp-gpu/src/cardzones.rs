@@ -1083,6 +1083,8 @@ fn profile_report() {
         let sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
         let hz = crate::host::host_if_initialized().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let (Some(sums), Some(hz)) = (sums, hz) else {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("LARP_GPU_PROFILE: a queue's clock is not available, its timed groups are dropped"));
             continue;
         };
         let tag = ["", " (compute queue)"][queue];
@@ -1095,14 +1097,18 @@ fn profile_report() {
             }),
         );
     }
-    FULL.store(0, Ordering::Relaxed);
+    let dropped = FULL.swap(0, Ordering::Relaxed);
     if groups.is_empty() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::info!("LARP_GPU_PROFILE: no timed lists in this report yet"));
         return;
     }
     let (top, total, rest) = crate::gpuprofile::top(groups, crate::gpuprofile::TOP);
-    tracing::info!("{}", crate::gpuprofile::line(frames, &top, total, rest));
+    let mut text = crate::gpuprofile::line(frames, &top, total, rest);
+    if dropped > 0 {
+        text.push_str(&format!(" ({dropped} marks dropped, lists full)"));
+    }
+    tracing::info!("{}", text);
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
