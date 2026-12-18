@@ -18,7 +18,10 @@ import numpy as np
 
 ROOT = pathlib.Path(r"C:/Users/matve/Documents/samogon-work")
 sys.path.insert(0, str(ROOT / "chancelm" / "src"))
-sys.path.insert(0, str(ROOT / "wave3" / "ratiofast" / "tools" / "chancescale" / "fastratio"))
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "fastratio"))
+sys.path.insert(0, str(HERE / "small"))
+sys.path.insert(0, str(HERE / "ratio"))
 from frmodel import FR  # noqa: E402
 
 MODEL = ROOT / "models" / "ratiofast" / "m_r13_2.7.npz"
@@ -50,7 +53,7 @@ def main():
     m = FR.load(str(MODEL))
     for seed, (name, w, h, ow, oh) in enumerate(CASES, start=1):
         lr = pattern(h, w, seed)
-        rgb_ref = m.upscale_r(lr.astype(np.float64), oh, ow, in_mode=0, lut=True, fp16=True)
+        rgb_ref = m.upscale_r(lr.astype(np.float64), oh, ow, in_mode=0, lut=True, fp16=True, nbclamp=True)
         rgba = np.concatenate([lr, np.full((h, w, 1), 255, np.uint8)], axis=-1)
         (out / f"{name}.in").write_bytes(rgba.tobytes())
         (out / f"{name}.exp").write_bytes(rgb_ref.astype("<f4").tobytes())

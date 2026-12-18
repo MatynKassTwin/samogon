@@ -82,7 +82,8 @@ def main():
     print(f"{w}x{h} -> {W}x{H} (ratio {W/w:.4f}x{H/h:.4f}), in_mode {a.in_mode}")
     ok = True
     if not a.noref:
-        ref = m.upscale_r(lr, H, W, in_mode=a.in_mode, fp16=True)
+        nbc = not any(d.startswith('CS_NBCLAMP=0') for d in a.define)
+        ref = m.upscale_r(lr, H, W, in_mode=a.in_mode, fp16=True, nbclamp=nbc)
         d = np.abs(got - ref)
         print(f"vs numpy (fp16 filters): mean abs diff {d.mean():.5f} /255, max {d.max():.3f}, pixels > 0.5: {100.0*(d>0.5).mean():.3f} %")
         ok = d.mean() < 0.05; print("PASS" if ok else "FAIL")

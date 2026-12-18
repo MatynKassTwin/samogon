@@ -78,21 +78,33 @@ class FR(CS):
         self.lut = (tot / (cnt + shrink)).astype(np.float32)
 
     # ---- inference (float64; fp16 = round the filters to half like the GPU table)
-    def upscale_y_r(self, lr_y, H, W, lut=True, fp16=False):
+    def nb_clamp_r(self, lr_y, out):
+        """Ringing guard (shader CS_NBCLAMP): luma limited to min..max of the 3x3 input neighbourhood of the nearest input pixel."""
+        H, W = out.shape
+        h, w = lr_y.shape
+        p = np.pad(lr_y, 1, mode="edge")
+        st = np.stack([p[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w] for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
+        ny, _ = nearest_phase(H, h, 2)
+        nx, _ = nearest_phase(W, w, 2)
+        return np.clip(out, st.min(0)[ny][:, nx], st.max(0)[ny][:, nx])
+
+    def upscale_y_r(self, lr_y, H, W, lut=True, fp16=False, nbclamp=False):
         base = resize(lr_y, H, W, "cubic")
         f = f16(self.filters) if fp16 else self.filters
         out = np.einsum("ij,ij->i", self._patches(base), f[self.key_r(lr_y, H, W)]).reshape(H, W)
         if lut and self.lut is not None:
             out = out + self.lut[self.lut_keys_r(lr_y, H, W)]
+        if nbclamp:
+            out = self.nb_clamp_r(lr_y, out)
         return out
 
-    def upscale_r(self, lr_rgb, H, W, in_mode=0, lut=True, fp16=False):
+    def upscale_r(self, lr_rgb, H, W, in_mode=0, lut=True, fp16=False, nbclamp=False):
         x = lr_rgb.astype(np.float64)
         if in_mode == 1:
             x = srgb_enc(x / 255.0) * 255.0
         ycc = to_ycc(x)
         out = resize(ycc, H, W, "cubic")
-        out[..., 0] = self.upscale_y_r(ycc[..., 0], H, W, lut, fp16)
+        out[..., 0] = self.upscale_y_r(ycc[..., 0], H, W, lut, fp16, nbclamp)
         out = np.clip(from_ycc(out), 0, 255)
         if in_mode == 1:
             out = srgb_dec(out / 255.0) * 255.0

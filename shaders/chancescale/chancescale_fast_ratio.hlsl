@@ -59,6 +59,10 @@ VKB(6) VKF RWTexture2D<float4>      Out     : register(u2);
 #define STORE_OUT(x, y, v) Out[uint2((uint)(x), (uint)(y))] = (v)
 #endif
 
+#ifndef CS_NBCLAMP
+#define CS_NBCLAMP 1
+#endif
+
 static const float PI = 3.14159265358979323846;
 static const float K3[3] = { 0.25, 0.5, 0.25 };
 
@@ -252,6 +256,20 @@ void CSFR(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
         }
         v += Lut[key * 4 + ph];
     }
+#if CS_NBCLAMP
+    {
+        // ringing guard: the luma may not leave the min..max of the 3x3 input neighbourhood of the nearest input pixel
+        int lc2 = lty * LT_N + ltx;
+        float mn = LY[lc2], mx = mn;
+        [unroll] for (int dj = -1; dj <= 1; dj++)
+            [unroll] for (int di = -1; di <= 1; di++)
+            {
+                float t = LY[lc2 + dj * LT_N + di];
+                mn = min(mn, t); mx = max(mx, t);
+            }
+        v = clamp(v, mn, mx);
+    }
+#endif
 
     // cubic chroma from the tile with the weights of this output pixel (halo column tx + 1, row ty + 1)
     float4 wx = WXw[tx + 1], wy = WYw[ty + 1];

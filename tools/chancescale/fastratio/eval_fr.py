@@ -13,7 +13,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("chancelm"); ap.add_argument("model")
 ap.add_argument("--te", default=None); ap.add_argument("--engine", default=None)
 ap.add_argument("--nframes", type=int, default=20); ap.add_argument("--fp16", action="store_true")
-ap.add_argument("--ratios", default="1.33,1.5,1.7,1.985,2.0,2.5,3.0")
+ap.add_argument("--nbclamp", action="store_true"); ap.add_argument("--ratios", default="1.33,1.5,1.7,1.985,2.0,2.5,3.0")
 a = ap.parse_args()
 sys.path.insert(0, a.chancelm); sys.path.insert(0, str(pathlib.Path(__file__).parent)); sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "ratio"))
 from chancelm.upscale import resize  # noqa: E402
@@ -30,7 +30,7 @@ if a.te:
         for f in te:
             H, W = f.shape[:2]
             lr = area_resize(f, int(round(H / R)), int(round(W / R)))
-            c.append(psnr(m.upscale_r(lr, H, W, fp16=a.fp16), f)); l.append(psnr(resize(lr, H, W, "lanczos"), f))
+            c.append(psnr(m.upscale_r(lr, H, W, fp16=a.fp16, nbclamp=a.nbclamp), f)); l.append(psnr(resize(lr, H, W, "lanczos"), f))
         res[f"R{R}"] = (float(np.mean(c)), float(np.mean(l)))
         print(f"held-out 320x180 ratio {R}: model {np.mean(c):.3f} Lanczos {np.mean(l):.3f} gain {np.mean(c)-np.mean(l):+.3f}", flush=True)
 if a.engine:
@@ -41,7 +41,7 @@ if a.engine:
             t = np.load(f"{a.engine}/truth_{out}_{fr}.npy").astype(np.float64)
             H, W = t.shape[:2]
             lr = area_resize(t, rh, rw)
-            c.append(psnr(m.upscale_r(lr, H, W, fp16=a.fp16), t)); l.append(psnr(resize(lr, H, W, "lanczos"), t))
+            c.append(psnr(m.upscale_r(lr, H, W, fp16=a.fp16, nbclamp=a.nbclamp), t)); l.append(psnr(resize(lr, H, W, "lanczos"), t))
         res[f"{rw}x{rh}->{W}x{H}"] = (float(np.mean(c)), float(np.mean(l)))
         print(f"engine {rw}x{rh} -> {W}x{H} (ratio {W/rw:.3f}x{H/rh:.3f}): model {np.mean(c):.3f} Lanczos {np.mean(l):.3f} gain {np.mean(c)-np.mean(l):+.3f}", flush=True)
 print(json.dumps(res))
