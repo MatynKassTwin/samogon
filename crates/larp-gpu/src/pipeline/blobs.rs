@@ -49,6 +49,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+#[path = "blobs/startup.rs"]
+mod startup;
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -141,6 +143,8 @@ struct Store {
     /// Desktop menu hold only. This never supplies blob bytes: read() still
     /// validates every actual load against its tag, size and digest.
     warm_index: Mutex<Option<Arc<WarmIndex>>>,
+    /// Sequential copies for the hold only. No fallback across scopes.
+    startup: Option<startup::Pack>,
     entries: Option<PathBuf>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
@@ -225,7 +229,9 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { warm_index, entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        let startup = (desktop && std::env::var("SAMOGON_PSO_PACK").as_deref() != Ok("0"))
+            .then(startup::Pack::default);
+        Self { warm_index, startup, entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
@@ -259,6 +265,12 @@ static STORE: OnceLock<Store> = OnceLock::new();
 pub(super) fn discard_warm_index() {
     if let Some(store) = STORE.get() {
         store.discard_index();
+        if let (Some(pack), Some(dir)) = (&store.startup, &store.entries)
+            && let Some(snapshot) = pack.finish(dir)
+            && !send(Job::Startup(snapshot))
+        {
+            tracing::warn!("Samogon: no writer for startup pack");
+        }
     }
 }
 
@@ -626,6 +638,13 @@ fn read(store: &Store, name: &str) -> Found {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = &store.entries else { return Found::Absent };
+    if let Some(pack) = &store.startup
+        && super::make::holding_input()
+        && let Some(blob) = pack.find(dir, name)
+        && store.has_file(name, true)
+    {
+        return Found::Blob(blob);
+    }
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
     let bytes = std::fs::read(path_of(dir, name));
@@ -804,6 +823,11 @@ fn pipeline_in<T>(
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    if let Some(pack) = store.and_then(|s| s.startup.as_ref())
+                        && super::make::holding_input()
+                    {
+                        pack.record(name, Some(&blob));
+                    }
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -814,6 +838,9 @@ fn pipeline_in<T>(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    if let Some(pack) = store.and_then(|s| s.startup.as_ref()) {
+                        pack.record(name, None);
+                    }
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -891,6 +918,7 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 
 /// What the writer is given.
 enum Job {
+    Startup(startup::Snapshot),
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
     Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
@@ -907,6 +935,11 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
+    if let Some(pack) = &store.startup
+        && super::make::holding_input()
+    {
+        pack.record(name, Some(&blob));
+    }
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
@@ -959,6 +992,7 @@ fn send(job: Job) -> bool {
                         write(&dir, &name, &blob, replace);
                         forget(&pending, &name, &blob);
                     }
+                    Job::Startup(snapshot) => snapshot.write(),
                     Job::Created => {
                         save_created();
                         say("a save of the list");

@@ -59,6 +59,7 @@ internal static class SessionTests {
             Check(e["LARP_FRAME_RATE"]==(s.Reserve?"30":new[]{"30","40","60"}[(b+c)%3]),"fps");
             Check(e["LARP_SDR_STRIPES"]==(s.Stripes?"1":null),"stripes");
             Check(e["SAMOGON_MENU"]=="1","menu");
+            Check(e["LARP_LOG"]=="info","launcher logs frame metrics independently of the parent");
             Check(e["LARP_KEPT_MIPS_MB"]==new[]{null,"128","64"}[b%3],"mips");
             Check(e["LARP_TEXTURE_DETAIL"]==(b%3).ToString(),"texture");
             Check(e["LARP_MOTION_BLUR"]==new[]{"off","low",null}[a%3],"blur");

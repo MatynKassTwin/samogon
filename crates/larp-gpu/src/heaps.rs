@@ -60,6 +60,52 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+
+/// One choice for the lifetime of the pools. The desktop can reduce how
+/// much card memory remains in partly filled heaps. CPU heaps and the
+/// largest eligible buffer stay unchanged. Oversized textures continue
+/// through the allocator's dedicated-heap path.
+fn sizes(desktop: bool, choice: Option<&str>) -> (u64, u64) {
+    match (desktop, choice) {
+        (true, Some("compact")) => (16 << 20, 32 << 20),
+        (true, Some("balanced")) => (32 << 20, 64 << 20),
+        _ => (64 << 20, HEAP),
+    }
+}
+
+fn blocks() -> (u64, u64) {
+    static SIZES: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *SIZES.get_or_init(|| sizes(
+        cfg!(windows) && std::env::var_os("SAMOGON_MENU").is_some() && !crate::host::on_wine(),
+        std::env::var("SAMOGON_HEAPS").ok().as_deref(),
+    ))
+}
+
+pub(crate) fn texture_block() -> u64 {
+    blocks().0
+}
+
+fn capacity(kind: Kind, card: u64) -> u64 {
+    if kind == Kind::Card { card } else { HEAP }
+}
+
+#[test]
+fn desktop_blocks_preserve_buffer_limits_and_cpu_pools() {
+    for (name, tex, buf) in [("classic", 64, 128), ("balanced", 32, 64), ("compact", 16, 32)] {
+        let (textures, card) = sizes(true, Some(name));
+        assert_eq!(textures, tex << 20);
+        assert_eq!(capacity(Kind::Card, card), buf << 20);
+        assert!(card >= MOST && card.is_multiple_of(STEP));
+        assert!(textures.is_multiple_of(4 << 20));
+        for kind in [Kind::Upload, Kind::Shared, Kind::ReadBack] {
+            assert_eq!(capacity(kind, card), HEAP);
+        }
+        assert_eq!(sizes(false, Some(name)), (64 << 20, HEAP));
+    }
+    assert_eq!(sizes(true, None), sizes(true, Some("invalid")));
+    assert_eq!(sizes(true, None), (64 << 20, HEAP));
+}
+
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -87,6 +133,7 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    capacity: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -95,7 +142,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.capacity
     }
 }
 
@@ -166,8 +213,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let bytes = capacity(kind, blocks().1);
+    debug_assert!(len <= bytes);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: bytes,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,8 +243,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", bytes);
+    crate::hostmem::heap_of_pieces(kind.place(), bytes);
     crate::residency::set_heap(
         device,
         &heap,
@@ -203,10 +252,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if bytes > len {
+        free.insert(len, bytes - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), capacity: bytes, free, free_bytes: bytes - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -259,7 +308,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.capacity);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }

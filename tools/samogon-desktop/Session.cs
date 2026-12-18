@@ -194,6 +194,8 @@ internal sealed class Session {
             " -- -skipToIIS > \"%SAMOGON_PLAYLOG%\" 2>&1";
         var ps=Hidden(Path.Combine(Environment.SystemDirectory,"cmd.exe"),"/d /v:off /s /c \""+command+"\"");
         var e=ps.EnvironmentVariables;
+        // The dashboard consumes INFO lines even if a parent shell uses RUST_LOG=warn.
+        e["LARP_LOG"]="info";
         e[CloseId]=Guid.NewGuid().ToString("N");
         e["SAMOGON_AURA"]=Engine;e["SAMOGON_GAME"]=Game;e["SAMOGON_PLAYLOG"]=Log;
         e["LARP_CACHE_DIR"]=Path.Combine(Root,"cache");e["LARP_DATA_DIR"]=Path.Combine(Root,"data");
