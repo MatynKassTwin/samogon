@@ -14867,6 +14867,11 @@ fn late_frames_include_boundaries_and_are_nested() {
     assert_eq!(late_frame_counts(&[16_667, 99_999, 100_000, 249_999, 250_000, 1_000_000]), [4, 2, 1]);
 }
 
+pub(crate) fn samogon_desktop() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(windows) && !on_wine() && std::env::var_os("SAMOGON_MENU").is_some())
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -15312,13 +15317,15 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             crate::surface_rate::report();
-            if crate::gpuprofile::enabled() {
+            // Summaries once per log interval, even when the launcher has
+            // not requested the much more expensive per-pass timestamps.
+            if crate::gpuprofile::enabled() || samogon_desktop() {
                 let [direct, indirect] = totals.dropped_counts();
                 tracing::info!("Samogon dropped: frames={line_frames} no_pipeline={direct} indirect={indirect}");
                 crate::hostmem::profile();
                 crate::pipeline::profile();
+                crate::dlssfg::report_chance();
             }
-            crate::dlssfg::report_chance();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -15685,8 +15692,11 @@ mod meter_tests {
     fn start_alone(name: &str) {
         let path = module_path!();
         let path = path.split_once("::").map_or(path, |(_, rest)| rest);
-        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
+        let mut command = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+        if name == "desktop_has_pool_and_wait_counters_without_gpu_zones" {
+            command.env("SAMOGON_MENU", "1").env_remove("LARP_GPU_PROFILE").env_remove("LARP_CARD_TIMES");
+        }
+        let out = command.args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
             .env(ALONE, name)
             .output()
             .expect("the test binary started again");
@@ -15860,6 +15870,24 @@ mod meter_tests {
         }
         let tail = " indirect executions; the card about 75% busy";
         assert!(counted.ends_with(tail), "{counted}");
+    }
+
+    #[test]
+    fn desktop_has_pool_and_wait_counters_without_gpu_zones() {
+        alone("desktop_has_pool_and_wait_counters_without_gpu_zones", || {
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+                let mut meter = Meter::new();
+                second(&mut meter, window(), 20, Duration::from_secs(5));
+            });
+            assert!(!crate::gpuprofile::enabled());
+            let lines = texts(&lines.lock().unwrap());
+            let n = usize::from(cfg!(windows) && !on_wine());
+            for tag in ["Samogon memory: card_mib=", "Samogon PSO: reads=", "Samogon dropped: frames="] {
+                assert_eq!(lines.iter().filter(|l| l.starts_with(tag)).count(), n, "{lines:?}");
+            }
+            assert!(!lines.iter().any(|l| l.contains("GPU profile (LARP_GPU_PROFILE)")));
+        });
     }
 
     #[test]

@@ -1413,7 +1413,7 @@ const CHANCE_TARGETS: [u32; 5] = [0, 30, 40, 48, 60];
 fn target_choice() -> &'static AtomicU32 {
     static CHOSEN: OnceLock<AtomicU32> = OnceLock::new();
     CHOSEN.get_or_init(|| {
-        let target = if samogon_chance() {
+        let target = if crate::host::samogon_desktop() {
             std::env::var("SAMOGON_FRAME_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
         } else {
             0
@@ -1427,7 +1427,7 @@ pub fn chance_target_mode() -> usize {
 }
 
 pub fn set_chance_target_mode(index: usize) {
-    if index < CHANCE_TARGETS.len() && samogon_chance() && std::env::var("SAMOGON_MENU").as_deref() == Ok("1") {
+    if index < CHANCE_TARGETS.len() && crate::host::samogon_desktop() && std::env::var("SAMOGON_MENU").as_deref() == Ok("1") {
         target_choice().store(index as u32, Relaxed);
     }
 }
@@ -2325,7 +2325,7 @@ pub(crate) fn present(
             );
         }
     }
-    let floor = if generator == Generator::ChanceFrame && samogon_chance() {
+    let floor = if generator == Generator::ChanceFrame && crate::host::samogon_desktop() {
         CHANCE_TARGETS[chance_target_mode()]
     } else {
         0
@@ -2501,7 +2501,7 @@ pub(crate) fn present(
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        let no_repeats = generator == Generator::ChanceFrame && samogon_chance();
+                        let no_repeats = generator == Generator::ChanceFrame && crate::host::samogon_desktop();
                         match context.generate(list, &frame, no_repeats) {
                             Ok(written) => seeded = !written,
                             Err(why) => failure = Some(why),
@@ -2587,7 +2587,7 @@ pub(crate) fn present(
         p.show(host, Shown::Kept);
         return true;
     }
-    if generator == Generator::ChanceFrame && samogon_chance() {
+    if generator == Generator::ChanceFrame && crate::host::samogon_desktop() {
         note_factor(each as usize);
     }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
@@ -2627,15 +2627,12 @@ static FACTORS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn note_factor(index: usize) {
     // The launcher needs the actual choices even without GPU timestamps.
-    if samogon_chance() || crate::gpuprofile::enabled() {
+    if crate::host::samogon_desktop() || crate::gpuprofile::enabled() {
         FACTORS[index].fetch_add(1, Relaxed);
     }
 }
 
 pub(crate) fn report_chance() {
-    if !samogon_chance() && !crate::gpuprofile::enabled() {
-        return;
-    }
     let [single, double, triple, seeded] = FACTORS.each_ref().map(|n| n.swap(0, Relaxed));
     if single | double | triple | seeded != 0 {
         tracing::info!(
@@ -2644,13 +2641,6 @@ pub(crate) fn report_chance() {
             "Samogon ChanceFrame: selected multipliers on input frames"
         );
     }
-}
-
-fn samogon_chance() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(windows) && !crate::host::on_wine() && std::env::var_os("SAMOGON_MENU").is_some()
-    })
 }
 
 fn pace_from_made() -> bool {
