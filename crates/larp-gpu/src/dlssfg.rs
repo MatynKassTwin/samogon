@@ -2323,6 +2323,7 @@ pub(crate) fn present(
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
+    let mut seeded = false;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
@@ -2454,7 +2455,11 @@ pub(crate) fn present(
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        let no_repeats = generator == Generator::ChanceFrame && samogon_chance();
+                        match context.generate(list, &frame, no_repeats) {
+                            Ok(written) => seeded = !written,
+                            Err(why) => failure = Some(why),
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2529,6 +2534,12 @@ pub(crate) fn present(
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    if seeded {
+        // The current real frame is already in both histories. There
+        // was no pair to interpolate. Do not count, pace or read UAVs.
+        p.show(host, Shown::Kept);
+        return true;
+    }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
@@ -2562,6 +2573,13 @@ pub(crate) fn before_resize() {
 /// Whether the steps between shown pictures start when the card has made
 /// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
 /// title's present, as before.
+fn samogon_chance() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(windows) && !crate::host::on_wine() && std::env::var_os("SAMOGON_MENU").is_some()
+    })
+}
+
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))

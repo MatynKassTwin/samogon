@@ -67,7 +67,14 @@ fn chanceframe_records_a_pair_without_motion_history() {
     let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
     let list: ID3D12GraphicsCommandList =
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }.unwrap();
-    for (count, reset) in [(1, true), (2, false), (1, false)] {
+    for (count, reset, no_repeats, emit) in [
+        (1, false, true, false), // no history yet
+        (2, false, true, true),
+        (1, false, true, true),
+        (2, true, true, false), // a cut
+        (1, false, true, true),
+        (2, true, false, true), // original fill path
+    ] {
         let frame = Frame {
             depth: &depth,
             vectors: &vectors,
@@ -81,7 +88,7 @@ fn chanceframe_records_a_pair_without_motion_history() {
             depth_inverted: false,
             reset,
         };
-        ctx.generate(&list, &frame).unwrap();
+        assert_eq!(ctx.generate(&list, &frame, no_repeats).unwrap(), emit);
         let history = ctx.history.lock().unwrap();
         assert!(history.valid && history.depth.is_some() && history.vectors.is_none());
     }
@@ -493,8 +500,15 @@ impl Context {
     }
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
-    /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    /// at even steps. False means no outputs were written and the caller
+    /// should show only the original. With no_repeats, a ChanceFrame reset
+    /// still seeds history for the next pair without filling redundant UAVs.
+    pub(crate) fn generate(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        f: &Frame,
+        no_repeats: bool,
+    ) -> Result<bool, String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device, self.scratch.is_none())?;
@@ -509,7 +523,7 @@ impl Context {
             return Err("too many frame generation outputs".into());
         }
         if count == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
@@ -567,7 +581,8 @@ impl Context {
             pad: 0,
         };
 
-        let table_count = tables_needed(self.scratch.is_none(), count);
+        let seed = show_b && no_repeats && self.scratch.is_none();
+        let table_count = if seed { 0 } else { tables_needed(self.scratch.is_none(), count) };
         let first = shared.next.fetch_add(table_count as u32, Relaxed);
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -685,7 +700,7 @@ impl Context {
                     }
                     dispatch(RESOLVE, table, &c, f.size);
                 }
-            } else {
+            } else if !seed {
                 // The fast path has a single PSO. Its shader
                 // writes B on reset and samples the pair once per dispatch.
                 let mut c = base;
@@ -713,7 +728,7 @@ impl Context {
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
-        Ok(())
+        Ok(!seed)
     }
 }
 
