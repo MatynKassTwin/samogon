@@ -125,6 +125,53 @@ internal static class SessionTests {
         File.WriteAllText(s.WarmLog,end.Replace("222","0")+"0");
         Check(s.PreloadStatus(0,false).Contains("Нет эффектов"),"no work");
     }
+    static void HistoryChecks(Session s){
+        const string shot="host: 23.8 fps, 42.0 ms/frame (copies), 4000 draws/frame (0 being made), the card about 98% busy\n";
+        const string menu="host: 30.0 fps, 33.3 ms/frame (copies), 14 draws/frame (0 being made)\n";
+        const string present="host: ChanceFrame: 47.6 Present calls/s, 23.8 title frames/s (all results)\n";
+        const string mem="Samogon memory: card_mib=3840 stream_mib=506 textures_mib=714 geometry_mib=440 copies_mib=652 bind_mib=75 ray_mib=0 alias_mib=466 framegen_mib=58 fed_mib=174 free_card=743 free_stream=357 kept_mips=57 copies_pc_mib=11\n";
+        const string windows="host:   card memory, the system's count: the card's own in use 4684 MB of a budget of 5006 MB\n";
+        const string wait="Samogon PSO: reads=2 wait_ms=24.17 local=18\n";
+        var p=new LiveProgress();
+        var h=p.History;
+        p.Feed(menu+mem+wait,1);
+        Check(h.Count==0,"menu doesn't create history");
+        p.Feed(shot+windows+present+mem.Substring(0,27),2);
+        var a=h.Latest;
+        Check(h.Count==1 && a.Pools==null && a.Rate==23.8 && a.Busy==98 && a.Used==4684 && a.Budget==5006,"confirmed native sample");
+        p.Feed(mem.Substring(27)+wait,3);
+        Check(a.Pools.SequenceEqual(new[]{506,714,440,652,743,785}) && a.Engine==a.Pools.Sum(),"no overlap in engine memory");
+        Check(a.Kept==57 && a.Generation==58 && a.Blocked<0,"subsets and first counter");
+        p.Feed(shot+wait.Replace("24.17","32.57"),7);
+        Check(Math.Abs(h.Latest.Blocked-8.4)<.001 && h.Latest.Budget<0 && h.Latest.Pools==null,"no carryover and process delta");
+        p.Feed(menu+mem+wait+shot+wait.Replace("24.17","44.0"),12);
+        Check(h.Count==3 && h.Latest.Gap && h.Latest.Blocked<0,"no bridge across menu");
+        p.Feed(mem.Replace("3840","480"),12);
+        Check(h.Latest.Pools==null,"bad total");
+        p.Feed(mem,18);
+        Check(h.Latest.Pools==null,"stale pools");
+        p.Feed(shot+mem.Replace("=57 ","=7000 ").Replace("=58 ","=9900 ")+wait,22);
+        Check(h.Latest.Kept<0 && h.Latest.Generation<0 && h.Latest.Blocked<0,"counter reset and invalid subset");
+        p.Feed(shot+shot+wait.Replace("24.17","62.00"),28);
+        Check(h.Latest.Blocked<0,"missing wait sample");
+        p.Feed("render phases are built\n"+shot.Replace("4000","980")+windows+present+mem,30);
+        Check(h.Latest.Used==4684 && h.Latest.Engine==3840 && h.Count==7,"light scene catches up");
+        for(int i=1;i<=53;i++)p.Feed(shot.Replace("23.8",i.ToString()),30+i);
+        Check(h.Count==SessionHistory.Limit && h[0].Rate==6 && h.Latest.Rate==53,"bounded graph");
+        string path=Path.Combine(s.Root,"stats.log");
+        File.WriteAllText(path,menu+shot+mem+wait+shot.Replace("23.8","23.9")+mem+"title: ending (suspended)\n"+shot,Encoding.UTF8);
+        var past=SessionHistory.Recent(path);
+        Check(past.Count==2 && past.Latest.Rate==23.9 && past.Latest.Engine==3840,"reading after exit");
+        p=new LiveProgress();p.Read(path,1);
+        File.WriteAllText(path,shot);
+        p.Read(path,2);
+        Check(p.History.Count==1 && p.History.Latest.Pools==null,"history reset on log rotation");
+        File.WriteAllText(path,new string('X',(4<<20)+270)+"\n"+shot+mem);
+        past=SessionHistory.Recent(path);
+        Check(past.Count==1 && past.Latest.Engine==3840,"skip incomplete line of a long tail");
+        File.Delete(path);
+        Console.WriteLine("PASS bounded FPS and VRAM history, counter deltas, rollover and replay");
+    }
     static void CardProfile(Session s){
         var test=new Session(s.Root);
         test.Game=s.Game;
@@ -496,7 +543,7 @@ internal static class SessionTests {
             Directory.CreateDirectory(Path.Combine(test,@"bin\shader-replace-softrt"));
             Environment.SetEnvironmentVariable("LARP_UNEXPECTED_TEST_KEY","sample");
             Environment.SetEnvironmentVariable("SAMOGON_UNEXPECTED_TEST_KEY","sample");
-            CheckOutput(s); Matrix(s); Preload(s); CardProfile(s); Files(s); TuningOptions(s); LiveChecks(); LiveProgressSceneTests.Run();
+            CheckOutput(s); Matrix(s); Preload(s); CardProfile(s); Files(s); TuningOptions(s); LiveChecks(); LiveProgressSceneTests.Run(); HistoryChecks(s);
             Console.WriteLine("PASS "+checks+" checks"); return 0;
         }catch(Exception ex){Console.Error.WriteLine(ex.GetType().Name+" "+ex.Message);return 1;}
     }

@@ -6,7 +6,7 @@ $OutDir=[IO.Path]::GetFullPath($OutDir)
 [void][IO.Directory]::CreateDirectory($OutDir)
 $flags=@('/nologo','/platform:x64','/codepage:65001','/optimize+','/reference:System.dll','/reference:System.Core.dll','/reference:System.Xml.dll')
 if($Tests){
-    & "$fx\csc.exe" @flags /target:exe /main:Samogon.SessionTests "/out:$OutDir\SessionTests.exe" "$PSScriptRoot\Tuning.cs" "$PSScriptRoot\Session.cs" "$PSScriptRoot\LiveProgress.cs" "$PSScriptRoot\SessionTests.cs" "$PSScriptRoot\LiveProgressSceneTests.cs"
+    & "$fx\csc.exe" @flags /target:exe /main:Samogon.SessionTests "/out:$OutDir\SessionTests.exe" "$PSScriptRoot\Tuning.cs" "$PSScriptRoot\Session.cs" "$PSScriptRoot\LiveProgress.cs" "$PSScriptRoot\SessionHistory.cs" "$PSScriptRoot\SessionTests.cs" "$PSScriptRoot\LiveProgressSceneTests.cs"
     if($LASTEXITCODE){throw 'SessionTests build failed'}
     & "$OutDir\SessionTests.exe" "$OutDir\testdata"
     if($LASTEXITCODE){throw 'SessionTests failed'}
@@ -22,6 +22,6 @@ if($PackageRoot){
     [IO.File]::WriteAllText("$OutDir\local-path.txt",[IO.Path]::GetFullPath($PackageRoot))
     $flags+="/resource:$OutDir\local-path.txt,Package"
 }
-& "$fx\csc.exe" @flags "$PSScriptRoot\Tuning.cs" "$PSScriptRoot\Session.cs" "$PSScriptRoot\LiveProgress.cs" "$PSScriptRoot\Harbor.cs" "$PSScriptRoot\App.cs"
+& "$fx\csc.exe" @flags "$PSScriptRoot\Tuning.cs" "$PSScriptRoot\Session.cs" "$PSScriptRoot\LiveProgress.cs" "$PSScriptRoot\SessionHistory.cs" "$PSScriptRoot\Harbor.cs" "$PSScriptRoot\Statistics.cs" "$PSScriptRoot\App.cs"
 if($LASTEXITCODE){throw 'Samogon build failed'}
 Write-Output "$OutDir\Samogon.exe"

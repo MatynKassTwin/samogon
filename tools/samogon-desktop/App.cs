@@ -20,13 +20,13 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyVersion("0.6.0.0")]
 
 namespace Samogon {
-internal sealed class App {
+internal sealed partial class App {
     Window w;
     Session s;
     bool updating, preview, running, preloading, warmCancel, repairing;
-    readonly Button[] nav=new Button[5], profiles=new Button[Session.Presets.Length], tabs=new Button[3];
+    readonly Button[] nav=new Button[6], profiles=new Button[Session.Presets.Length], tabs=new Button[3];
     readonly ComboBox[] fields=new ComboBox[8];
-    readonly string[] pages={"Home","Graphics","Advanced","Data","Guide"}, labels={"Запуск","Графика","Параметры","Данные","Справка"};
+    readonly string[] pages={"Home","Graphics","Advanced","Data","Guide","Statistics"}, labels={"Запуск","Графика","Параметры","Данные","Справка","Статистика"};
     int category;
     Process proc;
     string closeId;
@@ -94,6 +94,7 @@ internal sealed class App {
         Find<Border>("Hero").Height=running?(small?116:148):(small?125:190);
         T("HeroSize").FontSize=small?31:37;
         foreach(var p in profiles)if(p!=null)p.Height=small?73:90;
+        foreach(var b in nav)if(b!=null)b.Height=small?38:46;
         Find<FrameworkElement>("ProfileHeading").Margin=small?new Thickness(0,9,0,8):new Thickness(0,19,0,12);
         var game=Find<Border>("GameBox");
         game.Padding=new Thickness(17,small?8:14,17,small?8:14);
@@ -201,15 +202,18 @@ internal sealed class App {
         var bg=new ImageBrush(art){Stretch=Stretch.UniformToFill,AlignmentX=AlignmentX.Right};
         bg.Freeze();Find<Border>("Hero").Background=bg;
         Find<ContentControl>("Guide").Content=XamlReader.Parse(Read("Help"));
-        string[] glyphs={"\uE768","\uE7F4","\uE713","\uE8B7","\uE897"};
+        string[] glyphs={"\uE768","\uE7F4","\uE713","\uE8B7","\uE897","\uE9D9"};
         for(int i=0;i<pages.Length;i++) {
             int idx=i;
             var row=new StackPanel {Orientation=Orientation.Horizontal};
             row.Children.Add(new TextBlock{Text=glyphs[i],FontFamily=new FontFamily("Segoe MDL2 Assets"),FontSize=17,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,13,0)});
             row.Children.Add(new TextBlock {Text=labels[i],FontSize=15,FontWeight=FontWeights.SemiBold});
             nav[i]=new Button {Style=(Style)w.FindResource("NavButton"),Content=row,Height=46,Margin=new Thickness(0,0,0,5)};
-            nav[i].Click+=delegate{Show(idx);};Find<StackPanel>("Menu").Children.Add(nav[i]);
+            nav[i].Click+=delegate{Show(idx);};
+            var menu=Find<StackPanel>("Menu").Children;
+            if(i==StatsIndex)menu.Insert(3,nav[i]);else menu.Add(nav[i]);
         }
+        SetupStatistics();
         string[] desc={"720p   ·   2×","864p   ·   3×","624p   ·   2×","544p   ·   2×"};
         string[] tip={"Масштаб 2/3 и снижение детализации текстур на один уровень.","Масштаб 80% и две промежуточные картинки. Больше нагрузка на GPU.","Масштаб 58%, меньше памяти под текстуры, резерв для системы.",
             "544p → эффекты 720p → экран 1080p. Снижает детализацию поверхностей, включает ChanceFrame 2× и быстрый кэш на системном диске. Прежние настройки можно вернуть в разделе «Графика»."};
@@ -316,6 +320,7 @@ internal sealed class App {
         T("PageTitle").Text=labels[index];
         Find<ScrollViewer>("Scroll").ScrollToHome();
         if(index==3)FillData();
+        if(index==StatsIndex)OpenStatistics();
         if(index==0 && running)ShowLive();
     }
     void RefreshSaves() {
@@ -486,6 +491,7 @@ internal sealed class App {
         if(!warm)s.Save();
         var plan=warm?s.PreloadPlan():s.Plan();
         proc=Process.Start(plan);
+        if(!warm)NewLog();
         preloading=warm;repairing=warm&&repair;warmCancel=false;stop=null;stopMissed=false;
         closeId=plan.EnvironmentVariables[Session.CloseId];
         live=new LiveProgress();elapsed.Restart();running=true;
@@ -550,7 +556,8 @@ internal sealed class App {
             T("FooterTitle").Text=title;
             T("FooterText").Text=stop.Delivered?"Запрос отправлен. Ждём завершения.":"Ждём готовности движка. Запрос отправится автоматически.";
         }
-        if(!home)return;
+        if(!home){PaintHistory();return;}
+        B("OpenStats").Visibility=!preloading&&live.History.Count>0&&stop==null?Visibility.Visible:Visibility.Collapsed;
         T("LiveTime").Text=time.ToString(time.TotalHours>=1?@"h\:mm\:ss":@"mm\:ss");
         T("LiveTitle").Text=title;
         LiveHero(time.TotalSeconds);
@@ -585,7 +592,9 @@ internal sealed class App {
             bool blockRepair=repairing||stop!=null||stopMissed;
             timer.Stop();int exit=proc.ExitCode;proc.Dispose();proc=null;closeId=null;stop=null;stopMissed=false;
             bool warm=preloading;
+            if(!warm)KeepGraph();
             running=preloading=false;elapsed.Stop();live=null;Refresh(false);
+            if(Find<StackPanel>("Statistics").Visibility==Visibility.Visible)OpenStatistics();
             if(w.WindowState==WindowState.Minimized)w.WindowState=WindowState.Normal;
             if(warm){
                 bool retry;
@@ -731,7 +740,26 @@ internal sealed class App {
             if(!keys || !running || stop!=null)throw new Exception("Preview must not signal a live command");
             Snapshot(dest,"Open-"+j);KeySheet(false);
             if(!B("Run").IsEnabled||T("PlayLabel").Text!="Закрыть игру")throw new Exception("Close button unavailable");
-            running=false;live=null;Refresh(false);
+            for(int i=1;i<=38;i++){
+                string fps=(23.5+Math.Sin(i*0.42)*2.1+Math.Cos(i*1.72)*1.3+(i>30?2.5:0)).ToString("F1",System.Globalization.CultureInfo.InvariantCulture);
+                live.Feed("host: times between presents over 114 frames: shortest 27.1 ms, longest 81.7; ge100ms=0\n"+
+                    "host: "+fps+" fps, 42.0 ms/frame (copies), 3000 draws/frame (0 being made), the card about 98% busy\n"+
+                    "host:   card memory, the system's count: the card's own in use 4688 MB of a budget of 5006 MB\n"+
+                    "Samogon memory: card_mib=3840 stream_mib=506 textures_mib=714 geometry_mib=440 copies_mib=652 bind_mib=75 ray_mib=0 alias_mib=466 framegen_mib=58 fed_mib=174 free_card=743 free_stream=357 kept_mips=57 copies_pc_mib=11\n"+
+                    "Samogon PSO: reads=4 wait_ms="+(i*2)+".30 local=8\n",0);
+            }
+            ShowLive();
+            if(!B("OpenStats").IsVisible)throw new Exception("Live statistics button");
+            B("OpenStats").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Snapshot(dest,"StatsLive"+j);
+            if(T("ActualWait").Text!="2 мс"||!T("EngineAmount").Text.Contains("840")||!T("AboveTarget").Text.Contains("39")||
+                Find<Canvas>("FpsTrace").Children.Count<40||amounts[5].Text!="785 МиБ")throw new Exception("Statistics and resource bar");
+            Find<ScrollViewer>("Scroll").ScrollToBottom();
+            Snapshot(dest,"StatsPools"+j);
+            savedStats=live.History;running=false;live=null;Refresh(false);
+            Show(StatsIndex);Snapshot(dest,"StatsLast"+j);
+            if(T("SampleState").Text!="Последний сеанс")throw new Exception("History after closing");
+            NewLog();Show(0);
         }
         for(int i=0;i<3;i++) {
             profiles[i].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));

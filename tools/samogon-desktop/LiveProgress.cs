@@ -18,6 +18,7 @@ internal sealed class LiveProgress {
     int scanned=-1, sourceEntries;
     bool scanDone;
     internal bool Scanning {get {return !scanDone && scanned>=0 && Blocks<0 && (Phase==Stage.Starting || Phase==Stage.Warmup);}}
+    internal SessionHistory History=new SessionHistory();
     internal string Generator="";
     string render="", method="", factors="", detail="";
     // A selected multiplier belongs to one source-frame interval. Present
@@ -107,7 +108,7 @@ internal sealed class LiveProgress {
             long end=f.Length;
             if(end<offset) {
                 offset=0; tail=""; Phase=Stage.Starting;
-                ClearMetrics(); DropTiming(); measured=0;
+                ClearMetrics(); DropTiming(); measured=0; History=new SessionHistory();
                 Blocks=-1;TotalBlocks=LocalMiB=0;
                 writing=-1;writesTotal=writeErrors=0;
                 scanned=-1;sourceEntries=0;scanDone=false;
@@ -219,7 +220,12 @@ internal sealed class LiveProgress {
             m=Card.Match(line);
             if(m.Success && int.TryParse(m.Groups[1].Value,out n) && int.TryParse(m.Groups[2].Value,out k) && k>0){
                 LocalUsed=n;Budget=k;
+                History.Card(n,k);
             }
+        }else if(line.Contains("Samogon memory: ")) {
+            if(IsLive(now) && now-measured<=3)History.Pools(line);
+        }else if(line.Contains("Samogon PSO: ")) {
+            if(IsLive(now) && now-measured<=3)History.Wait(line);
         }else if(line.Contains(" fps, ")) {
             m=Rate.Match(line);
             double fps;
@@ -227,7 +233,7 @@ internal sealed class LiveProgress {
                 if(line.Contains("host: "))DropTiming();
                 return;
             }
-            ClearMetrics();
+            ClearMetrics(); History.Next();
             if(pendingLongest>=0 && now-pendingTime<=3){
                 Longest=pendingLongest;Slow=pendingSlow;
             }
@@ -246,7 +252,7 @@ internal sealed class LiveProgress {
             bool lighter=phasesBuilt && k>500 && fps>0;
             measured=now;
             if(k>=2000 || (lighter && upscaled)) {
-                Phase=Stage.Playing; Fps=fps;
+                Phase=Stage.Playing; Fps=fps; History.Add(this);
             }else {
                 if(lighter)candidate=fps;
                 if(Phase==Stage.Playing)Phase=Stage.Idle;
@@ -259,7 +265,7 @@ internal sealed class LiveProgress {
             if(now-measured>3 || !Number(m.Groups[2].Value,out calls) ||
                !Number(m.Groups[3].Value,out source))return;
             if(candidate>0 && Math.Abs(source-candidate)<=0.05 && calls>source+0.1) {
-                Phase=Stage.Playing; Fps=candidate; candidate=0;
+                Phase=Stage.Playing; Fps=candidate; candidate=0; History.Add(this);
             }
             if(Phase!=Stage.Playing || Math.Abs(source-Fps)>0.05)return;
             Generator=m.Groups[1].Value; Calls=calls; Paired=true;

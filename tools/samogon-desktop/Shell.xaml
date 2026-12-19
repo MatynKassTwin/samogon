@@ -61,7 +61,8 @@
        <StackPanel>
         <DockPanel>
          <TextBlock Name="LiveTime" DockPanel.Dock="Right" FontSize="16" FontWeight="SemiBold" Foreground="#CBD2DC" VerticalAlignment="Center"/>
-         <TextBlock Name="LiveTitle" FontSize="19" FontWeight="SemiBold"/>
+         <Button Name="OpenStats" Content="График и память    →" DockPanel.Dock="Right" Margin="9,0,14,0" Padding="9,4" Style="{StaticResource SoftButton}" FontSize="12" Visibility="Collapsed"/>
+         <TextBlock Name="LiveTitle" FontSize="19" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </DockPanel>
         <Grid Name="LiveTrack" Margin="0,13,0,0" Height="5" Visibility="Collapsed">
          <Border Background="#343844" CornerRadius="2.5"/>
@@ -149,7 +150,7 @@
        <StackPanel>
         <TextBlock Text="Нагрузка и диагностика" FontWeight="SemiBold" FontSize="18"/>
         <UniformGrid Name="PerfOptions" Columns="2" Margin="-7,5,-7,0"/>
-        <UniformGrid Columns="2" Margin="0,18,0,2"><CheckBox Name="Reserve2" Content="Резерв для системы"/><CheckBox Name="GpuProfile" Content="Подробный журнал GPU" Margin="7,0,0,0"/></UniformGrid>
+        <UniformGrid Columns="2" Margin="0,18,0,2"><CheckBox Name="Reserve2" Content="Резерв для системы"/><CheckBox Name="GpuProfile" Content="Подробный журнал GPU" ToolTip="Включает замеры отдельных проходов. Может снизить FPS. Для вкладки «Статистика» этот режим не нужен." Margin="7,0,0,0"/></UniformGrid>
         <CheckBox Name="Stripes" Content="Смягчить фиолетовые полосы в SDR" Margin="0,13,0,0" ToolTip="Экспериментальный фильтр для высокой контрастности. Может приглушить мелкие фиолетовые детали. Отключите, если полос нет."/>
         <TextBlock Text="Лимит задаёт базовый FPS до генерации. Изменить его на время игры можно по F10 в строке «Лимит Samogon». Резерв регулирует частоту автоматически." TextWrapping="Wrap" Margin="0,14,0,0" Foreground="#AAB3C1" FontSize="13"/>
        </StackPanel>
@@ -183,6 +184,70 @@
        <Button Name="ResetGroup" DockPanel.Dock="Right" Content="Сбросить раздел" Style="{StaticResource SoftButton}"/>
        <TextBlock Text="Наведите курсор на настройку, чтобы увидеть подсказку." Foreground="#AAB3C1" VerticalAlignment="Center" FontSize="13" TextWrapping="Wrap" Margin="0,0,10,0"/>
       </DockPanel>
+     </StackPanel>
+     <StackPanel Name="Statistics" Visibility="Collapsed">
+      <Border Name="EmptyStats" Background="#191D25" CornerRadius="14" Padding="26,25">
+       <StackPanel>
+        <Path Data="M0,26 L11,26 17,8 24,36 30,21 39,21 46,4 52,26 65,26" Stroke="#FF9068" StrokeThickness="2.5" StrokeLineJoin="Round" HorizontalAlignment="Left"/>
+        <TextBlock Name="EmptyTitle" Text="Статистика игры" FontSize="20" FontWeight="SemiBold" Margin="0,18,0,9"/>
+        <TextBlock Name="EmptyNote" Foreground="#C4CDDB" TextWrapping="Wrap" LineHeight="22"/>
+        <Button Name="StatsHome" HorizontalAlignment="Left" Content="К запуску    →" Style="{StaticResource SoftButton}" Margin="0,19,0,0"/>
+       </StackPanel>
+      </Border>
+      <StackPanel Name="HaveStats" Visibility="Collapsed">
+       <Border CornerRadius="13" Background="#191D25" Padding="20,16">
+        <StackPanel>
+         <DockPanel>
+          <TextBlock Name="SampleState" DockPanel.Dock="Right" FontSize="13" Foreground="#ABB6C7" VerticalAlignment="Center"/>
+          <TextBlock Text="Последний замер" FontSize="17" FontWeight="SemiBold"/>
+         </DockPanel>
+         <UniformGrid Columns="4" Margin="0,14,0,0">
+          <StackPanel ToolTip="Кадры, которые рассчитывает сама игра. Генератор не учитывается.">
+           <TextBlock Foreground="#AFBAC9" FontSize="12.5">Базовый FPS</TextBlock>
+           <TextBlock Name="ActualRate" FontSize="23" Foreground="#FFA078" FontWeight="SemiBold" Margin="0,1,0,0"/>
+          </StackPanel>
+          <StackPanel ToolTip="Доля времени, когда видеокарта была занята.">
+           <TextBlock Foreground="#AFBAC9" FontSize="12.5">Загрузка GPU</TextBlock>
+           <TextBlock Name="ActualBusy" FontSize="23" FontWeight="SemiBold" Margin="0,1,0,0"/>
+          </StackPanel>
+          <StackPanel ToolTip="Самый длинный интервал между двумя кадрами игры за этот замер.">
+           <TextBlock Foreground="#AFBAC9" FontSize="12.5">Худший кадр</TextBlock>
+           <TextBlock Name="ActualWorst" FontSize="23" FontWeight="SemiBold" Margin="0,1,0,0"/>
+          </StackPanel>
+          <StackPanel ToolTip="Сумма ожиданий готовности объектов рендеринга на всех потоках за замер. Потоки могут ждать одновременно.">
+           <TextBlock Foreground="#AFBAC9" FontSize="12.5">Ожидание PSO</TextBlock>
+           <TextBlock Name="ActualWait" FontSize="23" FontWeight="SemiBold" Margin="0,1,0,0"/>
+          </StackPanel>
+         </UniformGrid>
+         <Canvas Name="FpsTrace" Height="106" Margin="0,13,0,8" ClipToBounds="True" Background="Transparent"
+           ToolTip="Средняя частота кадров самой игры в каждом интервале. Пунктир отмечает 24 FPS. В меню график прерывается."/>
+         <DockPanel>
+          <TextBlock Name="AboveTarget" Foreground="#7FE3BE" FontSize="12.5" DockPanel.Dock="Right"/>
+          <TextBlock Name="HistoryCaption" Foreground="#B6C2D3" FontSize="12.5" TextWrapping="Wrap"/>
+         </DockPanel>
+        </StackPanel>
+       </Border>
+       <Border Background="#191D25" CornerRadius="13" Padding="20,16" Margin="0,14,0,0">
+        <StackPanel>
+         <DockPanel>
+          <TextBlock Name="WindowsAmount" FontSize="16" FontWeight="SemiBold" DockPanel.Dock="Right"/>
+          <TextBlock Text="Видеопамять" FontSize="17" FontWeight="SemiBold"/>
+         </DockPanel>
+         <TextBlock Name="WindowsCaption" TextWrapping="Wrap" Foreground="#B6C2D3" FontSize="12.5" Margin="0,5,0,0"/>
+         <StackPanel Name="PoolBlock">
+          <DockPanel Margin="0,14,0,7">
+           <TextBlock Name="EngineAmount" DockPanel.Dock="Right" FontSize="14" FontWeight="SemiBold"/>
+           <TextBlock Text="Распределение в AURA" FontSize="14" FontWeight="SemiBold"/>
+          </DockPanel>
+          <Grid Name="PoolBar" Height="12" Background="#292F39" ClipToBounds="True"/>
+          <UniformGrid Name="PoolKeys" Columns="2" Margin="0,9,-18,0"/>
+          <TextBlock Name="PoolNote" TextWrapping="Wrap" Foreground="#BAC4D4" FontSize="12.5" Margin="0,12,0,0" LineHeight="19"/>
+         </StackPanel>
+         <TextBlock Name="PoolMissing" TextWrapping="Wrap" Foreground="#ADB7C8" FontSize="13" Margin="0,10,0,0">В этом замере нет разбивки по типам ресурсов.</TextBlock>
+        </StackPanel>
+       </Border>
+       <TextBlock TextWrapping="Wrap" Foreground="#9EABBE" FontSize="12.5" LineHeight="19" Margin="1,11,0,0">Бюджет подгрузки регулирует загрузку ресурсов. Геометрия, освещение и буферы вывода тоже занимают VRAM. Кэш шейдеров на диске сюда не входит.</TextBlock>
+      </StackPanel>
      </StackPanel>
      <StackPanel Name="Data" Visibility="Collapsed">
       <Border CornerRadius="12" Padding="20,17" Background="#191C23">
