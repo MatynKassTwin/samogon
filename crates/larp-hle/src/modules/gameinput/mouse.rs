@@ -758,6 +758,9 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
 
 struct LiveStore {
     path: PathBuf,
+    // Snapshot before load_profile fills in any defaults. The desktop
+    // and classic editors share this store and this single write path.
+    saved_text: Option<String>,
     raw_text: String,
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
@@ -1023,19 +1026,41 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
         out_lines.push(format!("{key} = {value}"));
     }
     let mut joined = out_lines.join(eol);
+    if text.starts_with('\u{FEFF}') {
+        joined.insert(0, '\u{FEFF}');
+    }
     joined.push_str(eol);
     joined
 }
 
-fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+/// Leave unreadable or independently changed profiles alone. The edit
+/// remains live on failure and the caller reports that it was not saved.
+fn save_controls(path: &Path, expected: Option<&str>, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let previous = match std::fs::read(path) {
+        Ok(bytes) => Some(decode_controls(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if previous.as_deref() != expected {
+        return Err(std::io::Error::other("controls.ini changed since it was loaded"));
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("ini.new");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    static UNIQUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = UNIQUE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("ini.{}.{id}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let result = file.write_all(text.as_bytes());
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 fn sync_atomics(s: &LiveStore) {
@@ -1050,18 +1075,23 @@ fn sync_atomics(s: &LiveStore) {
     STORE_INIT.store(true, Ordering::Release);
 }
 
+fn launch_value<T>(ini: Option<T>, requested: Option<T>, launcher: bool) -> Option<T> {
+    if launcher { requested.or(ini) } else { ini.or(requested) }
+}
+
 fn store() -> &'static Mutex<LiveStore> {
     static STORE: OnceLock<Mutex<LiveStore>> = OnceLock::new();
     STORE.get_or_init(|| {
-        let mut sens = std::env::var("LARP_MOUSE_SENS")
+        let launcher = std::env::var("SAMOGON_MENU").as_deref() == Ok("1");
+        let requested_sens = std::env::var("LARP_MOUSE_SENS")
             .or_else(|_| std::env::var("DARNER_MOUSE_SENS"))
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.05)
-            .unwrap_or(1.0);
-        let mut invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
+            .filter(|v| v.is_finite() && *v > 0.05);
+        let requested_invert = std::env::var("LARP_MOUSE_INVERT_Y")
             .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
-            .is_ok_and(|v| v.trim() == "1");
+            .ok()
+            .map(|v| v.trim() == "1");
         let mut wheel_inv = std::env::var("LARP_WHEEL_SCROLL_INVERT")
             .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
             .is_ok_and(|v| v.trim() == "1");
@@ -1113,18 +1143,18 @@ fn store() -> &'static Mutex<LiveStore> {
             );
         }
 
-        if let Some(v) = custom
+        let saved_text = loaded_path.as_ref().map(|_| raw_text.clone());
+        let file_sens = custom
             .get("sensitivity")
             .or_else(|| custom.get("mouse_sensitivity"))
             .and_then(|s| s.parse::<f32>().ok())
-        {
-            if v.is_finite() && v >= 0.01 {
-                sens = v;
-            }
-        }
-        if let Some(v) = custom.get("invert_y") {
-            invert_y = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
-        }
+            .filter(|v| v.is_finite() && *v >= 0.01);
+        let sens = launch_value(file_sens, requested_sens, launcher).unwrap_or(1.0);
+        let invert_y = launch_value(
+            custom.get("invert_y").map(|v| on_off(v)),
+            requested_invert,
+            launcher,
+        ).unwrap_or(false);
         if let Some(v) = custom.get("wheel_invert") {
             wheel_inv = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         }
@@ -1161,11 +1191,11 @@ fn store() -> &'static Mutex<LiveStore> {
             .get("lmb_melee")
             .map(|v| on_off(v))
             .unwrap_or_else(|| std::env::var("LARP_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
-        let ads_sens = custom
+        let file_ads = custom
             .get("ads_sensitivity")
             .and_then(|v| v.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .or_else(|| env_f32("LARP_ADS_SENS"))
+            .filter(|v| v.is_finite());
+        let ads_sens = launch_value(file_ads, env_f32("LARP_ADS_SENS"), launcher)
             .unwrap_or(1.0)
             .clamp(0.1, 2.0);
         let walk_scale = custom
@@ -1225,6 +1255,7 @@ fn store() -> &'static Mutex<LiveStore> {
 
         let live = LiveStore {
             path: loaded_path.unwrap_or_else(default_controls_save_path),
+            saved_text,
             raw_text,
             entries: custom,
             bindings,
@@ -1267,16 +1298,20 @@ fn load_config() -> Arc<Bindings> {
 }
 
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
-    let (path, text) = {
+    // Serialize writes from the two menu styles and hotkeys. Never hold
+    // the input mutex over I/O: game threads can use the updated bindings.
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let (path, previous, text) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
         guard.bindings = Arc::new(build_bindings(&guard.entries));
         sync_atomics(&guard);
-        (guard.path.clone(), guard.raw_text.clone())
+        (guard.path.clone(), guard.saved_text.clone(), guard.raw_text.clone())
     };
-    save_atomic(&path, &text)
-        .map(|()| path)
-        .map_err(|e| e.to_string())
+    save_controls(&path, previous.as_deref(), &text).map_err(|e| e.to_string())?;
+    store().lock().unwrap_or_else(|e| e.into_inner()).saved_text = Some(text);
+    Ok(path)
 }
 
 pub(crate) fn controls_path() -> PathBuf {
@@ -3141,8 +3176,7 @@ fn on_off(v: &str) -> bool {
 }
 
 fn flight_mouse_setting(ini: Option<&str>, env: Option<&str>, launcher: bool) -> bool {
-    let v = if launcher { env.or(ini) } else { ini.or(env) };
-    v.is_some_and(|s| on_off(s.trim()))
+    launch_value(ini, env, launcher).is_some_and(|s| on_off(s.trim()))
 }
 
 #[test]
@@ -3524,6 +3558,132 @@ mod tests {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn live_preferences_only_override_a_file_when_chosen_in_the_launcher() {
+        assert_eq!(launch_value(Some(1.25), Some(0.75), true), Some(0.75));
+        assert_eq!(launch_value(Some(1.25), Some(0.75), false), Some(1.25));
+        assert_eq!(launch_value(Some(true), Some(false), true), Some(false));
+        assert_eq!(launch_value(Some(true), None, true), Some(true));
+        assert_eq!(launch_value(None, Some(false), false), Some(false));
+        assert!(launch_value::<bool>(None, None, true).is_none());
+    }
+
+    #[test]
+    fn writing_a_control_preserves_other_keys_and_detects_external_edits() {
+        let dir = std::env::temp_dir().join(format!("samogon-mouse-writer-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        let before = "\u{FEFF}mouse_sensitivity = 2\r\njump = E\r\n";
+        let after = upsert_ini_key(before, "sensitivity", &["mouse_sensitivity"], "1.25");
+        assert_eq!(after, "\u{FEFF}sensitivity = 1.25\r\njump = E\r\n");
+        save_controls(&path, None, before).unwrap();
+        save_controls(&path, Some(before), &after).unwrap();
+        assert_eq!(read_controls(&path).as_deref(), Some(after.as_str()));
+        assert!(save_controls(&path, None, before).is_err());
+        assert!(save_controls(&path, Some(before), before).is_err());
+        assert!(save_controls(&dir, None, before).is_err());
+        assert_eq!(read_controls(&path).as_deref(), Some(after.as_str()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
+    /// changes its line and keeps the others, instead of writing a file of
+    /// that one line.
+    #[test]
+    fn a_toggle_in_a_utf16_controls_ini_keeps_its_other_lines() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        let text = "jump = E\r\nkeyboard_driving = 0\r\nsensitivity = 2\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&path, bytes).expect("the file written");
+        set_controls_value_at(&path, "keyboard_driving", "1").expect("written");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            after,
+            "jump = E\r\nkeyboard_driving = 1\r\nsensitivity = 2\r\n"
+        );
+    }
+
+    /// A start option's row reads a UTF-16 controls.ini, and a first key
+    /// after a UTF-8 byte order mark, as the game does: the value in the
+    /// file, not the default.
+    #[test]
+    fn a_row_reads_its_value_from_a_utf16_or_bom_controls_ini() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-read16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let wide = dir.join("wide.ini");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend("jump = E\r\nsensitivity = 2\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&wide, bytes).expect("the file written");
+        let bom = dir.join("bom.ini");
+        std::fs::write(&bom, "\u{FEFF}sensitivity = 1.5\r\njump = E\r\n").expect("the file written");
+        let (from_wide, from_bom) = (controls_value_at(&wide, "sensitivity"), controls_value_at(&bom, "sensitivity"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(from_wide.as_deref(), Some("2"));
+        assert_eq!(from_bom.as_deref(), Some("1.5"));
+    }
+
+    /// A key on the first line of a controls.ini saved as UTF-8 with a byte
+    /// order mark is changed in place, not written a second time at the end.
+    #[test]
+    fn a_toggle_of_the_first_key_after_a_bom_changes_that_line() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-bom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "\u{FEFF}sensitivity = 2\r\njump = E\r\n").expect("the file written");
+        set_controls_value_at(&path, "sensitivity", "3").expect("written");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
+    }
+
+    /// A missing controls.ini gains the requested value; one that is there
+    /// but cannot be read (here a folder by that name) is not written over.
+    #[test]
+    fn a_controls_ini_that_cannot_be_read_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-unread-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder.ini")).expect("a scratch folder");
+        let missing = dir.join("missing.ini");
+        set_controls_value_at(&missing, "keyboard_driving", "1").expect("made");
+        let made = std::fs::read_to_string(&missing).unwrap_or_default();
+        let refused = set_controls_value_at(&dir.join("folder.ini"), "keyboard_driving", "1");
+        let still_a_folder = dir.join("folder.ini").is_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(parse_ini_text(&made).get("keyboard_driving").map(String::as_str), Some("1"));
+        assert!(refused.is_err());
+        assert!(still_a_folder);
+    }
+
+
+    fn controls_value_in(text: &str, key: &str) -> Option<String> {
+        parse_ini_text(text).remove(key)
+    }
+
+    fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
+        controls_value_in(&read_controls(path)?, key)
+    }
+
+    fn set_controls_value_at(path: &std::path::Path, key: &str, value: &str) -> std::io::Result<()> {
+        let previous = read_controls(path);
+        let text = upsert_ini_key(previous.as_deref().unwrap_or(""), key, &[], value);
+        save_controls(path, previous.as_deref(), &text)
+    }
+
+    #[test]
+    fn a_controls_row_shows_the_value_the_game_reads() {
+        // `crate::modules::gameinput::mouse` takes a key's last line, skips
+        // empty values and a byte order mark; the row must show the same.
+        let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
+        assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
+        assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
+        assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
+        assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
     }
 
     #[test]

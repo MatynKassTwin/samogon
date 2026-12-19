@@ -663,7 +663,7 @@ fn view(s: &State) -> View {
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: values[at].clone(),
+                        value: if o.key == "sensitivity" { mouse::look_sensitivity().to_string() } else { values[at].clone() },
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
@@ -791,7 +791,7 @@ fn view(s: &State) -> View {
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
-            ) || super::extra::live_effect(o.key) || o.key.starts_with("panel_")
+            ) || super::extra::live_effect(o.key) || super::extra::live_controls(i) || o.key.starts_with("panel_")
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
             {
                 Vec::new()
@@ -800,6 +800,8 @@ fn view(s: &State) -> View {
             };
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
+            } else if super::extra::launch_preference(i) {
+                notes.push(t("look.input.launch_preference").to_owned());
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
