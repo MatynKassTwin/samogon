@@ -832,7 +832,13 @@ fn ordinal(name: &'static str, f: usize) -> HleExport {
 }
 
 pub(crate) fn module() -> HleModule {
-    HleModule {
+    // Both the interactive launcher and its locked profile are offline.
+    let desktop = cfg!(windows) && matches!(std::env::var("SAMOGON_MENU").as_deref(), Ok("0" | "1"));
+    module_for(desktop)
+}
+
+fn module_for(desktop: bool) -> HleModule {
+    let mut net = HleModule {
         name: "net",
         dlls: &["ws2_32.dll", "winhttp.dll"],
         exports: vec![
@@ -875,5 +881,133 @@ pub(crate) fn module() -> HleModule {
             ordinal("#102", WSAAsyncGetHostByAddr as *const () as usize),
             ordinal("#103", WSAAsyncGetHostByName as *const () as usize),
         ],
+    };
+    if desktop {
+        // Imports and the title's GetProcAddress both consult this
+        // registry. Do not open a session, resolve a server, accept an
+        // upload or pass request bytes to the system HTTP library.
+        net.exports.retain(|e| !matches!(e.name, "WinHttpOpen" | "WinHttpConnect"));
+        net.exports.extend(offline_http::exports());
+        tracing::info!("Samogon: title HTTP disabled (sessions, requests and uploads)");
+    }
+    net
+}
+
+mod offline_http {
+    use super::{ERROR_WINHTTP_CANNOT_CONNECT, Handle, HleExport, SetLastError, c_void, hle_export};
+
+    fn blocked() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("Samogon: title HTTP refused locally"));
+        // SAFETY: updates only the current thread's error code.
+        unsafe { SetLastError(ERROR_WINHTTP_CANNOT_CONNECT) };
+    }
+
+    pub(super) extern "system" fn WinHttpOpen(
+        _: *const u16, _: u32, _: *const u16, _: *const u16, _: u32,
+    ) -> Handle {
+        blocked();
+        std::ptr::null_mut()
+    }
+
+    pub(super) extern "system" fn WinHttpConnect(
+        _: Handle, _: *const u16, _: u16, _: u32,
+    ) -> Handle {
+        blocked();
+        std::ptr::null_mut()
+    }
+
+    pub(super) extern "system" fn WinHttpOpenRequest(
+        _: Handle, _: *const u16, _: *const u16, _: *const u16, _: *const u16,
+        _: *const *const u16, _: u32,
+    ) -> Handle {
+        blocked();
+        std::ptr::null_mut()
+    }
+
+    pub(super) extern "system" fn WinHttpSendRequest(
+        _: Handle, _: *const u16, _: u32, _: *mut c_void, _: u32, _: u32, _: usize,
+    ) -> i32 {
+        blocked();
+        0
+    }
+
+    pub(super) extern "system" fn WinHttpWriteData(
+        _: Handle, _: *const c_void, _: u32, _: *mut u32,
+    ) -> i32 {
+        // No request can have been opened. Do not read the caller's
+        // payload or touch a potentially asynchronous output pointer.
+        blocked();
+        0
+    }
+
+    pub(super) fn exports() -> [HleExport; 5] {
+        [
+            hle_export!(WinHttpOpen),
+            hle_export!(WinHttpConnect),
+            hle_export!(WinHttpOpenRequest),
+            hle_export!(WinHttpSendRequest),
+            hle_export!(WinHttpWriteData),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::{null, null_mut};
+
+    #[test]
+    fn desktop_http_is_refused_before_any_system_request() {
+        let desktop = module_for(true);
+        assert!(desktop.serves("WINHTTP.DLL"));
+        for f in offline_http::exports() {
+            let entries: Vec<_> = desktop.exports.iter()
+                .filter(|e| e.name == f.name).map(|e| e.address).collect();
+            assert_eq!(entries, [f.address], "{}", f.name);
+        }
+        let last = || {
+            // SAFETY: reads only this thread's error code.
+            assert_eq!(unsafe { windows_sys::Win32::Foundation::GetLastError() }, ERROR_WINHTTP_CANNOT_CONNECT);
+        };
+        assert!(offline_http::WinHttpOpen(null(), 0, null(), null(), 0).is_null());
+        last();
+        let name: Vec<_> = "localhost".encode_utf16().chain([0]).collect();
+        assert!(offline_http::WinHttpConnect(null_mut(), name.as_ptr(), 443, 0).is_null());
+        last();
+        assert!(offline_http::WinHttpOpenRequest(null_mut(), null(), null(), null(), null(), null(), 0).is_null());
+        last();
+        assert_eq!(offline_http::WinHttpSendRequest(null_mut(), null(), 0, null_mut(), 0, 0, 0), 0);
+        last();
+        assert_eq!(offline_http::WinHttpWriteData(null_mut(), null(), 0, null_mut()), 0);
+        last();
+    }
+
+    #[test]
+    fn regular_http_still_refuses_external_hosts() {
+        let normal = module_for(false);
+        assert!(normal.exports.iter().any(|e| e.name == "WinHttpConnect" && e.address == WinHttpConnect as *const () as usize));
+        assert!(!normal.exports.iter().any(|e| e.name == "WinHttpSendRequest"));
+        for external in ["example.invalid", "192.0.2.10", "[2001:db8::1]"] {
+            let name: Vec<_> = external.encode_utf16().chain([0]).collect();
+            assert!(!loopback_name(external));
+            assert!(WinHttpConnect(null_mut(), name.as_ptr(), 443, 0).is_null());
+            // SAFETY: reads only this thread's error code.
+            assert_eq!(unsafe { windows_sys::Win32::Foundation::GetLastError() }, ERROR_WINHTTP_CANNOT_CONNECT);
+        }
+        assert!(loopback_name("localhost"));
+        assert!(loopback_name("::1"));
+    }
+
+    #[test]
+    #[ignore = "requires SAMOGON_MENU=0 or 1 before the HLE registry is initialized"]
+    fn launcher_uses_the_offline_http_registry() {
+        assert!(matches!(std::env::var("SAMOGON_MENU").as_deref(), Ok("0" | "1")));
+        for f in offline_http::exports() {
+            assert_eq!(crate::registry::lookup("winhttp.dll", f.name), Some(f.address), "{}", f.name);
+        }
+        for name in ["connect", "WSAConnect", "getaddrinfo", "WSASendTo", "sendto", "#4"] {
+            assert!(crate::registry::lookup("ws2_32.dll", name).is_some());
+        }
     }
 }
