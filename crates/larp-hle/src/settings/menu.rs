@@ -591,7 +591,16 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
     {
-        if rb.wait_release {
+        // Escape and controller B cancel capture. F10 or the controller
+        // menu chord can always close it, even while Enter is still down.
+        let pressed = held & !s.menu.held;
+        if pressed & TOGGLE != 0 {
+            s.menu.held = held;
+            close(s);
+            return true;
+        }
+        let cancel = pressed & BACK != 0;
+        if rb.wait_release && !cancel {
             let _ = mouse::take_rebind_mouse_vk();
             if (held & CONFIRM) == 0 && raw_vks.is_empty() {
                 rb.wait_release = false;
@@ -612,50 +621,32 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                     .find(|&vk| vk != 0x79 && !is_modifier(vk))
             })
             .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79));
-        if let Some(vk) = key_vk {
+        if let Some(vk) = if cancel { Some(0x1B) } else { key_vk } {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
             let meta = mouse::CONTROLS[rb.control_idx];
-            if vk == 0x1B {
-                s.menu.note = Some("Rebind cancelled.".to_owned());
-            } else if vk == 0x2E {
-                match mouse::clear_control(meta.key) {
-                    Ok(path) => {
-                        s.menu.note = Some(format!(
-                            "Cleared {} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
-                    }
-                    Err(e) => {
-                        s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
-                    }
-                }
+            let label = binding_label(meta);
+            s.menu.note = Some(if vk == 0x1B {
+                larp_core::i18n::text("look.bind.cancelled").to_owned()
             } else {
-                match mouse::rebind_control(meta.key, vk) {
+                let change = if vk == 0x2E {
+                    mouse::clear_control(meta.key).map(|p| (larp_core::i18n::text("look.bind.empty").to_owned(), p))
+                } else {
+                    mouse::rebind_control(meta.key, vk)
+                };
+                match change {
                     Ok((name, path)) => {
-                        println!(
-                            "controls       rebound {} -> {} (written to {})",
-                            meta.key,
-                            name,
-                            path.display()
-                        );
-                        s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
+                        println!("controls       rebound {} -> {} (written to {})", meta.key, name, path.display());
+                        larp_core::i18n::format("look.bind.saved", &[&label, &name])
                     }
                     Err(e) => {
-                        s.menu.note = Some(format!(
-                            "Bound {} live, but could not save controls.ini ({e}).",
-                            meta.label
-                        ));
+                        println!("controls       {} changed live but could not save ({e})", meta.key);
+                        larp_core::i18n::text("look.input.save_failed").to_owned()
                     }
                 }
-            }
+            });
             show(s);
         }
         return true;
@@ -1014,6 +1005,21 @@ pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
 }
 
+pub(super) fn binding_label(meta: mouse::ControlMeta) -> &'static str {
+    larp_core::i18n::lookup(&format!("look.bind.action.{}", meta.key)).unwrap_or(meta.label)
+}
+
+pub(super) fn capturing(s: &State, control_idx: usize) -> bool {
+    s.menu.rebind.is_some_and(|rb| rb.control_idx == control_idx)
+}
+
+pub(super) fn begin_rebind(s: &mut State, control_idx: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.repeat = None;
+    s.menu.rebind = Some(Rebind { control_idx, wait_release: true });
+    s.menu.note = Some(larp_core::i18n::text("look.bind.wait").to_owned());
+}
+
 fn act_on_controls(s: &mut State, act: u32) {
     let rows = control_rows();
     let at = s.menu.cursor[TAB_CONTROLS].min(rows.len().saturating_sub(1));
@@ -1050,16 +1056,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                     "Fixed by LARP_CONTROLS=pad in the environment: not changed here.".to_owned(),
                 );
             }
-            ControlRow::Bind(control_idx) => {
-                mouse::set_capturing_rebind(true);
-                s.menu.rebind = Some(Rebind {
-                    control_idx,
-                    wait_release: true,
-                });
-                s.menu.note = Some(
-                    "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),
-                );
-            }
+            ControlRow::Bind(control_idx) => begin_rebind(s, control_idx),
             _ => {
                 s.menu.edit = Some(control_current_edit_idx(cur));
             }
@@ -1291,7 +1288,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
         ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];
-            (m.label, mouse::format_binding(m.key), "rebind", m.about)
+            (binding_label(m), mouse::format_binding(m.key), "rebind", m.about)
         }
         ControlRow::ResetDefaults => (
             "Reset / Preset",

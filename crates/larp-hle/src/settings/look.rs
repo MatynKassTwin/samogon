@@ -57,6 +57,7 @@ pub(super) enum Item {
     Import,
     /// Starts the game again (two presses).
     Restart,
+    Bind(usize),
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
 }
@@ -157,6 +158,71 @@ const QUICK: &[(&str, &[&str])] = &[
 ];
 
 /// Every option has a home in the full layout, independent of shortcuts.
+const KEY_TAB: &str = "look.tab.bindings";
+
+fn binding_tab() -> Tab {
+    let mut groups = [
+        Section { title: "look.bind.flight", items: Vec::new() },
+        Section { title: "look.bind.movement", items: Vec::new() },
+        Section { title: "look.bind.actions", items: Vec::new() },
+        Section { title: "look.bind.driving", items: Vec::new() },
+        Section { title: "look.bind.other", items: Vec::new() },
+    ];
+    for (i, m) in mouse::CONTROLS.iter().enumerate() {
+        let group = match m.key {
+            k if k.starts_with("flight_") => 0,
+            k if k.starts_with("move_") => 1,
+            "walk" | "sprint" | "reload" | "crouch" => 1,
+            "jump" | "interact" | "weapon_wheel" | "shoot_key" | "aim_key" | "cover" | "focus" => 2,
+            "enter_vehicle" | "handbrake" | "horn" | "headlights" | "radio_wheel" | "look_behind" => 3,
+            _ => 4,
+        };
+        groups[group].items.push(Item::Bind(i));
+    }
+    Tab { name: KEY_TAB, sections: groups.into_iter().filter(|g| !g.items.is_empty()).collect() }
+}
+
+fn next_group(tab: &Tab, at: usize) -> usize {
+    let mut first = 0;
+    for section in &tab.sections {
+        if first > at {
+            return first;
+        }
+        first += section.items.len();
+    }
+    0
+}
+
+fn key_text(key: &str) -> String {
+    mouse::binding_text(key).filter(|v| v != "none").unwrap_or_else(|| t("look.bind.empty").to_owned())
+}
+
+fn key_help(s: &State, i: usize) -> (String, String, Vec<(String, bool)>, Vec<String>) {
+    let meta = mouse::CONTROLS[i];
+    let capturing = menu::capturing(s, i);
+    let aircraft = meta.key.starts_with("flight_");
+    let help = if capturing {
+        t("look.bind.listen").to_owned()
+    } else if aircraft {
+        larp_core::i18n::format("look.bind.takeoff", &[
+            &key_text("flight_throttle_up"), &key_text("flight_pitch_up"), &key_text("flight_gear"),
+        ])
+    } else {
+        t("look.bind.use").to_owned()
+    };
+    let mut notes = Vec::new();
+    if mouse::controls_mode() == mouse::ControlsMode::Pad {
+        notes.push(t("look.bind.pad_mode").to_owned());
+    }
+    if !capturing {
+        let base = mouse::classic_binding(meta);
+        let base = if base == "none" { t("look.bind.empty") } else { base };
+        notes.push(larp_core::i18n::format("look.bind.restore", &[&base]));
+        notes.push(format!("\t{}", t(if aircraft { "look.bind.pilot" } else { "look.bind.game_icons" })));
+    }
+    (menu::binding_label(meta).to_owned(), help, Vec::new(), notes)
+}
+
 fn tabs(s: &State) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     let mut placed = vec![false; s.opts.len()];
@@ -240,6 +306,9 @@ fn tabs(s: &State) -> Vec<Tab> {
             })
             .collect();
         tabs.insert(0, Tab { name: "look.tab.samogon", sections });
+        if let Some(after) = tabs.iter().position(|tab| tab.name == "look.tab.controls") {
+            tabs.insert(after + 1, binding_tab());
+        }
     }
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
@@ -309,7 +378,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::Restart | Item::Export | Item::Import | Item::Bind(_) => {}
     }
 }
 
@@ -369,6 +438,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         s.menu.look.tab = (tab + n - 1) % n;
     } else if act & NEXT_PAGE != 0 {
         s.menu.look.tab = (tab + 1) % n;
+    } else if act & RESET_ALL != 0 && tabs[tab].name == KEY_TAB {
+        s.menu.look.row[tab] = next_group(&tabs[tab], at);
     } else if act & RESET_ALL != 0 {
         s.menu.look.ask_reset = true;
     } else if act & CONFIRM != 0
@@ -379,6 +450,20 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(&Item::Bind(i)) => {
+                if act & CONFIRM != 0 {
+                    menu::begin_rebind(s, i);
+                } else if act & RESET != 0 {
+                    let meta = mouse::CONTROLS[i];
+                    s.menu.note = Some(match mouse::restore_binding(meta) {
+                        Ok(_) => larp_core::i18n::format("look.bind.saved", &[&menu::binding_label(meta), &key_text(meta.key)]),
+                        Err(e) => {
+                            println!("controls       restored {} live but could not save ({e})", meta.key);
+                            t("look.input.save_failed").to_owned()
+                        }
+                    });
+                }
+            }
             Some(Item::Export) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::export(s));
@@ -574,6 +659,8 @@ fn view(s: &State) -> View {
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+    let bindings = tabs[tab].name == KEY_TAB;
+    let capturing = matches!(list.get(at), Some(&Item::Bind(i)) if menu::capturing(s, i));
     let style_words = [t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
     let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
     let mut lines = Vec::new();
@@ -596,6 +683,17 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Bind(i) => {
+                    let meta = mouse::CONTROLS[i];
+                    Line::Row {
+                        label: menu::binding_label(meta).to_owned(),
+                        value: if menu::capturing(s, i) { t("look.bind.waiting").to_owned() } else { key_text(meta.key) },
+                        values: Vec::new(),
+                        control: Control::Choice,
+                        dim: false,
+                        pending: false,
+                    }
+                }
                 Item::Export => Line::Row {
                     label: t("look.share.export.label").to_owned(),
                     value: t("look.share.export.value").to_owned(),
@@ -731,6 +829,7 @@ fn view(s: &State) -> View {
             vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
             Vec::new(),
         ),
+        Some(&Item::Bind(i)) => key_help(s, i),
         Some(Item::Export) => (
             t("look.share.export.label").to_owned(),
             larp_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
@@ -913,13 +1012,28 @@ fn view(s: &State) -> View {
         text: text_size(s).2,
         words: Words {
             options: t("look.options").to_owned(),
-            buttons: [
-                (upper(t("look.foot.reset_all"), chinese), 'Y'),
-                (upper(t("look.foot.reset_default"), chinese), 'X'),
-                (upper(t("look.foot.switch_tab"), chinese), 'T'),
-                (upper(t("look.foot.select"), chinese), 'A'),
-                (upper(t("look.foot.back"), chinese), 'B'),
-            ],
+            buttons: if capturing {
+                [
+                    (String::new(), 'Y'), (String::new(), 'X'), (String::new(), 'T'), (String::new(), 'A'),
+                    (upper(t("look.bind.cancel"), chinese), 'B'),
+                ]
+            } else if bindings {
+                [
+                    (upper(t("look.bind.next_group"), chinese), 'Y'),
+                    (upper(t("look.bind.reset"), chinese), 'X'),
+                    (upper(t("look.foot.switch_tab"), chinese), 'T'),
+                    (upper(t("look.bind.assign"), chinese), 'A'),
+                    (upper(t("look.foot.back"), chinese), 'B'),
+                ]
+            } else {
+                [
+                    (upper(t("look.foot.reset_all"), chinese), 'Y'),
+                    (upper(t("look.foot.reset_default"), chinese), 'X'),
+                    (upper(t("look.foot.switch_tab"), chinese), 'T'),
+                    (upper(t("look.foot.select"), chinese), 'A'),
+                    (upper(t("look.foot.back"), chinese), 'B'),
+                ]
+            },
             reset_title: upper(t("look.reset.title"), chinese),
             reset_text: t("look.reset.text").to_owned(),
             yes: upper(t("look.reset.yes"), chinese),
@@ -1745,6 +1859,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let foot_px = geo.px(30.0);
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
+        if word.is_empty() {
+            continue;
+        }
         right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
         right -= geo.s(36.0);
     }
@@ -1826,6 +1943,104 @@ mod tests {
         );
     }
 
+    #[test]
+    fn each_binding_has_one_keyboard_row_and_an_individual_default() {
+        let tab = binding_tab();
+        let items = rows(&tab);
+        let mut ids = Vec::new();
+        for item in &items {
+            let Item::Bind(i) = *item else { panic!("unexpected row") };
+            let meta = mouse::CONTROLS[i];
+            assert!(mouse::clean_binding(mouse::classic_binding(meta)).is_some(), "{}", meta.key);
+            ids.push(i);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (0..mouse::CONTROLS.len()).collect::<Vec<_>>());
+        assert_eq!(next_group(&tab, 0), 10);
+        assert_eq!(next_group(&tab, 9), 10);
+        assert_eq!(next_group(&tab, items.len() - 1), 0);
+        assert!(items[..10].iter().all(|i| matches!(i, &Item::Bind(j) if mouse::CONTROLS[j].key.starts_with("flight_"))));
+    }
+
+    #[test]
+    #[ignore = "standalone desktop keyboard test with an isolated controls.ini"]
+    fn desktop_binding_roundtrip() {
+        use crate::settings::{input_with_state, load, TOGGLE};
+        let Some(dir) = std::env::var_os("SAMOGON_TEST_PREVIEW") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let path = dir.join("controls.ini");
+        assert_eq!(std::env::var_os("LARP_CONTROLS_INI").as_deref(), Some(path.as_os_str()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&path, "# keep this line\nsensitivity = 1.5\n").unwrap();
+        let prefs = dir.join("settings.ini");
+        std::fs::write(&prefs, "").unwrap();
+        load(prefs);
+        let press = |key| {
+            assert!(input_with_state(key, 0, &[]));
+            input_with_state(0, 0, &[]);
+        };
+        let shot = |name| {
+            let state = crate::settings::state();
+            let s = state.as_ref().unwrap();
+            let v = view(s);
+            assert_eq!(tabs(s)[v.tab].name, KEY_TAB);
+            let (w, h, px) = paint(&v, 1600, 900).unwrap();
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for p in px {
+                ppm.extend_from_slice(&p[..3]);
+            }
+            std::fs::write(dir.join(name), ppm).unwrap();
+        };
+        press(TOGGLE);
+        for _ in 0..3 {
+            press(NEXT_PAGE);
+        }
+        assert_eq!(mouse::controls_path(), path);
+        let old = mouse::format_binding("flight_pitch_up");
+        assert!(old.contains('K'), "expected the default take-off key, got {old}");
+        shot("keys.ppm");
+        let pitch = rows(&binding_tab()).iter().position(|item| {
+            matches!(item, &Item::Bind(i) if mouse::CONTROLS[i].key == "flight_pitch_up")
+        }).unwrap();
+        for _ in 0..pitch { press(DOWN); }
+        assert!(input_with_state(CONFIRM, 0, &[0x0d]));
+        assert!(input_with_state(CONFIRM, 0, &[0x0d]));
+        assert!(input_with_state(0, 0, &[]));
+        shot("capture.ppm");
+        assert!(input_with_state(BACK, 2, &[]));
+        assert!(input_with_state(0, 0, &[]));
+        assert_eq!(mouse::format_binding("flight_pitch_up"), old);
+        press(CONFIRM);
+        // A tab switch key must bind instead of switching on this poll.
+        assert!(input_with_state(PREV_PAGE, 0, &[b'Q']));
+        assert!(input_with_state(0, 0, &[]));
+        assert_eq!(mouse::binding_text("flight_pitch_up").as_deref(), Some("Q"));
+        shot("assigned.ppm");
+        press(CONFIRM);
+        assert!(input_with_state(0, 0, &[0x2e]));
+        assert!(input_with_state(0, 0, &[]));
+        assert_eq!(mouse::binding_text("flight_pitch_up").as_deref(), Some("none"));
+        press(RESET);
+        assert_eq!(mouse::format_binding("flight_pitch_up"), old);
+        press(RESET_ALL);
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("# keep this line") && text.contains("sensitivity = 1.5"));
+        assert!(mouse::parse_ini_text(&text).get("flight_pitch_up").unwrap().contains('K'));
+        {
+            let state = crate::settings::state();
+            let s = state.as_ref().unwrap();
+            assert_eq!(s.menu.look.row[s.menu.look.tab], 10);
+            assert!(!s.menu.look.ask_reset);
+        }
+        press(CONFIRM);
+        press(TOGGLE);
+        assert!(!crate::settings::is_open());
+        press(TOGGLE);
+        assert!(crate::settings::is_open());
+        press(TOGGLE);
+        assert!(!crate::settings::is_open());
+    }
+
     /// Runs alone with launcher variables against an isolated, synthetic profile.
     #[test]
     #[ignore = "writes menu previews in SAMOGON_TEST_PREVIEW"]
@@ -1861,7 +2076,11 @@ mod tests {
         press(LEFT);
         assert!(std::fs::read_to_string(&path).unwrap().contains("upscaler_mode = 75%"));
         press(RIGHT);
-        for _ in 0..5 { press(NEXT_PAGE); }
+        let tab_index = |name| {
+            let guard = crate::settings::state();
+            tabs(guard.as_ref().unwrap()).iter().position(|tab| tab.name == name).unwrap()
+        };
+        for _ in 0..tab_index("look.tab.upscaling") { press(NEXT_PAGE); }
         press(DOWN);
         press(DOWN);
         press(LEFT);
@@ -1908,7 +2127,7 @@ mod tests {
         let before = std::fs::read_to_string(&path).unwrap();
         // The frame generator page also contains backend and compatibility
         // controls. Pacing is on the launcher tab, just after the game cap.
-        for _ in 0..6 { press(PREV_PAGE); }
+        for _ in 0..tab_index("look.tab.frames") { press(PREV_PAGE); }
         for _ in 0..6 { press(DOWN); }
         press(RESET);
         assert_eq!(larp_gpu::pace_mode(), "off");

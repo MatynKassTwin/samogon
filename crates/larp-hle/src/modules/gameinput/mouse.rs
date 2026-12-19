@@ -1461,6 +1461,19 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
     Ok((name, path))
 }
 
+pub(crate) fn classic_binding(meta: ControlMeta) -> &'static str {
+    CLASSIC_PRESET.iter().find(|(k, _)| *k == meta.key).map_or(meta.default_text, |(_, v)| *v)
+}
+
+/// Restore only the highlighted row, including its alternate keys. Use
+/// the same path as an import so a custom profile stays custom.
+pub(crate) fn restore_binding(meta: ControlMeta) -> Result<PathBuf, String> {
+    import_controls(&ControlsImport {
+        binds: vec![(meta.key, classic_binding(meta).to_owned())],
+        ..Default::default()
+    })
+}
+
 pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
     let meta = CONTROLS
         .iter()
