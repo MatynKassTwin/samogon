@@ -51,11 +51,12 @@ float3 cfTile(uint2 group, uint lane)
     if (lane == 0u)
         cfKey = 0u;
     GroupMemoryBarrierWithGroupSync();
-    const float2 offset = float2(lane & 7u, lane >> 3u) - 3.5;
-    // Stagger the grid so thin vertical/horizontal edges cannot always
-    // fall between the same two sample columns/rows.
-    const float2 stagger = float2((lane >> 3u) & 3u, lane & 3u) - 1.5;
-    const float2 uv = (float2(group * 8u) + 4.0 + offset * 4.0 + stagger) / float2(osz);
+    // A coprime stride spreads exactly 64 samples over the tile and
+    // its surroundings. Keep the centre dense and search up to 30 px
+    // around it so a fast, thin foreground is less likely to slip by.
+    const float2 rank = float2(lane, (lane * 39u) & 63u) - 31.5;
+    const float2 offset = rank * (0.55 + abs(rank) * 0.013);
+    const float2 uv = (float2(group * 8u) + 4.0 + offset) / float2(osz);
     const int2 q = int2(saturate(uv) * rsz);
     const float2 v = mB(q) / float2(rsz);
     cfVectors[lane] = v;
@@ -71,6 +72,16 @@ float3 cfTile(uint2 group, uint lane)
     GroupMemoryBarrierWithGroupSync();
     const uint key = cfKey;
     return key != 0u ? float3(cfVectors[key & 63u], meters(asfloat(key & ~63u))) : float3(0, 0, 1e9);
+}
+
+// A 2x2 footprint in the *real* lower-resolution depth image
+// covers the boundary between two higher-resolution colour samples.
+bool cfTouchB(float2 uv, float z, float tol)
+{
+    int2 q = int2(floor(uv * float2(rsz) - 0.5));
+    float rq = max(max(rzB(q), rzB(q + int2(1,0))),
+                   max(rzB(q + int2(0,1)), rzB(q + int2(1,1))));
+    return abs(meters(rq) - z) <= tol;
 }
 
 // The layer crosses this pixel only where both endpoints describe it.
@@ -92,6 +103,33 @@ float3 cfCover(CfPair pair, float3 layer, float phase, float3 base)
         const float2 delta = (velocity - layer.xy) * float2(rsz);
         if (!inB || (cfValid(velocity) && dot(delta, delta) <= 2.25))
             result = inA && inB ? lerp(ca, cb, phase) : (a ? ca : cb);
+    }
+    // At a fractional scale a single output pixel at the rim may have
+    // foreground colour but background depth in both real pictures.
+    // In that case prefer a matching measured pair, never extrapolate.
+    else if (inA && inB && any(osz != rsz))
+    {
+        float3 ca = frameA.SampleLevel(linearClamp, qa, 0).rgb;
+        float3 cb = frameB.SampleLevel(linearClamp, qb, 0).rgb;
+        float error = cfPeak(abs(ca - cb)) * pair.gain;
+        float3 candidate = lerp(ca, cb, phase);
+        float shift = cfPeak(abs(candidate - base)) * pair.gain;
+        bool clearEdge = pair.error > 46.0 && error + 16.0 < pair.error * .5;
+        bool overlap = shift >= 72.0 && error < 8.0;
+        [branch] if (clearEdge || overlap)
+        {
+            // Require a real depth sample close to the displaced point
+            // before introducing colour absent at both original pixels.
+            float nearColor = min(cfPeak(abs(candidate-pair.a)), cfPeak(abs(candidate-pair.b))) * pair.gain;
+            if ((clearEdge && nearColor < 27.0) || a || b || cfTouchB(qb, layer.z, tol))
+                result = candidate;
+        }
+    }
+    else if (inA != inB && any(osz != rsz) && pair.error > 46.0)
+    {
+        float3 c = inA ? frameA.SampleLevel(linearClamp, qa, 0).rgb : frameB.SampleLevel(linearClamp, qb, 0).rgb;
+        if (cfPeak(abs(c - (inA ? pair.a : pair.b))) * pair.gain < pair.error*.47)
+            result=c;
     }
     return result;
 }
@@ -131,7 +169,7 @@ bool cfFindMotion(CfPair pair, float3 layer, out float2 motion)
     if (!found && abs(layer.z - z) <= tol)
     {
         const float2 endpoint = pair.uv + (oldFront ? -layer.xy : layer.xy);
-        if (!cfInside(endpoint) || (oldFront ? cfZB(endpoint) : cfZA(endpoint)) <= z + tol)
+        if (!cfInside(endpoint) || (oldFront ? cfZB(endpoint) : cfZA(endpoint)) <= z + tol || any(osz != rsz))
         {
             motion = layer.xy;
             found = true;
