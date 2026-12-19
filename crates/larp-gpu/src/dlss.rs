@@ -378,12 +378,30 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    scaled_extent(width, height, f32::from_bits(taken() as u32))
+}
+
+/// Match F10 labels and the title's render allocation even at a non-
+/// divisible output size. The native setting cannot allocate past the output.
+pub fn scaled_extent(width: i32, height: i32, scale: f32) -> (i32, i32) {
+    let scale = f64::from(scale);
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
+}
+
+#[test]
+fn desktop_render_extents_match_the_engine_grid() {
+    for (scale, expected) in [
+        (0.42, (800, 448)), (0.5, (960, 544)), (0.58, (1120, 624)),
+        (2.0 / 3.0, (1280, 720)), (0.77, (1472, 832)), (0.8, (1536, 864)),
+        (0.9, (1728, 976)), (1.0, (1920, 1072)),
+    ] {
+        assert_eq!(scaled_extent(1920, 1080, scale), expected);
+    }
+    assert_eq!(scaled_extent(1366, 768, 1.0), (1360, 768));
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
