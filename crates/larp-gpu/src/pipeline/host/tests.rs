@@ -147,20 +147,31 @@ fn only_opaque_surfaces_accept_coarse_shading() {
     g.samples.Count = 1;
     g.depth_format = DXGI_FORMAT_D32_FLOAT;
     g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    assert!(g.opaque_surface());
-    g.targets.NumRenderTargets = 1;
-    assert!(!g.opaque_surface());
+    assert!(g.opaque_surface(false));
+    for n in 0..=8 {
+        g.targets.NumRenderTargets = n;
+        assert_eq!(g.opaque_surface(false), n == 6);
+        assert_eq!(g.opaque_surface(true), matches!(n, 2 | 3 | 6));
+    }
+    for n in [2, 3] {
+        g.targets.NumRenderTargets = n;
+        g.blend.IndependentBlendEnable = true.into();
+        let last = (n - 1) as usize;
+        g.blend.RenderTarget[last].BlendEnable = true.into();
+        assert!(!g.opaque_surface(true));
+        g.blend.RenderTarget[last].BlendEnable = false.into();
+    }
     g.targets.NumRenderTargets = 6;
     g.samples.Count = 4;
-    assert!(!g.opaque_surface());
+    assert!(!g.opaque_surface(false));
     g.samples.Count = 1;
     g.blend.IndependentBlendEnable = true.into();
     g.blend.RenderTarget[5].BlendEnable = true.into();
-    assert!(!g.opaque_surface());
+    assert!(!g.opaque_surface(false));
     g.blend.RenderTarget[5].BlendEnable = false.into();
     g.blend.AlphaToCoverageEnable = true.into();
-    assert!(!g.opaque_surface());
+    assert!(!g.opaque_surface(false));
     g.blend.AlphaToCoverageEnable = false.into();
     g.depth.DepthEnable = false.into();
-    assert!(!g.opaque_surface());
+    assert!(!g.opaque_surface(false));
 }

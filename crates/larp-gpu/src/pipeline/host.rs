@@ -162,10 +162,12 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
-    /// Only the six-colour opaque geometry pass. Keep depth-only draws,
-    /// alpha blending, post, UI, reflections and multisampling untouched.
-    fn opaque_surface(&self) -> bool {
-        if self.targets.NumRenderTargets != 6
+    /// Only six-target geometry by default. Allow an explicit expansion
+    /// to two or three targets. Keep depth-only draws, alpha blending,
+    /// post, UI and multisampling untouched.
+    fn opaque_surface(&self, wide: bool) -> bool {
+        let n = self.targets.NumRenderTargets;
+        if !(n == 6 || (wide && matches!(n, 2 | 3)))
             || self.samples.Count != 1
             || self.sample_mask != u32::MAX
             || !self.depth.DepthEnable.as_bool()
@@ -178,7 +180,7 @@ impl GraphicsState {
             return false;
         }
         let blend = host_blend(&self.blend, &self.targets);
-        let targets = if blend.IndependentBlendEnable.as_bool() { 6 } else { 1 };
+        let targets = if blend.IndependentBlendEnable.as_bool() { n as usize } else { 1 };
         blend.RenderTarget[..targets].iter().all(|rt| !rt.BlendEnable.as_bool() && !rt.LogicOpEnable.as_bool())
     }
 
@@ -577,7 +579,7 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
-    pub(crate) opaque_surface: bool,
+    pub(crate) opaque_targets: u8,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -908,7 +910,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
-                opaque_surface: false,
+                opaque_targets: 0,
                 pso,
                 root,
                 stages: bound,
@@ -966,8 +968,10 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
-                opaque_surface: !quad && g.opaque_surface() && bound.len() == 2
-                    && bound.iter().all(|s| s.root_uavs.is_empty()),
+                opaque_targets: if !quad && g.opaque_surface(crate::surface_rate::extended()) && bound.len() == 2
+                    && bound.iter().all(|s| s.root_uavs.is_empty()) {
+                    g.targets.NumRenderTargets as u8
+                } else { 0 },
                 pso,
                 root,
                 stages: bound,
@@ -1095,8 +1099,10 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
-            opaque_surface: !quad && g.opaque_surface() && bound.len() == 2
-                && bound.iter().all(|s| s.root_uavs.is_empty()),
+            opaque_targets: if !quad && g.opaque_surface(crate::surface_rate::extended()) && bound.len() == 2
+                && bound.iter().all(|s| s.root_uavs.is_empty()) {
+                g.targets.NumRenderTargets as u8
+            } else { 0 },
             pso,
             root,
             stages: bound,

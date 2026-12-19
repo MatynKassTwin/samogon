@@ -284,7 +284,7 @@ fn generation_labels_stay_distinct_from_their_ini_keys() {
 fn desktop_seeds_f10_while_cli_and_boot_only_controls_stay_locked() {
     for (key, value, editable) in [
         ("upscaler", 4.0, true), ("upscaler_mode", 0.8, true),
-        ("upscaler_mode", 0.9, false), ("frame_generator", 6.0, true),
+        ("upscaler_mode", 0.9, true), ("upscaler_mode", 0.42, true), ("upscaler_mode", 0.712, false), ("frame_generator", 6.0, true),
         ("frame_generation", 2.0, true), ("texture_detail", 1.0, true),
         ("frame_rate", 30.0, true), ("motion_blur_scale", 0.25, true),
         ("resolution", 0.0, false),

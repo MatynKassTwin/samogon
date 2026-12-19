@@ -126,6 +126,10 @@ impl Front {
         }
     }
 
+    pub(super) fn startup_root() -> Option<PathBuf> {
+        ACTIVE.get()?.upgrade().map(|front| front.root.clone())
+    }
+
     pub(super) fn finish() {
         if let Some(front) = ACTIVE.get().and_then(Weak::upgrade) {
             front.filling.store(false, Ordering::Release);

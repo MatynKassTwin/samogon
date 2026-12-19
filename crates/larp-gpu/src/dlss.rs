@@ -1222,6 +1222,11 @@ static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// A conservative hint used only to reject auxiliary draws at other resolutions.
+/// Both are zero until the first observed dispatch. Never allocate from this hint.
+pub(crate) fn last_render_extent() -> [u32; 2] {
+    [SIZES[0].load(Relaxed), SIZES[1].load(Relaxed)]
+}
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and

@@ -17,6 +17,7 @@ use super::canonical_hex;
 const FILE: &str = "samogon-start-v1.bin";
 const TAG: &[u8; 8] = b"SAMPSO01";
 const LIMIT: usize = 512 << 20;
+const LARGE: usize = 1024 << 20;
 const MAX_ENTRY: usize = 16 << 20;
 const MAX_KEYS: usize = 16_384;
 const REBUILD: usize = 64;
@@ -36,7 +37,17 @@ fn scope(dir: &Path) -> blake3::Hash {
     blake3::hash(dir.as_os_str().as_encoded_bytes())
 }
 
-fn room() -> bool {
+fn cap(ok: bool, large: bool, free: u64, commit: u64) -> usize {
+    if !ok || free < (3 << 30) || commit < (6 << 30) {
+        0
+    } else if large && free >= (5 << 30) && commit >= (8 << 30) {
+        LARGE
+    } else {
+        LIMIT
+    }
+}
+
+fn room() -> usize {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: MEMORYSTATUSEX consists solely of integer counters.
     let mut m = MEMORYSTATUSEX {
@@ -45,7 +56,12 @@ fn room() -> bool {
     };
     // SAFETY: the initialized structure is exclusively borrowed for the call.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) };
-    ok != 0 && m.ullAvailPhys >= 3 << 30 && m.ullAvailPageFile >= 6 << 30
+    cap(
+        ok != 0,
+        std::env::var("SAMOGON_PSO_PACK").as_deref() == Ok("large"),
+        m.ullAvailPhys,
+        m.ullAvailPageFile,
+    )
 }
 
 #[derive(Default)]
@@ -55,6 +71,8 @@ struct Table {
     added: usize,
     hits: usize,
     refused: bool,
+    budget: usize,
+    fast: Option<PathBuf>,
 }
 
 impl Table {
@@ -100,11 +118,12 @@ impl Table {
         output.flush()
     }
 
-    fn load(dir: &Path, mut input: impl Read, len: u64) -> io::Result<Self> {
+    fn load(dir: &Path, mut input: impl Read, len: u64, budget: usize) -> io::Result<Self> {
         fn invalid() -> io::Error {
             io::ErrorKind::InvalidData.into()
         }
-        let max = OVERHEAD + MAX_KEYS * RECORD + LIMIT;
+        let budget = budget.min(LARGE);
+        let max = OVERHEAD + MAX_KEYS * RECORD + budget;
         if !(OVERHEAD as u64..=max as u64).contains(&len) {
             return Err(invalid());
         }
@@ -136,7 +155,7 @@ impl Table {
                 || n == 0
                 || n > MAX_ENTRY
                 || n + RECORD > remaining
-                || table.bytes + n > LIMIT
+                || table.bytes + n > budget
                 || table.entries.contains_key(&k)
             {
                 return Err(invalid());
@@ -154,6 +173,52 @@ impl Table {
         }
         Ok(table)
     }
+
+    // One pack per destination. A change of device, driver, native scope or
+    // package invalidates the previous SSD copy before *any* blob is served.
+    fn open(dir: &Path, budget: usize, fast: Option<PathBuf>) -> Self {
+        let began = Instant::now();
+        let load = |folder: &Path| {
+            let file = File::open(folder.join(FILE))?;
+            let len = file.metadata()?.len();
+            Self::load(dir, BufReader::with_capacity(1 << 20, file), len, budget)
+        };
+        let report = |e: &io::Error, local: bool| {
+            if e.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(local, error=%e, "Samogon: invalid or oversized startup pack, falling back");
+            }
+        };
+        let mut local = false;
+        let mut table = fast.as_deref().and_then(|path| {
+            match load(path) {
+                Ok(found) => {
+                    local = true;
+                    Some(found)
+                }
+                Err(e) => { report(&e, true); None }
+            }
+        }).unwrap_or_else(|| {
+            match load(dir) {
+                Ok(mut found) => {
+                    // A previous package pack can seed the requested fast
+                    // copy even if it is already full.
+                    if fast.is_some() && !found.entries.is_empty() {
+                        found.added = found.entries.len();
+                    }
+                    found
+                }
+                Err(e) => { report(&e, false); Self::default() }
+            }
+        });
+        table.budget = budget;
+        table.fast = fast;
+        tracing::info!(
+            entries = table.entries.len(), mib = table.bytes >> 20,
+            ms = began.elapsed().as_millis() as u64, local,
+            limit_mib = budget >> 20, "Samogon: startup pack loaded"
+        );
+        table
+    }
 }
 
 #[derive(Default)]
@@ -167,28 +232,17 @@ impl Pack {
     pub(super) fn find(&self, dir: &Path, name: &str) -> Option<Arc<[u8]>> {
         let k = key(name)?;
         let table = self.table.get_or_init(|| {
-            if !room() {
+            let budget = room();
+            if budget == 0 {
                 tracing::info!("Samogon: skipping startup pack due to low memory");
                 return Mutex::new(None);
             }
-            let began = Instant::now();
-            let load = || {
-                let file = File::open(dir.join(FILE))?;
-                let len = file.metadata()?.len();
-                Table::load(dir, BufReader::with_capacity(1 << 20, file), len)
-            };
-            let table = match load() {
-                Ok(table) => {
-                    tracing::info!(entries = table.entries.len(), mib = table.bytes >> 20,
-                        ms = began.elapsed().as_millis() as u64, "Samogon: startup pack loaded");
-                    table
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Table::default(),
-                Err(e) => {
-                    tracing::warn!(error = %e, "Samogon: invalid startup pack, falling back to individual blobs");
-                    Table::default()
-                }
-            };
+            // The large pack can use the SSD directory checked when
+            // initializing the shader cache. No new standalone path variable.
+            let fast = (budget == LARGE)
+                .then(larp_pipeline::Cache::shader_preload_dir)
+                .flatten();
+            let table = Table::open(dir, budget, fast);
             Mutex::new(Some(table))
         });
         let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
@@ -205,7 +259,7 @@ impl Pack {
         let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
         let Some(table) = guard.as_mut() else { return };
         match data {
-            Some(data) => table.insert(k, data, LIMIT),
+            Some(data) => table.insert(k, data, table.budget),
             None => table.remove(&k),
         }
     }
@@ -253,14 +307,15 @@ impl Snapshot {
     }
 
     fn publish(&self) -> io::Result<()> {
-        let tmp = self.dir.join(format!("{FILE}.{}.tmp", std::process::id()));
+        let storage = self.table.fast.as_ref().unwrap_or(&self.dir);
+        let tmp = storage.join(format!("{FILE}.{}.tmp", std::process::id()));
         let mut file = File::options().create_new(true).write(true).open(&tmp)?;
         let save = self
             .table
             .save(&self.dir, BufWriter::with_capacity(1 << 20, &mut file))
             .and_then(|_| file.sync_data());
         drop(file);
-        let done = save.and_then(|_| std::fs::rename(&tmp, self.dir.join(FILE)));
+        let done = save.and_then(|_| std::fs::rename(&tmp, storage.join(FILE)));
         if done.is_err() {
             let _ = std::fs::remove_file(tmp);
         }
@@ -288,7 +343,7 @@ mod tests {
     fn only_a_whole_file_in_its_original_device_scope_can_supply_data() {
         let (table, data) = example();
         let read = |dir: &str, data: &[u8]| {
-            Table::load(Path::new(dir), Cursor::new(data), data.len() as u64)
+            Table::load(Path::new(dir), Cursor::new(data), data.len() as u64, LIMIT)
         };
         let scope = "adapter1-driver2-plain";
         let loaded = read(scope, &data).unwrap();
@@ -310,7 +365,56 @@ mod tests {
         let mut padded = data.clone();
         padded.push(0);
         assert!(read(scope, &padded).is_err());
-        assert!(Table::load(Path::new(scope), Cursor::new(&data), u64::MAX).is_err());
+        assert!(Table::load(Path::new(scope), Cursor::new(&data), u64::MAX, LIMIT).is_err());
+    }
+
+    #[test]
+    fn large_needs_an_explicit_option_and_real_memory_headroom() {
+        let gb = 1u64 << 30;
+        assert_eq!(cap(false, true, 16 * gb, 32 * gb), 0);
+        assert_eq!(cap(true, true, 2 * gb, 32 * gb), 0);
+        assert_eq!(cap(true, true, 9 * gb, 5 * gb), 0);
+        assert_eq!(cap(true, false, 8 * gb, 10 * gb), LIMIT);
+        assert_eq!(cap(true, true, 4 * gb, 10 * gb), LIMIT);
+        assert_eq!(cap(true, true, 5 * gb, 7 * gb), LIMIT);
+        assert_eq!(cap(true, true, 5 * gb, 8 * gb), LARGE);
+        let (table, data) = example();
+        let scope = Path::new("adapter1-driver2-plain");
+        let read = |cap| Table::load(scope, Cursor::new(&data), data.len() as u64, cap);
+        assert!(read(table.bytes - 1).is_err());
+        assert_eq!(read(table.bytes).unwrap().entries, table.entries);
+    }
+
+    #[test]
+    fn secondary_file_falls_back_to_matching_package_then_checks_scope_on_reopen() {
+        let root = std::env::temp_dir().join(format!(
+            "samogon-start-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let slow = root.join("adapter-driver-plain");
+        let fast = root.join("local");
+        std::fs::create_dir(&slow).unwrap();
+        std::fs::create_dir(&fast).unwrap();
+        let (table, _) = example();
+        table.save(&slow, File::create(slow.join(FILE)).unwrap()).unwrap();
+        std::fs::write(fast.join(FILE), b"truncated").unwrap();
+        let seed = Table::open(&slow, LARGE, Some(fast.clone()));
+        assert_eq!(seed.entries, table.entries);
+        Snapshot { dir: slow.clone(), table: seed }.publish().unwrap();
+        std::fs::remove_file(slow.join(FILE)).unwrap();
+        let loaded = Table::open(&slow, LARGE, Some(fast.clone()));
+        assert_eq!(loaded.entries, table.entries);
+        assert!(!loaded.should_write());
+        for other in ["other-device", "other-driver", "adapter-driver-pix"] {
+            let check = Table::open(&root.join(other), LARGE, Some(fast.clone()));
+            assert!(check.entries.is_empty());
+        }
+        std::fs::remove_file(fast.join(FILE)).unwrap();
+        std::fs::remove_dir(fast).unwrap();
+        std::fs::remove_dir(slow).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

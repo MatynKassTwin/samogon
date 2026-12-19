@@ -15,9 +15,15 @@ fn choose(
     }
     match setting {
         "2x1" => D3D12_SHADING_RATE_2X1,
-        "2x2" => D3D12_SHADING_RATE_2X2,
+        "2x2" | "wide" => D3D12_SHADING_RATE_2X2,
         _ => D3D12_SHADING_RATE_1X1,
     }
+}
+
+pub(crate) fn extended() -> bool {
+    static WIDE: OnceLock<bool> = OnceLock::new();
+    *WIDE.get_or_init(|| cfg!(windows) && std::env::var_os("SAMOGON_MENU").is_some()
+        && std::env::var("SAMOGON_VRS").as_deref() == Ok("wide"))
 }
 
 fn configured() -> D3D12_SHADING_RATE {
@@ -26,7 +32,7 @@ fn configured() -> D3D12_SHADING_RATE {
         let desktop =
             cfg!(windows) && std::env::var_os("SAMOGON_MENU").is_some() && !crate::host::on_wine();
         let name = std::env::var("SAMOGON_VRS").unwrap_or_default();
-        if !desktop || !matches!(name.as_str(), "2x1" | "2x2") {
+        if !desktop || !matches!(name.as_str(), "2x1" | "2x2" | "wide") {
             return D3D12_SHADING_RATE_1X1;
         }
         let Some(host) = crate::host::host_if_initialized() else {
@@ -81,22 +87,31 @@ impl Drop for Surface<'_> {
 #[inline]
 pub(crate) fn begin<'a>(
     list: &'a HostList,
-    surface: bool,
+    targets: u8,
     viewports: &[D3D12_VIEWPORT],
 ) -> Option<Surface<'a>> {
-    if !surface {
+    if targets == 0 {
         return None;
     }
     let rate = configured();
     if rate == D3D12_SHADING_RATE_1X1 || !main_view(viewports) {
         return None;
     }
-    static FIRST: Once = Once::new();
-    FIRST.call_once(|| {
+    // Auxiliary passes are opt-in and must be at the actual render size.
+    // Avoid reflection atlases and layers rendered at the output resolution.
+    if targets != 6 {
+        let [w, h] = crate::dlss::last_render_extent();
+        if viewports[0].Width != w as f32 || viewports[0].Height != h as f32 {
+            return None;
+        }
+    }
+    static FIRST: [Once; 3] = [const { Once::new() }; 3];
+    let index = match targets { 6 => 0, 3 => 1, 2 => 2, _ => return None };
+    FIRST[index].call_once(|| {
         tracing::info!(
-            "Samogon VRS: shading opaque surfaces at {}x{} viewport",
+            "Samogon VRS: shading opaque surfaces at {}x{} viewport targets={}",
             viewports[0].Width,
-            viewports[0].Height
+            viewports[0].Height, targets
         )
     });
     // SAFETY: an open graphics list on a tier 1+ device. No per-primitive
@@ -116,6 +131,8 @@ mod tests {
         ] {
             assert_eq!(choose(true, tier, "2x1"), D3D12_SHADING_RATE_2X1);
             assert_eq!(choose(true, tier, "2x2"), D3D12_SHADING_RATE_2X2);
+            assert_eq!(choose(true, tier, "wide"), D3D12_SHADING_RATE_2X2);
+            assert_eq!(choose(false, tier, "wide"), D3D12_SHADING_RATE_1X1);
             for name in ["", "4x4", "off", "automatic"] {
                 assert_eq!(choose(true, tier, name), D3D12_SHADING_RATE_1X1);
             }

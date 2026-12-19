@@ -324,7 +324,7 @@ fn permits(offers: &larp_gpu::dlssfg::MenuOffers, target: Target, value: Option<
             None => offers.upscalers[1] || offers.upscalers[2], // automatic: DLSS or FSR
             Some(v) => offers.upscalers.get(v as usize).copied().unwrap_or(true),
         },
-        Target::UpscalerScale => !offers.fast || (0.5..=0.8).contains(&value.unwrap_or(0.5)),
+        Target::UpscalerScale => !offers.fast || (0.42..=0.8).contains(&value.unwrap_or(0.5)),
         Target::FrameGenerator => offers.generators.get(value.unwrap_or(0.0) as usize).copied().unwrap_or(true),
         Target::FrameGeneration => value.unwrap_or(0.0) <= f64::from(offers.most),
         _ => true,
@@ -365,7 +365,7 @@ fn advance(
     def: &larp_game::settings::Setting, limits: Option<&larp_gpu::dlssfg::MenuOffers>,
     from: usize, back: bool, keep: Option<(Pick, Pick)>,
 ) -> usize {
-    step(from, def.choices.len() + 1, back, |i| {
+    let allowed = |i: usize| {
         let Some(caps) = limits else { return true };
         let p = pick(i);
         if let Some((wanted, running)) = keep {
@@ -377,7 +377,18 @@ fn advance(
             return false;
         }
         permits(caps, def.target, p.map(|k| def.choices[k].value))
-    })
+    };
+    let n = def.choices.len() + 1;
+    // The ini/translated choices keep their indices. On the quick panel
+    // cycle scales by size. Leave the full list and all CLI callers alone.
+    if def.target == Target::UpscalerScale && limits.is_some_and(|caps| caps.fast) && keep.is_none() {
+        let mut order: Vec<_> = (0..n).collect();
+        order[1..].sort_by(|&a, &b| def.choices[b-1].value.total_cmp(&def.choices[a-1].value));
+        if let Some(at) = order.iter().position(|&i| i == from) {
+            return order[step(at, n, back, |idx| allowed(order[idx]))];
+        }
+    }
+    step(from, n, back, allowed)
 }
 
 pub(super) fn explain_options(s: &State, o: usize, options: &mut [(String, bool)]) {
@@ -430,7 +441,11 @@ fn desktop_pickers_skip_missing_runtimes_and_keep_original_indices() {
     assert!(permits(&caps, Target::FrameGeneration, Some(2.0)));
     assert!(!permits(&caps, Target::FrameGeneration, Some(3.0)));
     assert_eq!(next(Target::FrameGeneration, 2.0, false), Some(0.0));
-    assert_eq!(next(Target::UpscalerScale, 0.5, false), Some(0.8));
+    assert_eq!(next(Target::UpscalerScale, 0.5, false), Some(0.42));
+    assert_eq!(next(Target::UpscalerScale, 0.42, false), Some(0.8));
+    assert_eq!(next(Target::UpscalerScale, 0.8, true), Some(0.42));
+    assert!(!permits(&caps, Target::UpscalerScale, Some(0.9)));
+    assert!(!permits(&caps, Target::UpscalerScale, Some(1.0/3.0)));
     assert_eq!(next(Target::UpscalerScale, 0.8, false), Some(0.77));
     assert_eq!(next(Target::UpscalerScale, 0.77, false), Some(2.0 / 3.0));
     assert_eq!(step(3, 7, false, |_| false), 3);
@@ -444,6 +459,7 @@ fn desktop_pickers_skip_missing_runtimes_and_keep_original_indices() {
     assert_eq!(advance(def, Some(&caps), 0, false, Some((Some(0), None))), 1);
     assert_eq!(advance(def, Some(&caps), 1, true, Some((Some(0), None))), 0);
     // Different model or an ordinary CLI run: the original options return.
+    assert!(permits(&all, Target::UpscalerScale, Some(0.9)));
     for limits in [Some(&all), None] {
         assert_eq!(advance(def, limits, 0, false, None), 1);
         assert_eq!(advance(def, limits, 5, false, None), 6);

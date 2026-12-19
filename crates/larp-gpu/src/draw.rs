@@ -363,7 +363,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 #[derive(Default)]
 pub(crate) struct State {
     hud_radar_group: u8,
-    opaque_surface: bool,
+    opaque_targets: u8,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -2356,7 +2356,7 @@ impl State {
         use crate::host::Reuse;
         let State {
             hud_radar_group,
-            opaque_surface,
+            opaque_targets,
             pipeline,
             heaps,
             graphics,
@@ -2417,7 +2417,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         *hud_radar_group = 0;
-        *opaque_surface = false;
+        *opaque_targets = 0;
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -3166,7 +3166,9 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
-        self.opaque_surface = p.opaque_surface && self.depth != 0 && self.targets.len() == 6;
+        self.opaque_targets = if self.depth != 0 && self.targets.len() == usize::from(p.opaque_targets) {
+            p.opaque_targets
+        } else { 0 };
         if !self.input_buffers(list, p.slots, indexed) {
             return false;
         }
@@ -5246,7 +5248,7 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    let rate = crate::surface_rate::begin(list, self.opaque_surface, &self.viewports);
+                    let rate = crate::surface_rate::begin(list, self.opaque_targets, &self.viewports);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     drop(rate);
@@ -6640,7 +6642,7 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
-            let rate = crate::surface_rate::begin(list, self.opaque_surface, &self.viewports);
+            let rate = crate::surface_rate::begin(list, self.opaque_targets, &self.viewports);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6942,7 +6944,7 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
-            let rate = crate::surface_rate::begin(list, self.opaque_surface, &self.viewports);
+            let rate = crate::surface_rate::begin(list, self.opaque_targets, &self.viewports);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -7162,7 +7164,7 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
-        let rate = crate::surface_rate::begin(list, kind != DISPATCH && self.opaque_surface, &self.viewports);
+        let rate = crate::surface_rate::begin(list, if kind == DISPATCH { 0 } else { self.opaque_targets }, &self.viewports);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {

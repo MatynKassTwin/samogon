@@ -18,13 +18,13 @@ internal sealed class Session {
     internal readonly Tuning Tune=new Tuning();
     internal int[] Pick = new int[8];
     internal static readonly string[] Names = {"Баланс", "Качество", "Лёгкий"};
-    internal static readonly string[] Sizes = {"960 × 544", "1120 × 624", "1280 × 720", "1472 × 832", "1536 × 864", "1728 × 976"};
-    internal static readonly string[] Scale = {"0.5","0.58","quality","0.77","0.8","0.9"};
-    internal static readonly string[] Height = {"544","624","720","832","864","976"};
+    internal static readonly string[] Sizes = {"960 × 544", "1120 × 624", "1280 × 720", "1472 × 832", "1536 × 864", "1728 × 976", "800 × 448"};
+    internal static readonly string[] Scale = {"0.5","0.58","quality","0.77","0.8","0.9","0.42"};
+    internal static readonly string[] Height = {"544","624","720","832","864","976","448"};
     internal static readonly string[] Labels = {"Масштаб рендера", "Генерация кадров", "Освещение", "Размытие в движении",
         "Текстуры", "Бюджет подгрузки", "Целевой базовый FPS", "Панель по F9"};
     internal static readonly string[][] Options = {
-        new [] {"50%  ·  960 × 544","58%  ·  1120 × 624","67%  ·  1280 × 720","77%  ·  1472 × 832","80%  ·  1536 × 864","90%  ·  1728 × 976  ·  Кубический"},
+        new [] {"50%  ·  960 × 544","58%  ·  1120 × 624","67%  ·  1280 × 720","77%  ·  1472 × 832","80%  ·  1536 × 864","90%  ·  1728 × 976  ·  Кубический","42%  ·  800 × 448  ·  Турбо"},
         new [] {"Без генерации","ChanceFrame 2×","ChanceFrame 3×","MVFG 2×","MVFG 3×"},
         new [] {"Простой свет","Динамический свет","Без замен шейдеров"},
         new [] {"Выключено","Лёгкое  ·  25%","Из настроек игры"},

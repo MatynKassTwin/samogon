@@ -39,7 +39,8 @@ internal static class SessionTests {
         Check(shaders!=Session.ShaderFolder(s.Root,Path.Combine(s.Root,"other")),"shader roots isolated");
         Check(Path.GetFileName(shaders)=="shaders"&&shaders.StartsWith(s.Root),"shader folder");
         // dlss::render_size rounds the f32 scale on a 16-pixel grid.
-        float[] scales={0.5f,0.58f,2f/3f,0.77f,0.8f,0.9f};
+        float[] scales={0.5f,0.58f,2f/3f,0.77f,0.8f,0.9f,0.42f};
+        Check(Session.Options[0].Length==scales.Length,"scale option count");
         for(int i=0;i<scales.Length;i++){
             int w=(int)Math.Floor(1920.0*scales[i]/16+0.5)*16;
             int h=(int)Math.Floor(1080.0*scales[i]/16+0.5)*16;
@@ -52,12 +53,12 @@ internal static class SessionTests {
             Check(s.Problem()==null,"valid profile");
             Launch(s);
         }
-        for(int a=0;a<6;a++)for(int b=0;b<5;b++)for(int c=0;c<3;c++)for(int d=0;d<2;d++){
+        for(int a=0;a<scales.Length;a++)for(int b=0;b<5;b++)for(int c=0;c<3;c++)for(int d=0;d<2;d++){
             s.Pick=new[]{a,b,c,a%3,b%3,c,(b+c)%3,(a+c)%3};
             s.Reserve=d==1; s.Detailed=(a+d)%2==1;s.Stripes=(b+c)%2==0;
             var ps=s.Plan(); var e=ps.EnvironmentVariables;
             Check(e["LARP_UPSCALER"]=="chancescale" && e["LARP_RESOLUTION"]=="1080p","upscale");
-            Check(e["LARP_UPSCALER_SCALE"]==new[]{"0.5","0.58","quality","0.77","0.8","0.9"}[a],"scale");
+            Check(e["LARP_UPSCALER_SCALE"]==new[]{"0.5","0.58","quality","0.77","0.8","0.9","0.42"}[a],"scale");
             Check(e["LARP_FRAME_GENERATOR"]==(b<=2?"chanceframe":"mvfg"),"generator");
             Check(e["LARP_FRAME_GENERATION"]==new[]{"off","2x","3x","2x","3x"}[b],"factor");
             Check(e["LARP_FRAME_RATE"]==(s.Reserve?"30":new[]{"30","40","60"}[(b+c)%3]),"fps");
@@ -90,7 +91,7 @@ internal static class SessionTests {
             Check(s.Plan().EnvironmentVariables["LARP_PACE_FPS"]=="desktop","adaptive pacing");
         }
         s.Preset(0);
-        Console.WriteLine("PASS 3 presets, 180 plan combinations, 6 synthetic cmd launches, 40 pacing pairs");
+        Console.WriteLine("PASS 3 presets, 210 plan combinations, 6 synthetic cmd launches, 40 pacing pairs");
     }
     static void TuningOptions(Session s) {
         int count=0;

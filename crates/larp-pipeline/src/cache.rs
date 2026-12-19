@@ -73,6 +73,12 @@ impl Cache {
         Self::get_at(self.path_for(&key), key, converter, input)
     }
 
+    /// Only a live, initialized desktop front can host a secondary startup pack.
+    /// The caller still has to verify the original package and device scope.
+    pub fn shader_preload_dir() -> Option<PathBuf> {
+        shader_front::Front::startup_root()
+    }
+
     /// Stop promoting shader entries before input is released to the title.
     /// A fast hit remains available during gameplay.
     pub fn end_shader_preload() {
