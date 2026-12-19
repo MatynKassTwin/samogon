@@ -21,19 +21,43 @@ const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const SLOT: u32 = 5;
 const SLOTS: u32 = 64;
 
-fn strength() -> f32 {
-    static LEVEL: OnceLock<f32> = OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        if cfg!(windows) && std::env::var_os("SAMOGON_MENU").is_some() && !crate::host::on_wine() {
+fn chosen() -> &'static AtomicU32 {
+    static LEVEL: OnceLock<AtomicU32> = OnceLock::new();
+    LEVEL.get_or_init(|| {
+        let level = if cfg!(windows)
+            && std::env::var_os("SAMOGON_MENU").is_some()
+            && !crate::host::on_wine()
+        {
             match std::env::var("SAMOGON_STABILITY").as_deref() {
-                Ok("gentle") => 0.44,
-                Ok("steady") => 0.70,
-                _ => 0.0,
+                Ok("gentle") => 1,
+                Ok("steady") => 2,
+                _ => 0,
             }
         } else {
-            0.0
-        }
+            0
+        };
+        AtomicU32::new(level)
     })
+}
+
+const LEVELS: [f32; 3] = [0.0, 0.44, 0.70];
+
+pub fn stability_mode() -> usize {
+    chosen().load(Relaxed) as usize
+}
+
+pub fn set_stability_mode(level: usize) {
+    if level < LEVELS.len()
+        && cfg!(windows)
+        && std::env::var("SAMOGON_MENU").as_deref() == Ok("1")
+        && !crate::host::on_wine()
+    {
+        chosen().store(level as u32, Relaxed);
+    }
+}
+
+fn strength() -> f32 {
+    LEVELS[stability_mode()]
 }
 
 pub(crate) fn enabled() -> bool {
@@ -65,7 +89,13 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 }
 
 pub(crate) fn warm(device: &ID3D12Device) {
-    if enabled() {
+    if enabled()
+        || (cfg!(windows)
+            && std::env::var("SAMOGON_MENU").as_deref() == Ok("1")
+            && !crate::host::on_wine())
+    {
+        // Prepare the pipeline in the existing background warmup. The
+        // actual textures are only allocated when the effect is wanted.
         let _ = pass(device);
     }
 }
@@ -257,6 +287,13 @@ struct Pair {
 pub(crate) struct History {
     pair: Option<Pair>,
     failed: bool,
+}
+
+/// Drop old history at the next dispatch after a live switch to off,
+/// or a frame whose inputs cannot be used. The recorded lists keep
+/// their own references until the GPU has finished with the textures.
+pub(crate) fn discard(h: &Mutex<History>) {
+    h.lock().unwrap_or_else(|e| e.into_inner()).pair = None;
 }
 
 pub(crate) struct Frame {

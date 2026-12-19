@@ -112,7 +112,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+sdr_stripes", "+graphics_preset"]),
+            ("look.section.detail", &["taa", "texture_detail", "+sdr_stripes", "+samogon_stability", "+samogon_vrs", "+graphics_preset"]),
         ],
     ),
     (
@@ -153,7 +153,7 @@ fn untested_tab(key: &str) -> usize {
 const QUICK: &[(&str, &[&str])] = &[
     ("look.section.upscaler", &["upscaler_mode", "upscaler", "upscaler_sharpening"]),
     ("look.section.generation", &["frame_generation", "frame_generator", "frame_rate"]),
-    ("look.section.detail", &["motion_blur", "texture_detail", "+sdr_stripes", "+panel_shown"]),
+    ("look.section.detail", &["motion_blur", "texture_detail", "+sdr_stripes", "+panel_shown", "+samogon_stability", "+samogon_vrs"]),
 ];
 
 /// Every option has a home in the full layout, independent of shortcuts.
@@ -196,7 +196,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return Some(Item::KeyboardDriving);
                             }
                             if let Some(key) = k.strip_prefix('+') {
-                                return super::extra::start(key).map(Item::Start);
+                                return super::extra::visible_start(key).map(Item::Start);
                             }
                             if k == "*console" {
                                 return Some(Item::Console);
@@ -233,7 +233,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                 items: keys
                     .iter()
                     .filter_map(|&key| match key.strip_prefix('+') {
-                        Some(start) => super::extra::start(start).map(Item::Start),
+                        Some(start) => super::extra::visible_start(start).map(Item::Start),
                         None => find(key).filter(|&o| s.opts[o].def.page == Page::Picture).map(Item::Opt),
                     })
                     .collect(),
@@ -791,7 +791,7 @@ fn view(s: &State) -> View {
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
-            ) || o.key.starts_with("panel_")
+            ) || super::extra::live_effect(o.key) || o.key.starts_with("panel_")
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
             {
                 Vec::new()
@@ -1866,6 +1866,22 @@ mod tests {
         screenshot("upscale.ppm");
         press(LEFT);
         assert!(!larp_gpu::planes::repair_requested());
+        let before = std::fs::read_to_string(&path).unwrap();
+        press(DOWN);
+        let stability = larp_gpu::stability_mode();
+        press(RIGHT);
+        assert_eq!(larp_gpu::stability_mode(), (stability + 1) % 3);
+        screenshot("stability.ppm");
+        press(LEFT);
+        assert_eq!(larp_gpu::stability_mode(), stability);
+        press(DOWN);
+        let rate = larp_gpu::surface_mode();
+        press(RIGHT);
+        assert_eq!(larp_gpu::surface_mode(), (rate + 1) % 4);
+        screenshot("surfaces.ppm");
+        press(LEFT);
+        assert_eq!(larp_gpu::surface_mode(), rate);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         press(NEXT_PAGE);
         press(RIGHT);
         assert!(std::fs::read_to_string(&path).unwrap().contains("frame_generation = 3x"));

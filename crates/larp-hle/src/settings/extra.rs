@@ -128,6 +128,18 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_PERF_OVERLAY"),
     },
     Start { key: "sdr_stripes", store: Store::Menu, values: OFF_ON, first: None },
+    Start {
+        key: "samogon_stability",
+        store: Store::Menu,
+        values: &[("off", "menu.choice.off"), ("gentle", "look.samogon.gentle"), ("steady", "look.samogon.steady")],
+        first: None,
+    },
+    Start {
+        key: "samogon_vrs",
+        store: Store::Menu,
+        values: &[("off", "menu.choice.off"), ("2x1", "2×1"), ("2x2", "2×2"), ("wide", "look.samogon.wide")],
+        first: None,
+    },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "panel_shown",
@@ -194,6 +206,19 @@ pub(super) const STARTS: &[Start] = &[
         first: None,
     },
 ];
+
+/// Session effects use launcher defaults at every boot. Keep them out
+/// of CLI profiles, exports and locked desktop menus.
+pub(super) fn live_effect(key: &str) -> bool {
+    matches!(key, "samogon_vrs" | "samogon_stability")
+}
+
+pub(super) fn visible_start(key: &str) -> Option<usize> {
+    if live_effect(key) && (!cfg!(windows) || std::env::var("SAMOGON_MENU").as_deref() != Ok("1")) {
+        return None;
+    }
+    start(key)
+}
 
 pub(super) fn start(key: &str) -> Option<usize> {
     STARTS.iter().position(|s| s.key == key)
@@ -287,6 +312,12 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         return usize::from(performance_backup_available(s));
     }
     let o = &STARTS[i];
+    if o.key == "samogon_stability" {
+        return larp_gpu::stability_mode();
+    }
+    if o.key == "samogon_vrs" {
+        return larp_gpu::surface_mode();
+    }
     if o.key == "sdr_stripes" {
         return usize::from(larp_gpu::planes::repair_requested());
     }
@@ -328,6 +359,15 @@ pub fn set_by_menu(var: &'static str) {
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
+    if live_effect(o.key) {
+        if o.key == "samogon_vrs" {
+            larp_gpu::set_surface_mode(to);
+        } else {
+            larp_gpu::set_stability_mode(to);
+        }
+        println!("settings       menu: {} -> {value}", o.key);
+        return;
+    }
     if o.key == "sdr_stripes" {
         larp_gpu::planes::ask_repair(to == 1);
         println!("settings       menu: sdr_stripes -> {value}");

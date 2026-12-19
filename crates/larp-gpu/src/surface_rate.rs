@@ -2,7 +2,7 @@
 //! render-target size, the graphics PSO or the pipeline cache identity. Only
 //! the base rate is used, so tier 1 devices need no shading-rate image.
 use crate::host::HostList;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Once, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -21,26 +21,60 @@ fn choose(
     }
 }
 
-pub(crate) fn extended() -> bool {
-    static WIDE: OnceLock<bool> = OnceLock::new();
-    *WIDE.get_or_init(|| {
-        cfg!(windows)
+const NAMES: [&str; 4] = ["off", "2x1", "2x2", "wide"];
+
+fn selected() -> &'static AtomicU8 {
+    static INITIAL: OnceLock<AtomicU8> = OnceLock::new();
+    INITIAL.get_or_init(|| {
+        let v = std::env::var("SAMOGON_VRS").unwrap_or_default();
+        let initial = if cfg!(windows)
             && std::env::var_os("SAMOGON_MENU").is_some()
-            && std::env::var("SAMOGON_VRS").as_deref() == Ok("wide")
+            && !crate::host::on_wine()
+        {
+            NAMES.iter().position(|&n| n == v).unwrap_or(0)
+        } else {
+            0
+        };
+        AtomicU8::new(initial as u8)
     })
 }
 
-fn configured() -> D3D12_SHADING_RATE {
-    static RATE: OnceLock<D3D12_SHADING_RATE> = OnceLock::new();
-    *RATE.get_or_init(|| {
-        let desktop =
-            cfg!(windows) && std::env::var_os("SAMOGON_MENU").is_some() && !crate::host::on_wine();
-        let name = std::env::var("SAMOGON_VRS").unwrap_or_default();
-        if !desktop || !matches!(name.as_str(), "2x1" | "2x2" | "wide") {
-            return D3D12_SHADING_RATE_1X1;
-        }
+pub fn surface_mode() -> usize {
+    selected().load(Relaxed) as usize
+}
+
+/// Only the live desktop menu changes this. Do not write to the shell
+/// environment or rebuild a PSO. Always retain the hardware gate.
+pub fn set_surface_mode(level: usize) {
+    if level < NAMES.len()
+        && cfg!(windows)
+        && std::env::var("SAMOGON_MENU").as_deref() == Ok("1")
+        && !crate::host::on_wine()
+    {
+        selected().store(level as u8, Relaxed);
+    }
+}
+
+pub(crate) fn extended() -> bool {
+    static WIDE: OnceLock<bool> = OnceLock::new();
+    // A user can select the wider scope after these PSOs were built.
+    // Mark eligible ones now; the actual rate is chosen on every draw.
+    *WIDE.get_or_init(|| {
+        cfg!(windows)
+            && std::env::var_os("SAMOGON_MENU").is_some()
+            && (std::env::var("SAMOGON_MENU").as_deref() == Ok("1")
+                || std::env::var("SAMOGON_VRS").as_deref() == Ok("wide"))
+    })
+}
+
+fn configured(level: usize, targets: u8) -> D3D12_SHADING_RATE {
+    if level == 0 || (targets != 6 && level != 3) {
+        return D3D12_SHADING_RATE_1X1;
+    }
+    static TIER: OnceLock<D3D12_VARIABLE_SHADING_RATE_TIER> = OnceLock::new();
+    let tier = TIER.get_or_init(|| {
         let Some(host) = crate::host::host_if_initialized() else {
-            return D3D12_SHADING_RATE_1X1;
+            return D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
         };
         let mut info = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
         // SAFETY: the feature, buffer and its size describe OPTIONS6.
@@ -53,17 +87,19 @@ fn configured() -> D3D12_SHADING_RATE {
         };
         if result.is_err() {
             tracing::info!("Samogon VRS: query failed, using 1x1");
-            return D3D12_SHADING_RATE_1X1;
+            return D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
         }
-        let rate = choose(desktop, info.VariableShadingRateTier, &name);
+        let name = NAMES[level];
+        let rate = choose(true, info.VariableShadingRateTier, name);
         tracing::info!(
             "Samogon VRS: requested={} tier={} base_rate={}",
             name,
             info.VariableShadingRateTier.0,
             rate.0
         );
-        rate
-    })
+        info.VariableShadingRateTier
+    });
+    choose(true, *tier, NAMES[level])
 }
 
 fn main_view(viewports: &[D3D12_VIEWPORT]) -> bool {
@@ -81,11 +117,12 @@ fn main_view(viewports: &[D3D12_VIEWPORT]) -> bool {
 /// recorder at a time; the flag is atomic because HostList is also shared
 /// with code that retires completed lists. A new list starts at 1x1.
 #[derive(Default)]
-pub(crate) struct Recorded(AtomicBool);
+pub(crate) struct Recorded(AtomicU8);
 
 impl Recorded {
     #[inline]
-    fn change(&self, coarse: bool) -> bool {
+    fn change(&self, rate: D3D12_SHADING_RATE) -> bool {
+        let coarse = rate.0 as u8;
         if self.0.load(Relaxed) == coarse {
             return false;
         }
@@ -94,7 +131,7 @@ impl Recorded {
     }
 
     pub(crate) fn reset(&self) {
-        self.0.store(false, Relaxed);
+        self.0.store(D3D12_SHADING_RATE_1X1.0 as u8, Relaxed);
     }
 }
 
@@ -121,7 +158,7 @@ pub(crate) fn report() {
 /// passes or lending the list to another implementation.
 #[inline]
 pub(crate) fn full(list: &HostList) {
-    if list.surface_rate.change(false) {
+    if list.surface_rate.change(D3D12_SHADING_RATE_1X1) {
         // SAFETY: this open list has accepted a coarse rate, hence
         // is a direct list on a tier 1+ device.
         unsafe { list.list7.RSSetShadingRate(D3D12_SHADING_RATE_1X1, None) };
@@ -139,7 +176,7 @@ pub(crate) fn apply(list: &HostList, targets: u8, viewports: &[D3D12_VIEWPORT]) 
     if targets == 0 {
         return full(list);
     }
-    let rate = configured();
+    let rate = configured(surface_mode(), targets);
     if rate == D3D12_SHADING_RATE_1X1 || !main_view(viewports) {
         return full(list);
     }
@@ -168,7 +205,7 @@ pub(crate) fn apply(list: &HostList, targets: u8, viewports: &[D3D12_VIEWPORT]) 
     });
     // SAFETY: an open graphics list on a tier 1+ device. No per-primitive
     // combiner or shading-rate image, only the tier 1 base rates.
-    let changed = list.surface_rate.change(true);
+    let changed = list.surface_rate.change(rate);
     if changed {
         unsafe { list.list7.RSSetShadingRate(rate, None) };
     }
@@ -207,20 +244,25 @@ mod tests {
     fn adjacent_draws_reuse_only_their_own_lists_rate() {
         let first = Recorded::default();
         let other = Recorded::default();
-        assert!(!first.change(false));
-        assert!(first.change(true));
+        assert!(!first.change(D3D12_SHADING_RATE_1X1));
+        assert!(first.change(D3D12_SHADING_RATE_2X2));
         for _ in 0..100 {
-            assert!(!first.change(true));
-            assert!(!other.change(false));
+            assert!(!first.change(D3D12_SHADING_RATE_2X2));
+            assert!(!other.change(D3D12_SHADING_RATE_1X1));
         }
-        assert!(other.change(true));
-        assert!(first.change(false)); // private depth pass
-        assert!(!first.change(false));
-        assert!(first.change(true));
+        assert!(other.change(D3D12_SHADING_RATE_2X2));
+        assert!(first.change(D3D12_SHADING_RATE_2X1));
+        assert!(!first.change(D3D12_SHADING_RATE_2X1));
+        assert_eq!(configured(2, 3), D3D12_SHADING_RATE_1X1);
+        assert_eq!(configured(1, 2), D3D12_SHADING_RATE_1X1);
+        assert_eq!(configured(0, 6), D3D12_SHADING_RATE_1X1);
+        assert!(first.change(D3D12_SHADING_RATE_1X1)); // private depth pass
+        assert!(!first.change(D3D12_SHADING_RATE_1X1));
+        assert!(first.change(D3D12_SHADING_RATE_2X2));
         first.reset(); // list split or reuse
-        assert!(!first.change(false));
-        assert!(first.change(true));
-        assert!(other.change(false));
+        assert!(!first.change(D3D12_SHADING_RATE_1X1));
+        assert!(first.change(D3D12_SHADING_RATE_2X2));
+        assert!(other.change(D3D12_SHADING_RATE_1X1));
     }
     #[test]
     fn single_main_view_only() {

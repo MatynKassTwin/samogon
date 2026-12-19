@@ -81,6 +81,8 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod surface_rate;
+pub use surface_rate::{set_surface_mode, surface_mode};
+pub use stabilize::{set_stability_mode, stability_mode};
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;

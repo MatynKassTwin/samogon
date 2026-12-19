@@ -1726,6 +1726,7 @@ fn dispatch_chance(ctx: &Context, desc: *const u8, title_list: This, d: &ChanceI
                 exposure: read(desc, 0x194),
             })
         } else {
+            crate::stabilize::discard(&ctx.stability);
             None
         };
         let result = crate::chancescale::record(list, filtered.as_ref().unwrap_or(color), out, d.render, d.upscale, hdr);
