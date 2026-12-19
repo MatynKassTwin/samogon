@@ -1468,11 +1468,22 @@ const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
 /// The menu's hold ended: opens the world-load window ([`in_world_load`]).
 /// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
-fn note_hold_ended() {
-    super::blobs::discard_warm_index();
+fn note_hold_ended(clock: bool) -> Option<Instant> {
+    let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+    let world = clock
+        && keep_world_load()
+        && !preload
+        && PHASES_HOOKED.load(Ordering::Relaxed)
+        && !PHASES_DONE.load(Ordering::Relaxed);
+    let late = super::blobs::discard_warm_index(world);
     if keep_world_load() {
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
+    late.then(Instant::now)
+}
+
+fn close_world_pack(elapsed: Duration, phases_done: bool, headroom: bool) -> bool {
+    phases_done || !headroom || elapsed >= Duration::from_secs(75)
 }
 
 /// Called when the detour of the title's render-phase build is placed.
@@ -1686,10 +1697,19 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
+        let mut pack_since: Option<Instant> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            // The title can stay in a menu indefinitely. Release on the
+            // progress thread, never on a draw, even if no world starts.
+            if let Some(start) = pack_since
+                && close_world_pack(start.elapsed(), PHASES_DONE.load(Ordering::Relaxed), super::blobs::room_for_world())
+            {
+                pack_since = None;
+                super::blobs::finish_pack();
+            }
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
@@ -1717,7 +1737,7 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    note_hold_ended();
+                    pack_since = note_hold_ended(true);
                     HOLD.store(false, Ordering::Relaxed);
                     super::blobs::checkpoint_warmup();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
@@ -1773,7 +1793,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        note_hold_ended();
+        let _ = note_hold_ended(false);
         HOLD.store(false, Ordering::Relaxed);
     }
 }
@@ -2674,6 +2694,16 @@ mod tests {
         assert!(!queue_skips_warmed(false, true));
         assert!(queue_skips_warmed(true, false));
         assert!(!queue_skips_warmed(true, true));
+    }
+
+    #[test]
+    fn world_pack_is_bounded_even_when_the_title_stays_in_a_menu() {
+        let close = |seconds, done, room| super::close_world_pack(std::time::Duration::from_secs(seconds), done, room);
+        assert!(!close(0, false, true));
+        assert!(!close(74, false, true));
+        assert!(close(75, false, true));
+        assert!(close(1, true, true));
+        assert!(close(1, false, false));
     }
 
     #[test]

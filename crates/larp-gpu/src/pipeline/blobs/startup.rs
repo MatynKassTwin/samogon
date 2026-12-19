@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -226,9 +227,34 @@ pub(super) struct Pack {
     // At most one sequential read, never under the pending blob map lock.
     // None is final, even if a late worker races the end of the hold.
     table: OnceLock<Mutex<Option<Table>>>,
+    world: AtomicBool,
 }
 
 impl Pack {
+    // When enabled the title constructs another set of live pipelines
+    // between accepting input and finishing its render phases. Only a
+    // generously sized local pack may stay open for that bounded window.
+    pub(super) fn include_world(&self) -> bool {
+        let local = self.table.get().is_some_and(|table| {
+            let guard = table.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().is_some_and(|t| t.fast.is_some() && t.budget == LARGE)
+        });
+        if local && room() == LARGE {
+            self.world.store(true, Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn world(&self) -> bool {
+        self.world.load(Relaxed)
+    }
+
+    pub(super) fn room_for_world() -> bool {
+        room() == LARGE
+    }
+
     pub(super) fn find(&self, dir: &Path, name: &str) -> Option<Arc<[u8]>> {
         let k = key(name)?;
         let table = self.table.get_or_init(|| {
@@ -265,6 +291,7 @@ impl Pack {
     }
 
     pub(super) fn finish(&self, dir: &Path) -> Option<Snapshot> {
+        self.world.store(false, Relaxed);
         let table = self
             .table
             .get_or_init(|| Mutex::new(None))
@@ -337,6 +364,26 @@ mod tests {
             .save(Path::new("adapter1-driver2-plain"), &mut bytes)
             .unwrap();
         (table, bytes)
+    }
+
+    #[test]
+    fn finish_closes_the_late_window_and_cannot_reopen_or_allocate_it() {
+        let pack = Pack::default();
+        assert!(!pack.include_world());
+        let (table, _) = example();
+        let data = table.entries[&[b'a'; 32]].clone();
+        assert!(pack.table.set(Mutex::new(Some(table))).is_ok());
+        pack.world.store(true, Relaxed);
+        let scope = Path::new("adapter1-driver2-plain");
+        let name = "a".repeat(32);
+        assert!(pack.world());
+        assert_eq!(pack.find(scope, &name), Some(data.clone()));
+        assert!(pack.finish(scope).is_none());
+        assert!(!pack.world());
+        pack.record(&name, Some(&data));
+        assert!(pack.find(scope, &name).is_none());
+        assert!(!pack.include_world());
+        assert!(pack.finish(scope).is_none());
     }
 
     #[test]

@@ -262,10 +262,27 @@ impl Store {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
-pub(super) fn discard_warm_index() {
+pub(super) fn discard_warm_index(world: bool) -> bool {
     larp_pipeline::Cache::end_shader_preload();
     if let Some(store) = STORE.get() {
+        // Always release the file index. Later lookups check the real
+        // per-device file, even if a copy of it is still in the pack.
         store.discard_index();
+        if world && store.startup.as_ref().is_some_and(startup::Pack::include_world) {
+            tracing::info!("Samogon: covering the render-phase load with the local startup pack");
+            return true;
+        }
+    }
+    finish_pack();
+    false
+}
+
+pub(super) fn room_for_world() -> bool {
+    startup::Pack::room_for_world()
+}
+
+pub(super) fn finish_pack() {
+    if let Some(store) = STORE.get() {
         if let (Some(pack), Some(dir)) = (&store.startup, &store.entries)
             && let Some(snapshot) = pack.finish(dir)
             && !send(Job::Startup(snapshot))
@@ -640,9 +657,9 @@ fn read(store: &Store, name: &str) -> Found {
     }
     let Some(dir) = &store.entries else { return Found::Absent };
     if let Some(pack) = &store.startup
-        && super::make::holding_input()
+        && (super::make::holding_input() || pack.world())
         && let Some(blob) = pack.find(dir, name)
-        && store.has_file(name, true)
+        && store.has_file(name, super::make::holding_input())
     {
         return Found::Blob(blob);
     }
@@ -825,7 +842,7 @@ fn pipeline_in<T>(
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     if let Some(pack) = store.and_then(|s| s.startup.as_ref())
-                        && super::make::holding_input()
+                        && (super::make::holding_input() || pack.world())
                     {
                         pack.record(name, Some(&blob));
                     }
@@ -937,7 +954,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         return;
     };
     if let Some(pack) = &store.startup
-        && super::make::holding_input()
+        && (super::make::holding_input() || pack.world())
     {
         pack.record(name, Some(&blob));
     }
