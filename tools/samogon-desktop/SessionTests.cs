@@ -198,6 +198,29 @@ internal static class SessionTests {
         test.Preset(Session.GTX);test.Save();
         var load=new Session(s.Root);load.Load();
         Check(load.Matching==Session.GTX&&load.CanUndo,"recover previous options after restart");
+        File.WriteAllLines(test.Config,File.ReadAllLines(test.Config).Where(l=>!l.StartsWith("before.mode=")),Encoding.UTF8);
+        var trial=new Session(s.Root);trial.Load();
+        Check(trial.Matching==Session.GTX&&trial.CanUndo,"old snapshot without mode");
+        trial.Preset(Session.Turbo);trial.Save();
+        trial=new Session(s.Root);trial.Load();
+        env=trial.Plan().EnvironmentVariables;
+        Check(trial.Matching==Session.Turbo&&trial.CanUndo&&!trial.Detailed&&!trial.Reserve&&
+            trial.Stripes&&!trial.Effects&&env["LARP_UPSCALER_SCALE"]=="0.625"&&env["SAMOGON_AO"]=="off"&&
+            env["LARP_RESOLUTION"]=="720p"&&env["SAMOGON_COMPOSITE"]=="hd"&&env["LARP_FRAME_GENERATION"]=="off","native tuning");
+        Check((env["SAMOGON_PSO_STORE"]=="local")==!string.IsNullOrEmpty(env["SAMOGON_SHADER_DIR"]),"consistent local PSO switch");
+        trial.Preset(0);
+        Check(trial.Tune.Pick.SequenceEqual(advanced),"exit native preset after restart");
+        trial.UndoVideo();
+        Check(trial.Pick.SequenceEqual(before)&&trial.Tune.Pick.SequenceEqual(advanced)&&trial.Detailed&&trial.Reserve,"shared undo across both");
+        trial.Preset(Session.Turbo);trial.Preset(Session.GTX);
+        Check(trial.Matching==Session.GTX&&trial.Plan().EnvironmentVariables["SAMOGON_AO"]=="half","restore half AO");
+        trial.Tune.Read("opt.SAMOGON_AO","full");
+        trial.Preset(1);
+        Check(trial.Plan().EnvironmentVariables["SAMOGON_AO"]=="full","custom AO preserved");
+        trial.UndoVideo();trial.Preset(Session.Turbo);trial.Save();
+        File.AppendAllText(trial.Config,"before.mode=broken\r\n",Encoding.UTF8);
+        trial=new Session(s.Root);trial.Load();
+        Check(trial.Matching==Session.Turbo&&!trial.CanUndo,"bad mode ignored");
         load.Tune.Read("opt.SAMOGON_HEAPS","classic");
         Check(load.Matching==-1,"manual change to card mode");
         load.Tune.Read("opt.LANGUAGE","en");load.Preset(1);
@@ -227,7 +250,7 @@ internal static class SessionTests {
         File.WriteAllLines(test.Config,File.ReadAllLines(test.Config).Where(l=>!l.StartsWith("before.profile_v1=")),Encoding.UTF8);
         load=new Session(s.Root);load.Load();Check(!load.CanUndo,"reject incomplete snapshot");
         s.Save();
-        Console.WriteLine("PASS GTX 1660, advanced video settings, manual overrides and undo across restarts");
+        Console.WriteLine("PASS GTX 1660, Turbo, advanced video settings, manual overrides and undo across restarts");
     }
     static void CheckOutput(Session s) {
         int post=Array.FindIndex(Tuning.All,k=>k.Key=="SAMOGON_COMPOSITE");

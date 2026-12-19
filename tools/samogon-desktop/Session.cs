@@ -17,8 +17,8 @@ internal sealed class Session {
     internal bool Effects=true;
     internal readonly Tuning Tune=new Tuning();
     internal int[] Pick = new int[8];
-    internal static readonly string[] Names = {"Баланс", "Качество", "Лёгкий", "GTX 1660"};
-    internal const int GTX=3;
+    internal static readonly string[] Names = {"Баланс", "Качество", "Лёгкий", "GTX 1660", "Турбо"};
+    internal const int GTX=3, Turbo=4;
     internal static readonly string[] Sizes = {"960 × 544", "1120 × 624", "1280 × 720", "1472 × 832", "1536 × 864", "1728 × 976", "800 × 448"};
     internal static readonly string[] Scale = {"0.5","0.58","quality","0.77","0.8","0.9","0.42"};
     internal static readonly string[] Height = {"544","624","720","832","864","976","448"};
@@ -38,7 +38,7 @@ internal sealed class Session {
     // These are targets. Frame generation is evaluated independently in the log.
     internal static readonly int[][] Presets = {
         new [] {2,1,0,0,1,0,0,1}, new [] {4,2,0,0,1,0,0,1}, new [] {1,1,0,0,2,4,0,1},
-        new [] {0,1,0,0,2,3,0,1}
+        new [] {0,1,0,0,2,3,0,1}, new [] {6,0,0,0,2,3,0,1}
     };
     // These are the only advanced values the card profile owns. Controls,
     // language, global accessibility options and the chosen game stay put.
@@ -62,12 +62,25 @@ internal sealed class Session {
         return result;
     }
 
+    static readonly Dictionary<int,int> Native=NativeOptions();
+    static Dictionary<int,int> NativeOptions(){
+        var values=new Dictionary<int,int>(Optimized);
+        foreach(var pair in VideoOptions(new Dictionary<string,string>{{"SAMOGON_AO","off"}})) {
+            if(!values.ContainsKey(pair.Key))throw new InvalidOperationException("Проверьте параметры восстановления.");
+            values[pair.Key]=pair.Value;
+        }
+        return values;
+    }
+    static bool IsCard(int mode){return mode==GTX||mode==Turbo;}
+    static Dictionary<int,int> CardOptions(int mode){return mode==Turbo?Native:Optimized;}
     sealed class Previous {
+        internal int Active=GTX;
         internal int[] Main;
         internal bool Reserve, Detailed, Applied;
         internal readonly Dictionary<int,int> Options=new Dictionary<int,int>();
         internal IEnumerable<string> Lines(){
             yield return "before.applied="+(Applied?"1":"0");
+            yield return "before.mode="+(Active==Turbo?"turbo":"gtx");
             yield return "before.profile_v1="+string.Join(",",Main);
             yield return "before.reserve="+(Reserve?"1":"0");
             yield return "before.details="+(Detailed?"1":"0");
@@ -84,6 +97,11 @@ internal sealed class Session {
                !stored.TryGetValue("reserve",out reserve) || (reserve!="0"&&reserve!="1") ||
                !stored.TryGetValue("details",out details) || (details!="0"&&details!="1"))return null;
             var prior=new Previous { Applied=applied=="1", Main=pick, Reserve=reserve=="1", Detailed=details=="1" };
+            // Older snapshots only had the GTX 1660 variant.
+            if(stored.TryGetValue("mode",out value)){
+                if(value!="turbo"&&value!="gtx")return null;
+                prior.Active=value=="turbo"?Turbo:GTX;
+            }
             foreach(int k in Optimized.Keys){
                 if(!stored.TryGetValue("opt."+Tuning.All[k].Key,out value))return null;
                 int index=Array.IndexOf(Tuning.All[k].Values,value);
@@ -102,23 +120,24 @@ internal sealed class Session {
         previous=null;
     }
     internal void Preset(int i) {
-        if(i==GTX){
-            if((previous==null||!previous.Applied) && Matching!=GTX){
+        if(IsCard(i)){
+            if((previous==null||!previous.Applied) && Matching!=i){
                 previous=new Previous {Main=(int[])Pick.Clone(),Reserve=Reserve,Detailed=Detailed};
                 foreach(int k in Optimized.Keys)previous.Options.Add(k,Tune.Pick[k]);
             }
-            if(previous!=null)previous.Applied=true;
-            foreach(var p in Optimized)Tune.Pick[p.Key]=p.Value;
+            if(previous!=null){previous.Applied=true;previous.Active=i;}
+            foreach(var p in CardOptions(i))Tune.Pick[p.Key]=p.Value;
         }else if(previous!=null&&previous.Applied){
             previous.Applied=false;
+            var applied=CardOptions(previous.Active);
             // Preserve explicit overrides made since applying the profile.
-            foreach(var p in previous.Options)if(Tune.Pick[p.Key]==Optimized[p.Key])Tune.Pick[p.Key]=p.Value;
+            foreach(var p in previous.Options)if(Tune.Pick[p.Key]==applied[p.Key])Tune.Pick[p.Key]=p.Value;
         }
         Pick=(int[])Presets[i].Clone();Reserve=i==2;Detailed=false;
     }
     internal int Matching { get {
         int match=Array.FindIndex(Presets,x=>x.SequenceEqual(Pick));
-        if(match==GTX && (Reserve||Detailed||Optimized.Any(p=>Tune.Pick[p.Key]!=p.Value)))return -1;
+        if(IsCard(match) && (Reserve||Detailed||CardOptions(match).Any(p=>Tune.Pick[p.Key]!=p.Value)))return -1;
         return match;
     } }
     static bool TryPicks(string text,out int[] pick){

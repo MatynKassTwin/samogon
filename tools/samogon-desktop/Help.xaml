@@ -76,7 +76,7 @@
 
     <Expander Style="{StaticResource HelpSection}" Header="Первый запуск и клавиши" IsExpanded="True">
         <StackPanel>
-            <TextBlock Style="{StaticResource HelpText}">Выберите файл игры на вкладке «Запуск». Для GTX 1660 с 6 ГБ начните с одноимённого профиля. Нажмите «Запустить» и дождитесь подготовки шейдеров.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">Выберите файл игры на вкладке «Запуск». Для GTX 1660 с 6 ГБ попробуйте одноимённый профиль с генерацией или «Турбо» без неё. Нажмите «Запустить» и дождитесь подготовки шейдеров.</TextBlock>
             <TextBlock Style="{StaticResource HelpText}">После смены драйвера или движка выберите «Данные → Прогреть шейдеры». Окно закроется само. Прогрев читает историю эффектов и использует отдельную папку данных. При первом появлении нового эффекта всё ещё возможна пауза.</TextBlock>
             <WrapPanel Margin="0,4,0,0">
                 <StackPanel Orientation="Horizontal" Margin="0,0,22,6">
@@ -124,11 +124,15 @@
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
                 <TextBlock Grid.Row="0" Foreground="#F6F7F9" FontWeight="SemiBold" Text="Баланс"/>
                 <TextBlock Grid.Row="1" Foreground="#F6F7F9" FontWeight="SemiBold" Text="Качество"/>
                 <TextBlock Grid.Row="2" Foreground="#F6F7F9" FontWeight="SemiBold" Text="Лёгкий"/>
                 <TextBlock Grid.Row="3" Foreground="#F6F7F9" FontWeight="SemiBold" Text="GTX 1660"/>
+                <TextBlock Grid.Row="4" Foreground="#F6F7F9" FontWeight="SemiBold" Text="Турбо"/>
+                <TextBlock Grid.Row="4" Grid.Column="1" Foreground="#FF885F" Margin="20,0" Text="448p"/>
+                <TextBlock Grid.Row="4" Grid.Column="2" Style="{StaticResource HelpText}" Text="Для слабой видеокарты. Без генерации и контактных теней. Контуры мягче."/>
                 <TextBlock Grid.Row="3" Grid.Column="1" Foreground="#FF885F" Margin="20,0" Text="544p"/>
                 <TextBlock Grid.Row="3" Grid.Column="2" Style="{StaticResource HelpText}" Text="Для 6 ГБ. Упрощает тени и воду, обрабатывает эффекты в 720p."/>
                 <TextBlock Grid.Row="0" Grid.Column="1" Foreground="#FF885F" Margin="20,0" Text="720p"/>
@@ -138,7 +142,7 @@
                 <TextBlock Grid.Row="1" Grid.Column="2" Style="{StaticResource HelpText}" Text="Больше деталей, выше нагрузка на видеокарту."/>
                 <TextBlock Grid.Row="2" Grid.Column="2" Style="{StaticResource HelpText}" Text="Попробуйте при низком FPS. Картинка станет мягче."/>
             </Grid>
-            <TextBlock Style="{StaticResource HelpText}">GTX 1660 меняет и расширенные параметры. Чтобы отменить их, выберите «Графика → Восстановить».</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">GTX 1660 и «Турбо» меняют дополнительные настройки. После переключения между ними «Графика → Восстановить» вернёт ваш исходный профиль.</TextBlock>
             <TextBlock Style="{StaticResource HelpText}">Для более чёткой картинки на вкладке «Графика» выберите 80 или 90 %. При 90 % работает кубический фильтр Catmull–Rom.</TextBlock>
         </StackPanel>
     </Expander>
@@ -147,7 +151,7 @@
         <StackPanel>
             <TextBlock Style="{StaticResource HelpText}">В окне игры нажмите F10 или одновременно View и Menu на геймпаде. Это панель поверх игры. Если её не видно, перейдите в Samogon через Alt + Tab, нажмите «F10  Настройки в игре» и выберите «Открыть настройки в игре».</TextBlock>
             <TextBlock Style="{StaticResource HelpText}">Вкладки переключаются с помощью Q и E или LB и RB. Стрелки вверх и вниз выбирают строку, влево и вправо меняют значение. F10 закрывает панель. При классическом виде измените «Стиль меню» на новый.</TextBlock>
-            <TextBlock Style="{StaticResource HelpText}">Первая вкладка Samogon объединяет масштаб, генерацию кадров, лимиты и фильтры. Масштаб применяется к разрешению эффектов. Для рендера в 720p при эффектах в 1080p подходит «Качество».</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">Первая вкладка Samogon объединяет масштаб, генерацию кадров, лимиты и фильтры. Масштаб применяется к разрешению эффектов. Для рендера в 720p при эффектах в 1080p выберите в F10 масштаб «Качество» или профиль «Баланс» на главной странице лаунчера.</TextBlock>
             <TextBlock Style="{StaticResource HelpText}">На вкладке «Кадры» выберите ChanceFrame или MVFG, затем 2×, 3× или «Выкл.». ChanceFrame ограничен 3×. Для генерации нужен активный апскейлер. Дополнительные библиотеки DLSS, FSR и XeSS в этот пакет не входят.</TextBlock>
             <TextBlock Style="{StaticResource HelpText}">Разрешение эффектов меняется в лаунчере до запуска. При смене масштаба возможна пауза. Пояснение внизу панели подскажет, почему параметр недоступен. При следующем запуске приоритет имеют значения лаунчера.</TextBlock>
         </StackPanel>

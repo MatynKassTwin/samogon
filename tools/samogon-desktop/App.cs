@@ -93,7 +93,14 @@ internal sealed partial class App {
         bool small=((FrameworkElement)w.Content).ActualHeight<654;
         Find<Border>("Hero").Height=running?(small?116:148):(small?125:190);
         T("HeroSize").FontSize=small?31:37;
-        foreach(var p in profiles)if(p!=null)p.Height=small?73:90;
+        bool narrow=((FrameworkElement)w.Content).ActualWidth<1010;
+        foreach(var p in profiles)if(p!=null){
+            p.Height=small?73:90;
+            p.Padding=new Thickness(narrow?8:12,9,narrow?8:12,9);
+            var row=(DockPanel)((StackPanel)p.Content).Children[0];
+            ((TextBlock)row.Children[0]).FontSize=narrow?13:15;
+            ((TextBlock)row.Children[1]).FontSize=narrow?14:17;
+        }
         foreach(var b in nav)if(b!=null)b.Height=small?38:46;
         Find<FrameworkElement>("ProfileHeading").Margin=small?new Thickness(0,9,0,8):new Thickness(0,19,0,12);
         var game=Find<Border>("GameBox");
@@ -214,9 +221,10 @@ internal sealed partial class App {
             if(i==StatsIndex)menu.Insert(3,nav[i]);else menu.Add(nav[i]);
         }
         SetupStatistics();
-        string[] desc={"720p   ·   2×","864p   ·   3×","624p   ·   2×","544p   ·   2×"};
+        string[] desc={"720p   ·   2×","864p   ·   3×","624p   ·   2×","544p   ·   2×","448p   ·   1×"};
         string[] tip={"Масштаб 2/3 и снижение детализации текстур на один уровень.","Масштаб 80% и две промежуточные картинки. Больше нагрузка на GPU.","Масштаб 58%, меньше памяти под текстуры, резерв для системы.",
-            "544p → эффекты 720p → экран 1080p. Снижает детализацию поверхностей, включает ChanceFrame 2× и быстрый кэш на системном диске. Прежние настройки можно вернуть в разделе «Графика»."};
+            "544p → эффекты 720p → экран 1080p. Снижает детализацию поверхностей, включает ChanceFrame 2× и быстрый кэш на системном диске. Прежние настройки можно вернуть в разделе «Графика».",
+            "800 × 448 → эффекты 720p → экран 1080p. Без генерации и контактных теней. Мягче картинка, быстрее отклик. Вернуть прежний профиль можно в разделе «Графика»."};
         for(int i=0;i<profiles.Length;i++){
             int idx=i;
             var p=new StackPanel();
@@ -680,7 +688,10 @@ internal sealed partial class App {
             s.Pick[0]=4;var expected=s.Pick.ToArray();
             Show(0);profiles[Session.GTX].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             if(s.Matching!=Session.GTX || !s.CanUndo)throw new Exception("Card profile");
-            Snapshot(dest,"GTX"+j);Show(1);Snapshot(dest,"Undo"+j);
+            Snapshot(dest,"GTX"+j);
+            profiles[Session.Turbo].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if(s.Matching!=Session.Turbo || !s.CanUndo || T("HeroSize").Text!="448p → 1080p")throw new Exception("Turbo");
+            Snapshot(dest,"Turbo"+j);Show(1);Snapshot(dest,"Undo"+j);
             B("UndoVideo").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             if(s.CanUndo || !s.Pick.SequenceEqual(expected) || !s.Tune.Pick.SequenceEqual(advanced))throw new Exception("Undo card profile");
             s.Pick=before;
@@ -750,11 +761,12 @@ internal sealed partial class App {
             if(T("SampleState").Text!="Последний сеанс")throw new Exception("History after closing");
             NewLog();Show(0);
         }
-        for(int i=0;i<3;i++) {
+        for(int i=0;i<profiles.Length;i++) {
             profiles[i].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             if(s.Matching!=i)throw new Exception("Profile mismatch");
             if(s.Plan().EnvironmentVariables["LARP_UPSCALER_SCALE"]!=s.RenderScale)throw new Exception("Scale mismatch");
         }
+        s.UndoVideo();
         nav[2].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         foreach(var tab in tabs){
             tab.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
