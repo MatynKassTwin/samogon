@@ -1103,7 +1103,8 @@ fn profile_report() {
         ONCE.call_once(|| tracing::info!("LARP_GPU_PROFILE: no timed lists in this report yet"));
         return;
     }
-    let (top, total, rest) = crate::gpuprofile::top(groups, crate::gpuprofile::TOP);
+    let limit = crate::gpuprofile::report_size(std::env::var("LARP_GPU_PROFILE").ok().as_deref());
+    let (top, total, rest) = crate::gpuprofile::top(groups, limit);
     let mut text = crate::gpuprofile::line(frames, &top, total, rest);
     if dropped > 0 {
         text.push_str(&format!(" ({dropped} marks dropped, lists full)"));

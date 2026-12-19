@@ -1,6 +1,7 @@
 //! `LARP_GPU_PROFILE=1`: one log line every report (5 s) with the top
 //! groups of GPU work by average time a frame, and their share of the
-//! frame's GPU time.
+//! frame's GPU time. Set the value to `deep` for 64 groups with the same
+//! marks, without enabling per-draw instrumentation.
 //!
 //! The timing itself is the card-time machinery of [`crate::cardzones`]
 //! (timestamp queries written into the host lists, resolved into a mapped
@@ -33,6 +34,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Groups in the line.
 pub(crate) const TOP: usize = 8;
+
+/// Choose the output length at report time. This never changes the number
+/// or granularity of GPU timestamps, so profiles remain comparable.
+pub(crate) fn report_size(value: Option<&str>) -> usize {
+    match value {
+        Some("deep") => 64,
+        _ => TOP,
+    }
+}
+
+#[test]
+fn more_groups_are_opt_in() {
+    assert_eq!(report_size(None), 8);
+    assert_eq!(report_size(Some("1")), 8);
+    assert_eq!(report_size(Some("deep")), 64);
+}
 
 static DISABLED: AtomicBool = AtomicBool::new(false);
 
