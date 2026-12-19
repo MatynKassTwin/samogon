@@ -14,17 +14,20 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use super::{HEADER, canonical_hex, path_of};
+use super::{HEADER, canonical_hex, create_temp, path_of};
 
 const FOLDER: &str = "samogon-play-v1";
 const MAGIC: &[u8; 8] = b"SAMPLAY1";
+// Shards with rejected sources carry their exact stamps in the same atomic
+// publication. Clean shards still use v1, including after a successful repair.
+const REPAIR_MAGIC: &[u8; 8] = b"SAMPLAY2";
+const REJECTED: u32 = 1 << 31;
 const MAX_FILE: u64 = 64 << 20;
 const MAX_ALL: u64 = 3 << 30;
 const MAX_KEYS: usize = 131_072;
 const MAX_SHARD: usize = 2_048;
 const MAX_BLOB: u64 = 16 << 20;
-// A partial upgrade or a large new catalogue should not force a full
-// second driver initialization. Only explicitly preloading checks gaps.
+// Only an explicit preload rechecks proven damage, never gaps in the index.
 const MAX_RECHECK: usize = 4096;
 const RESERVE: u64 = 5 << 30;
 const HEAD: usize = 8 + 32 + 4;
@@ -43,6 +46,12 @@ struct Entry {
     stamp: Stamp,
     offset: u32,
     digest: [u8; 16],
+}
+
+#[derive(Copy, Clone, Debug)]
+enum Row {
+    Blob(Entry),
+    Rejected(Stamp),
 }
 
 fn plain(m: &Metadata) -> bool {
@@ -116,7 +125,7 @@ fn sources(dir: &Path, prefix: &str) -> io::Result<BTreeMap<Key, Stamp>> {
     Ok(keys)
 }
 
-fn index(file: &mut File, dir: &Path, prefix: &str) -> io::Result<BTreeMap<Key, Entry>> {
+fn index(file: &mut File, dir: &Path, prefix: &str) -> io::Result<BTreeMap<Key, Row>> {
     let len = file.metadata()?.len();
     if !(HEAD as u64 + HASH as u64..=MAX_FILE).contains(&len) {
         return Err(invalid());
@@ -124,14 +133,15 @@ fn index(file: &mut File, dir: &Path, prefix: &str) -> io::Result<BTreeMap<Key, 
     let mut head = [0u8; HEAD];
     file.read_exact(&mut head)?;
     let count = u32::from_le_bytes(head[40..].try_into().unwrap()) as usize;
-    if &head[..8] != MAGIC
+    let repair = &head[..8] == REPAIR_MAGIC;
+    if (!repair && &head[..8] != MAGIC)
         || &head[8..40] != scope(dir, prefix).as_bytes()
         || !(1..=MAX_SHARD).contains(&count)
     {
         return Err(invalid());
     }
     let mut offset = (HEAD + count * RECORD + HASH) as u64;
-    if offset >= len {
+    if offset > len || (offset == len && !repair) {
         return Err(invalid());
     }
     let mut bytes = vec![0u8; count * RECORD];
@@ -148,60 +158,75 @@ fn index(file: &mut File, dir: &Path, prefix: &str) -> io::Result<BTreeMap<Key, 
         return Err(invalid());
     }
     let mut map = BTreeMap::new();
+    let mut has_rejections = false;
     for row in bytes.chunks_exact(RECORD) {
         let k: Key = row[..32].try_into().unwrap();
+        let size = u32::from_le_bytes(row[32..36].try_into().unwrap());
         let stamp = Stamp {
-            len: u32::from_le_bytes(row[32..36].try_into().unwrap()),
+            len: size & !REJECTED,
             time: u64::from_le_bytes(row[36..44].try_into().unwrap()),
         };
-        let entry = Entry {
-            stamp,
-            offset: offset as u32,
-            digest: row[44..].try_into().unwrap(),
-        };
-        offset += u64::from(stamp.len);
         if !canonical_hex(&k)
             || &k[..2] != prefix.as_bytes()
             || !(1..=MAX_BLOB).contains(&u64::from(stamp.len))
-            || offset > len
-            || map.insert(k, entry).is_some()
         {
             return Err(invalid());
         }
+        let digest: [u8; 16] = row[44..].try_into().unwrap();
+        let record = if size & REJECTED != 0 {
+            if !repair || digest != [0; 16] {
+                return Err(invalid());
+            }
+            has_rejections = true;
+            Row::Rejected(stamp)
+        } else {
+            let entry = Entry { stamp, offset: offset as u32, digest };
+            offset += u64::from(stamp.len);
+            Row::Blob(entry)
+        };
+        if offset > len || map.insert(k, record).is_some() {
+            return Err(invalid());
+        }
     }
-    if offset != len {
+    if offset != len || repair != has_rejections {
         return Err(invalid());
     }
     Ok(map)
 }
 
-fn get(file: &mut File, entry: Entry) -> Option<Arc<[u8]>> {
-    if file.seek(SeekFrom::Start(u64::from(entry.offset))).is_err() {
-        return None;
-    }
+fn get(file: &mut File, entry: Entry) -> io::Result<Option<Arc<[u8]>>> {
+    file.seek(SeekFrom::Start(u64::from(entry.offset)))?;
     let mut bytes = vec![0u8; entry.stamp.len as usize];
-    file.read_exact(&mut bytes).ok()?;
-    (blake3::hash(&bytes).as_bytes()[..16] == entry.digest).then(|| Arc::from(bytes))
+    file.read_exact(&mut bytes)?;
+    Ok((blake3::hash(&bytes).as_bytes()[..16] == entry.digest).then(|| Arc::from(bytes)))
 }
 
-fn source(dir: &Path, k: &Key, expected: Stamp) -> Option<Arc<[u8]>> {
-    let path = path_of(dir, std::str::from_utf8(k).ok()?);
-    if stamp(&path.symlink_metadata().ok()?)? != expected {
-        return None;
+// Ok(None) is a bad header or digest of a stable source. A failed read
+// or a concurrent replacement never asks the driver to rebuild a pipeline.
+fn source(dir: &Path, k: &Key, expected: Stamp) -> io::Result<Option<Arc<[u8]>>> {
+    let path = path_of(dir, std::str::from_utf8(k).map_err(|_| invalid())?);
+    if stamp(&path.symlink_metadata()?) != Some(expected) {
+        return Err(invalid());
     }
-    let mut file = File::open(&path).ok()?;
+    let mut file = File::open(&path)?;
     let mut header = [0u8; HEADER];
-    file.read_exact(&mut header).ok()?;
-    if &header[..8] != super::TAG || header[8..16] != u64::from(expected.len).to_le_bytes() {
-        return None;
-    }
-    let entry = Entry {
-        stamp: expected,
-        offset: HEADER as u32,
-        digest: header[16..].try_into().ok()?,
+    file.read_exact(&mut header)?;
+    let bytes = if &header[..8] == super::TAG && header[8..16] == u64::from(expected.len).to_le_bytes() {
+        let entry = Entry {
+            stamp: expected,
+            offset: HEADER as u32,
+            digest: header[16..].try_into().unwrap(),
+        };
+        get(&mut file, entry)?
+    } else {
+        None
     };
-    let bytes = get(&mut file, entry)?;
-    (stamp(&file.metadata().ok()?)? == expected).then_some(bytes)
+    if stamp(&file.metadata()?) != Some(expected)
+        || (bytes.is_none() && stamp(&path.symlink_metadata()?) != Some(expected))
+    {
+        return Err(invalid());
+    }
+    Ok(bytes)
 }
 
 fn open(path: &Path) -> io::Result<File> {
@@ -303,6 +328,7 @@ impl Reader {
         let began = Instant::now();
         let mut entries = HashMap::new();
         let mut recheck = HashSet::new();
+        let mut rows = 0usize;
         let mut size = 0u64;
         for i in 0..256 {
             let prefix = format!("{i:02x}");
@@ -315,33 +341,29 @@ impl Reader {
             let Some(verified) = snapshot.shard(dir, i as u8) else {
                 continue;
             };
-            if entries.len() + index.len() > MAX_KEYS {
+            rows += index.len();
+            if rows > MAX_KEYS {
                 break;
             }
             size += file.metadata().ok()?.len();
             if size > MAX_ALL {
                 break;
             }
-            // The startup manifest normally lets an existing file skip
-            // validation until a frame actually needs it. A zero-filled
-            // file can have a plausible name, header and size. Revisit
-            // holes from the last successful shard on the next preload,
-            // through the normal checksum + creation + atomic writer path.
-            if repair && recheck.len() < MAX_RECHECK {
-                let room = MAX_RECHECK - recheck.len();
-                recheck.extend(
-                    verified
-                        .iter()
-                        .filter(|(k, stamp)| index.get(*k).is_none_or(|e| e.stamp != **stamp))
-                        .map(|(k, _)| *k)
-                        .take(room),
-                );
+            // Only a rejection with the same scope, key, size and timestamp
+            // can bypass the warm manifest. New or replaced sources do not.
+            for (k, row) in index {
+                match row {
+                    Row::Blob(entry) if verified.get(&k) == Some(&entry.stamp) => {
+                        entries.insert(k, entry);
+                    }
+                    Row::Rejected(stamp)
+                        if repair && recheck.len() < MAX_RECHECK && verified.get(&k) == Some(&stamp) =>
+                    {
+                        recheck.insert(k);
+                    }
+                    _ => {}
+                }
             }
-            entries.extend(
-                index
-                    .into_iter()
-                    .filter(|(k, e)| verified.get(k) == Some(&e.stamp)),
-            );
         }
         tracing::info!(
             entries = entries.len(),
@@ -369,7 +391,7 @@ impl Reader {
             .unwrap_or_else(|e| e.into_inner())
             .get(&k)?;
         let file = self.folder.join(std::str::from_utf8(&k[..2]).ok()?);
-        let hit = open(&file).ok().and_then(|mut f| get(&mut f, entry));
+        let hit = open(&file).and_then(|mut f| get(&mut f, entry)).ok().flatten();
         if hit.is_none() {
             self.forget(&k)
         }
@@ -466,8 +488,7 @@ fn available(folder: &Path) -> Option<u64> {
 
 fn publish(path: &Path, description: &[u8], blobs: &[Arc<[u8]>]) -> io::Result<()> {
     use std::io::BufWriter;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut f = File::options().create_new(true).write(true).open(&tmp)?;
+    let (tmp, mut f) = create_temp(path)?;
     let result = (|| {
         let mut writer = BufWriter::with_capacity(1 << 20, &mut f);
         writer.write_all(description)?;
@@ -516,7 +537,7 @@ fn prepare_shard(dir: &Path, folder: &Path, prefix: &str, stats: &mut Stats) -> 
         .saturating_add(cost);
     if after > MAX_ALL
         || cost > MAX_FILE
-        || stats.entries + keys.len() > MAX_KEYS
+        || stats.entries + stats.rejected + keys.len() > MAX_KEYS
         || stats.bytes + cost > MAX_ALL
     {
         stats.missing += keys.len();
@@ -531,63 +552,83 @@ fn prepare_shard(dir: &Path, folder: &Path, prefix: &str, stats: &mut Stats) -> 
     list.extend_from_slice(scope(dir, prefix).as_bytes());
     list.extend_from_slice(&0u32.to_le_bytes());
     let mut blobs = Vec::with_capacity(keys.len());
-    let mut fresh = 0usize;
+    let mut changed = false;
     let mut rejected = 0usize;
+    let mut payload = 0u64;
     for (k, current) in keys {
         let same = prior.as_mut().and_then(|(file, old)| {
-            let item = *old.get(&k)?;
+            let Row::Blob(item) = *old.get(&k)? else { return None };
             if item.stamp != current {
                 return None;
             }
-            get(file, item)
+            get(file, item).ok().flatten()
         });
         let blob = match same {
             Some(data) => {
                 stats.kept += 1;
-                data
+                Some(data)
             }
             None => match source(dir, &k, current) {
-                Some(data) => {
-                    fresh += 1;
-                    data
+                Ok(Some(data)) => {
+                    changed = true;
+                    Some(data)
                 }
-                None => {
+                Ok(None) => {
                     stats.missing += 1;
                     rejected += 1;
+                    changed |= !matches!(
+                        prior.as_ref().and_then(|(_, old)| old.get(&k)),
+                        Some(Row::Rejected(stamp)) if *stamp == current
+                    );
+                    None
+                }
+                Err(_) => {
+                    stats.missing += 1;
                     continue;
                 }
             },
         };
         list.extend_from_slice(&k);
-        list.extend_from_slice(&current.len.to_le_bytes());
+        let size = if blob.is_some() { current.len } else { current.len | REJECTED };
+        list.extend_from_slice(&size.to_le_bytes());
         list.extend_from_slice(&current.time.to_le_bytes());
-        list.extend_from_slice(&blake3::hash(&blob).as_bytes()[..16]);
-        blobs.push(blob);
+        if let Some(blob) = blob {
+            list.extend_from_slice(&blake3::hash(&blob).as_bytes()[..16]);
+            payload += blob.len() as u64;
+            blobs.push(blob);
+        } else {
+            list.extend_from_slice(&[0; 16]);
+        }
     }
-    if blobs.is_empty() {
+    // Even a shard with no surviving payload can request a targeted repair.
+    let rows = blobs.len() + rejected;
+    if rows == 0 {
         return Ok(());
     }
-    // Only recommend a second pass for holes the next preload can
-    // actually see in a non-empty index, never for a size/disk limit.
+    let written = (list.len() + HASH) as u64 + payload;
     stats.rejected += rejected;
     stats.entries += blobs.len();
-    stats.bytes += cost;
-    if fresh == 0
-        && prior
-            .as_ref()
-            .is_some_and(|(_, old)| old.len() == blobs.len())
-    {
+    stats.bytes += written;
+    if !changed && prior.as_ref().is_some_and(|(_, old)| old.len() == rows) {
         return Ok(());
     }
     drop(prior);
-    if !available(folder).is_some_and(|free| free >= RESERVE + cost) {
+    // Include all existing files, including abandoned temporaries. Only one
+    // extra shard may be staged while its previous version remains live.
+    if written > MAX_FILE || stats.occupied.saturating_add(written) > MAX_ALL + MAX_FILE {
+        return Err(invalid());
+    }
+    if !available(folder).is_some_and(|free| free >= RESERVE + written) {
         return Err(io::Error::other(
             "insufficient space for the local PSO copy",
         ));
     }
-    list[40..44].copy_from_slice(&(blobs.len() as u32).to_le_bytes());
+    if rejected != 0 {
+        list[..8].copy_from_slice(REPAIR_MAGIC);
+    }
+    list[40..44].copy_from_slice(&(rows as u32).to_le_bytes());
     publish(&path, &list, &blobs)?;
-    stats.occupied = after;
+    stats.occupied = stats.occupied.saturating_sub(prior_len).saturating_add(written);
     stats.rebuilt += 1;
     Ok(())
 }
@@ -847,6 +888,173 @@ mod tests {
         let clean = Reader::open(&dir, target, true).unwrap();
         assert!(clean.recheck.is_empty());
         assert_eq!(clean.read(key(A).unwrap()).unwrap().as_ref(), b"restored");
+    }
+
+    #[test]
+    fn entirely_rejected_shard_is_rechecked_and_recovers_to_v1() {
+        let (s, dir, target) = sample();
+        let k = key(OTHER).unwrap();
+        let file = path_of(&dir, OTHER);
+        let mut bad = fs::read(&file).unwrap();
+        bad[HEADER] ^= 1;
+        fs::write(&file, bad).unwrap();
+        let shard = target.join("fe");
+        fs::remove_file(&shard).unwrap();
+        let first = build(&dir, &s.0).unwrap();
+        assert_eq!((first.entries, first.missing, first.rejected), (2, 1, 1));
+        let bytes = fs::read(&shard).unwrap();
+        assert_eq!(&bytes[..8], REPAIR_MAGIC);
+        assert_eq!(bytes.len(), HEAD + RECORD + HASH);
+        let normal = Reader::open(&dir, target.clone(), false).unwrap();
+        assert!(normal.recheck.is_empty());
+        assert!(normal.read(k).is_none());
+        let repair = Reader::open(&dir, target.clone(), true).unwrap();
+        assert_eq!(repair.recheck, HashSet::from([k]));
+        assert!(repair.read(k).is_none());
+        assert_eq!(repair.read(key(A).unwrap()).unwrap().as_ref(), b"example a");
+        let same = build(&dir, &s.0).unwrap();
+        assert_eq!((same.rebuilt, same.missing, same.rejected), (0, 1, 1));
+
+        super::super::write(&dir, OTHER, b"restored after repair", true);
+        let changed = Reader::open(&dir, target.clone(), true).unwrap();
+        assert!(changed.recheck.is_empty());
+        let fixed = build(&dir, &s.0).unwrap();
+        assert_eq!((fixed.entries, fixed.rebuilt, fixed.missing, fixed.rejected), (3, 1, 0, 0));
+        assert_eq!(&fs::read(&shard).unwrap()[..8], MAGIC);
+        let clean = Reader::open(&dir, target, true).unwrap();
+        assert!(clean.recheck.is_empty());
+        assert_eq!(clean.read(k).unwrap().as_ref(), b"restored after repair");
+    }
+
+    #[test]
+    fn only_verified_damage_with_an_unchanged_stamp_requests_repair() {
+        let (s, dir, target) = sample();
+        let file = path_of(&dir, A);
+        let mut bad = fs::read(&file).unwrap();
+        bad[0] ^= 1;
+        fs::write(&file, bad).unwrap();
+        fs::remove_file(target.join("01")).unwrap();
+        let first = build(&dir, &s.0).unwrap();
+        assert_eq!((first.missing, first.rejected), (1, 1));
+        let k = key(A).unwrap();
+        let current = stamp(&file.symlink_metadata().unwrap()).unwrap();
+        assert!(source(&dir, &k, current).unwrap().is_none());
+        let mixed = Reader::open(&dir, target.clone(), true).unwrap();
+        assert_eq!(mixed.recheck, HashSet::from([k]));
+        assert_eq!(mixed.read(key(B).unwrap()).unwrap().as_ref(), b"example b");
+
+        // A new key and a changed good key in a valid shard are not damage.
+        super::super::write(&dir, "01000000000000000000000000000000", b"new", false);
+        super::super::write(&dir, B, b"updated contents", true);
+        let changed = Reader::open(&dir, target.clone(), true).unwrap();
+        assert_eq!(changed.recheck, HashSet::from([k]));
+        assert!(changed.read(key(B).unwrap()).is_none());
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_234_567_890))
+            .unwrap();
+        assert!(source(&dir, &k, current).is_err());
+        assert!(Reader::open(&dir, target.clone(), true).unwrap().recheck.is_empty());
+        fs::remove_file(&file).unwrap();
+        assert!(source(&dir, &k, current).is_err());
+        assert!(Reader::open(&dir, target, true).unwrap().recheck.is_empty());
+    }
+
+    #[test]
+    fn rejection_records_require_scope_checksum_and_canonical_encoding() {
+        let (s, dir, target) = sample();
+        let file = path_of(&dir, OTHER);
+        let mut bad = fs::read(&file).unwrap();
+        bad[HEADER - 1] ^= 1;
+        fs::write(&file, bad).unwrap();
+        let path = target.join("fe");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(build(&dir, &s.0).unwrap().rejected, 1);
+        let data = fs::read(&path).unwrap();
+        let parse = |folder: &Path| index(&mut File::open(&path).unwrap(), folder, "fe");
+        assert!(parse(&dir).is_ok());
+        for other in ["other-device", "other-driver", "pix"] {
+            assert!(parse(&s.0.join(other)).is_err());
+        }
+        let mut corrupt = data.clone();
+        corrupt[HEAD + 36] ^= 1;
+        fs::write(&path, corrupt).unwrap();
+        assert!(parse(&dir).is_err());
+        assert!(Reader::open(&dir, target.clone(), true).unwrap().recheck.is_empty());
+        // A valid checksum alone cannot turn malformed rows into repair requests.
+        let mut malformed = vec![data.clone(); 5];
+        malformed[0][..8].copy_from_slice(MAGIC);
+        malformed[1][HEAD + 44] = 1;
+        malformed[2][HEAD + 32..HEAD + 36].copy_from_slice(&REJECTED.to_le_bytes());
+        malformed[3].push(0);
+        malformed[4][HEAD] = b'0';
+        for mut bytes in malformed {
+            let end = HEAD + RECORD;
+            let digest = blake3::hash(&bytes[..end]);
+            bytes[end..end + HASH].copy_from_slice(digest.as_bytes());
+            fs::write(&path, bytes).unwrap();
+            assert!(parse(&dir).is_err());
+        }
+    }
+
+    #[test]
+    fn rejection_only_index_respects_the_global_recheck_limit() {
+        // Supply a synthetic directory snapshot to avoid thousands of files.
+        let s = Scratch::new();
+        let dir = s.0.join("adapter-driver-plain");
+        let target = s.0.join(FOLDER);
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&target).unwrap();
+        let snapshot = Snapshot::new();
+        let mut left = MAX_RECHECK + 1;
+        let mut id = 0usize;
+        while left > 0 {
+            let prefix = format!("{id:02x}");
+            let n = left.min(MAX_SHARD);
+            let mut rows = BTreeMap::new();
+            let mut description = REPAIR_MAGIC.to_vec();
+            description.extend_from_slice(scope(&dir, &prefix).as_bytes());
+            description.extend_from_slice(&(n as u32).to_le_bytes());
+            for i in 0..n {
+                let k = key(&format!("{prefix}{i:030x}")).unwrap();
+                let stamp = Stamp { len: 1, time: 23 };
+                rows.insert(k, stamp);
+                description.extend_from_slice(&k);
+                description.extend_from_slice(&(stamp.len | REJECTED).to_le_bytes());
+                description.extend_from_slice(&stamp.time.to_le_bytes());
+                description.extend_from_slice(&[0; 16]);
+            }
+            snapshot.shards[id].set(Some(rows)).unwrap();
+            publish(&target.join(prefix), &description, &[]).unwrap();
+            left -= n;
+            id += 1;
+        }
+        assert!(Reader::from_snapshot(&dir, target.clone(), false, &snapshot).is_none());
+        let retry = Reader::from_snapshot(&dir, target, true, &snapshot).unwrap();
+        assert_eq!(retry.recheck.len(), MAX_RECHECK);
+        assert!(retry.entries.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_temporary_names_are_bypassed_without_modifying_other_files() {
+        let (s, dir, target) = sample();
+        let path = target.join("01");
+        let candidate = |n: u32| path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+        fs::write(candidate(0), b"keep this").unwrap();
+        super::super::write(&dir, A, b"replacement", true);
+        assert_eq!(build(&dir, &s.0).unwrap().rebuilt, 1);
+        assert_eq!(fs::read(candidate(0)).unwrap(), b"keep this");
+        assert!(!candidate(1).exists());
+        let saved = fs::read(&path).unwrap();
+        for i in 1..32 {
+            fs::write(candidate(i), b"other").unwrap();
+        }
+        assert_eq!(create_temp(&path).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(candidate(0)).unwrap(), b"keep this");
+        assert_eq!(fs::read(candidate(31)).unwrap(), b"other");
+        assert_eq!(fs::read(path).unwrap(), saved);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! pipeline keys and must exist in the active adapter/driver/PIX directory.
 //! The individual verified files remain authoritative and the only fallback.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -69,6 +69,11 @@ fn room() -> usize {
 struct Table {
     entries: HashMap<Key, Arc<[u8]>>,
     bytes: usize,
+    // Only records loaded from disk and not yet used by this boot can
+    // make way for new requests. A hit or an addition stays protected.
+    unused: BTreeSet<Key>,
+    unused_bytes: usize,
+    evicted: usize,
     added: usize,
     hits: usize,
     refused: bool,
@@ -77,19 +82,41 @@ struct Table {
 }
 
 impl Table {
-    fn insert(&mut self, k: Key, blob: &Arc<[u8]>, limit: usize) {
-        let n = blob.len();
-        if n == 0 || n > MAX_ENTRY || self.entries.len() >= MAX_KEYS || self.bytes + n > limit {
-            return;
-        }
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.entries.entry(k) {
-            slot.insert(Arc::clone(blob));
-            self.bytes += n;
-            self.added += 1;
+    fn protect(&mut self, k: &Key) {
+        if self.unused.remove(k) {
+            self.unused_bytes -= self.entries[k].len();
         }
     }
 
+    fn insert(&mut self, k: Key, blob: &Arc<[u8]>, limit: usize) {
+        let n = blob.len();
+        if let Some(old) = self.entries.get(&k) {
+            if Arc::ptr_eq(old, blob) || old == blob {
+                self.protect(&k);
+                return;
+            }
+            // A rechecked source supplied a different driver blob. Do
+            // not re-publish the superseded bytes even if it won't fit.
+            self.remove(&k);
+        }
+        let limit = limit.min(LARGE);
+        if n == 0 || n > MAX_ENTRY || (self.bytes - self.unused_bytes) + n > limit {
+            return;
+        }
+        while self.entries.len() >= MAX_KEYS || self.bytes + n > limit {
+            let Some(victim) = self.unused.pop_first() else { return };
+            let old = self.entries.remove(&victim).expect("unused startup entry");
+            self.unused_bytes -= old.len();
+            self.bytes -= old.len();
+            self.evicted += 1;
+        }
+        self.entries.insert(k, Arc::clone(blob));
+        self.bytes += n;
+        self.added += 1;
+    }
+
     fn remove(&mut self, k: &Key) {
+        self.protect(k);
         if let Some(b) = self.entries.remove(k) {
             self.bytes -= b.len();
             self.refused = true;
@@ -164,6 +191,8 @@ impl Table {
             let mut data = vec![0; n];
             get(&mut data)?;
             table.entries.insert(k, Arc::from(data));
+            table.unused.insert(k);
+            table.unused_bytes += n;
             table.bytes += n;
             remaining -= RECORD + n;
         }
@@ -274,6 +303,7 @@ impl Pack {
         let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
         let table = guard.as_mut()?;
         let hit = Arc::clone(table.entries.get(&k)?);
+        table.protect(&k);
         table.hits += 1;
         Some(hit)
     }
@@ -302,6 +332,7 @@ impl Pack {
             hits = table.hits,
             added = table.added,
             mib = table.bytes >> 20,
+            evicted = table.evicted,
             "Samogon: startup pack released"
         );
         table.should_write().then(|| Snapshot {
@@ -337,8 +368,7 @@ impl Snapshot {
 
     fn publish(&self) -> io::Result<()> {
         let storage = self.table.fast.as_ref().unwrap_or(&self.dir);
-        let tmp = storage.join(format!("{FILE}.{}.tmp", std::process::id()));
-        let mut file = File::options().create_new(true).write(true).open(&tmp)?;
+        let (tmp, mut file) = super::create_temp(&storage.join(FILE))?;
         let save = self
             .table
             .save(&self.dir, BufWriter::with_capacity(1 << 20, &mut file))
@@ -486,7 +516,11 @@ mod tests {
         std::fs::write(fast.join(FILE), b"truncated").unwrap();
         let seed = Table::open(&slow, LARGE, Some(fast.clone()));
         assert_eq!(seed.entries, table.entries);
+        let busy = fast.join(FILE).with_extension(format!("{}-0.tmp", std::process::id()));
+        std::fs::write(&busy, b"do not replace").unwrap();
         Snapshot { dir: slow.clone(), table: seed }.publish().unwrap();
+        assert_eq!(std::fs::read(&busy).unwrap(), b"do not replace");
+        std::fs::remove_file(busy).unwrap();
         std::fs::remove_file(slow.join(FILE)).unwrap();
         let loaded = Table::open(&slow, LARGE, Some(fast.clone()));
         assert_eq!(loaded.entries, table.entries);
@@ -499,6 +533,68 @@ mod tests {
         std::fs::remove_dir(fast).unwrap();
         std::fs::remove_dir(slow).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn a_full_startup_pack_recycles_only_unused_entries() {
+        let scope = Path::new("adapter1-driver2-plain");
+        let (sample, data) = example();
+        let limit = sample.bytes;
+        let mut t = Table::load(scope, Cursor::new(&data), data.len() as u64, limit).unwrap();
+        let a = [b'a'; 32];
+        let f = [b'f'; 32];
+        t.protect(&a);
+        t.protect(&a);
+        let old = t.entries.clone();
+        let huge: Arc<[u8]> = Arc::from(vec![1; limit]);
+        t.insert(f, &huge, limit);
+        assert_eq!(t.entries, old, "an impossible insertion must evict nothing");
+        let pair: Arc<[u8]> = Arc::from([5; 258]);
+        t.insert(f, &pair, limit);
+        assert_eq!(t.evicted, 2);
+        assert_eq!(t.bytes, limit);
+        assert_eq!(t.unused_bytes, 129);
+        assert_eq!(t.entries[&a], old[&a]);
+        assert_eq!(t.entries[&f], pair);
+        assert!(!t.should_write(), "do not republish a large file on every tiny change");
+        t.remove(&[b'd'; 32]);
+        assert_eq!(t.unused_bytes, 0);
+        t.insert(a, &Arc::from([9; 200]), limit);
+        assert_eq!(t.bytes, 458);
+        assert!(t.should_write());
+        let mut out = Vec::new();
+        t.save(scope, &mut out).unwrap();
+        let reread = Table::load(scope, Cursor::new(&out), out.len() as u64, limit).unwrap();
+        assert_eq!(reread.entries, t.entries);
+        assert_eq!(reread.unused_bytes, t.bytes);
+    }
+
+    #[test]
+    fn a_full_key_index_can_learn_the_current_workload() {
+        let scope = Path::new("adapter1-driver2-plain");
+        let mut t = Table::default();
+        let k = |n: usize| key(&format!("{n:032x}")).unwrap();
+        let data: Arc<[u8]> = Arc::from([2]);
+        for i in 0..MAX_KEYS {
+            t.insert(k(i), &data, LIMIT);
+        }
+        let mut saved = Vec::new();
+        t.save(scope, &mut saved).unwrap();
+        let mut t = Table::load(scope, Cursor::new(&saved), saved.len() as u64, LIMIT).unwrap();
+        t.protect(&k(0));
+        for n in MAX_KEYS..MAX_KEYS + REBUILD {
+            t.insert(k(n), &data, LIMIT);
+        }
+        assert_eq!((t.entries.len(), t.bytes, t.evicted), (MAX_KEYS, MAX_KEYS, REBUILD));
+        assert!(t.entries.contains_key(&k(0)));
+        assert!(t.entries.contains_key(&k(MAX_KEYS)));
+        assert!(t.should_write());
+        for n in 0..MAX_KEYS {
+            t.protect(&k(n));
+        }
+        t.insert(k(MAX_KEYS * 2), &data, LIMIT);
+        assert_eq!(t.evicted, REBUILD);
+        assert_eq!(t.unused_bytes, 0);
     }
 
     #[test]

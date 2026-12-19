@@ -1148,11 +1148,25 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
-fn create_entry(tmp: &Path) -> std::io::Result<std::fs::File> {
-    match std::fs::File::create(tmp) {
+// Only remove temporary files we created. A prior forced exit can leave a
+// file named after a PID Windows subsequently reuses.
+fn create_temp(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    for n in 0..32 {
+        let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+fn create_entry(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    match create_temp(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(tmp.parent().ok_or(err)?)?;
-            std::fs::File::create(tmp)
+            std::fs::create_dir_all(path.parent().ok_or(err)?)?;
+            create_temp(path)
         }
         other => other,
     }
@@ -1167,16 +1181,17 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         return;
     }
     let began = Instant::now();
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     // Only the first write to a shard normally needs to create it.
-    // Avoid a separate directory operation for every one of ~75k files.
-    let written = create_entry(&tmp)
-        .and_then(|mut file| {
-            use std::io::Write;
-            file.write_all(&header(blob))?;
-            file.write_all(blob)
-        })
-        .and_then(|()| std::fs::rename(&tmp, &path));
+    let written = create_entry(&path).and_then(|(tmp, mut file)| {
+        use std::io::Write;
+        let result = file.write_all(&header(blob)).and_then(|()| file.write_all(blob));
+        drop(file);
+        let done = result.and_then(|()| std::fs::rename(&tmp, &path));
+        if done.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        done
+    });
     COUNTS.write.add(began.elapsed());
     match written {
         Ok(()) => {
@@ -1184,7 +1199,6 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }

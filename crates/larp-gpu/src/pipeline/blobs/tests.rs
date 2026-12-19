@@ -574,5 +574,10 @@ fn desktop_writer_barrier_waits_for_cold_entry_and_replacement() {
         assert_eq!(&found[..HEADER], &header(bytes));
         assert_eq!(&found[HEADER..], bytes);
     }
-    assert!(create_entry(path.parent().unwrap()).is_err());
+    assert!(create_entry(&path.join("not-a-folder")).is_err());
+    let busy = path.with_extension(format!("{}-0.tmp", std::process::id()));
+    fs::write(&busy, b"old writer").unwrap();
+    write(a.entries.as_ref().unwrap(), PSO, BLOB_A, true);
+    assert_eq!(fs::read(busy).unwrap(), b"old writer");
+    assert_eq!(&fs::read(path).unwrap()[HEADER..], BLOB_A);
 }
