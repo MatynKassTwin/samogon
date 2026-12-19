@@ -151,7 +151,7 @@
         <UniformGrid Name="PerfOptions" Columns="2" Margin="-7,5,-7,0"/>
         <UniformGrid Columns="2" Margin="0,18,0,2"><CheckBox Name="Reserve2" Content="Резерв для системы"/><CheckBox Name="GpuProfile" Content="Подробный журнал GPU" Margin="7,0,0,0"/></UniformGrid>
         <CheckBox Name="Stripes" Content="Смягчить фиолетовые полосы в SDR" Margin="0,13,0,0" ToolTip="Экспериментальный фильтр для высокой контрастности. Может приглушить мелкие фиолетовые детали. Отключите, если полос нет."/>
-        <TextBlock Text="Лимиты 15–25 FPS действуют до генерации кадров. При включённом резерве частота регулируется автоматически в пределах 10–30 FPS. Выбор применится при запуске." TextWrapping="Wrap" Margin="0,14,0,0" Foreground="#AAB3C1" FontSize="13"/>
+        <TextBlock Text="Лимит задаёт базовый FPS до генерации. Изменить его на время игры можно по F10 в строке «Лимит Samogon». Резерв регулирует частоту автоматически." TextWrapping="Wrap" Margin="0,14,0,0" Foreground="#AAB3C1" FontSize="13"/>
        </StackPanel>
       </Border>
       <WrapPanel><Button Name="Reset" Content="Вернуть профиль «Баланс»" Style="{StaticResource SoftButton}" HorizontalAlignment="Left" Margin="0,14,10,0"/>
@@ -170,7 +170,7 @@
          <StackPanel Orientation="Horizontal" Margin="0,0,22,4"><Border Background="#353F51" CornerRadius="4" Padding="9,3"><TextBlock FontWeight="SemiBold" Text="K"/></Border><TextBlock VerticalAlignment="Center" Margin="8,0,0,0" Text="Поднять нос"/></StackPanel>
          <StackPanel Orientation="Horizontal" Margin="0,0,0,4"><Border Background="#353F51" CornerRadius="4" Padding="9,3"><TextBlock FontWeight="SemiBold" Text="G"/></Border><TextBlock VerticalAlignment="Center" Margin="8,0,0,0" Text="Убрать шасси"/></StackPanel>
         </WrapPanel>
-        <TextBlock TextWrapping="Wrap" Foreground="#B6C2D3" FontSize="13" Margin="0,5,0,0">A / D  поворот     ·     J / L  крен     ·     I  нос вниз     ·     S  тормоз</TextBlock>
+        <TextBlock TextWrapping="Wrap" Foreground="#B6C2D3" FontSize="13" Margin="0,5,0,0">A / D  поворот     ·     J / L  крен     ·     I  нос вниз     ·     S  снизить тягу</TextBlock>
        </StackPanel>
       </Border>
       <Border CornerRadius="12" Background="#191C23" Padding="18,6,18,18">
@@ -233,19 +233,21 @@
       <Border Margin="0,18,0,13" Padding="15" Background="#332621" CornerRadius="10">
        <StackPanel>
         <TextBlock Foreground="#FFA581" FontSize="17" FontWeight="SemiBold" Text="F10    или    View + Menu на геймпаде"/>
-        <TextBlock Margin="0,7,0,0" TextWrapping="Wrap" Foreground="#EED9D3" Text="Нажмите в окне игры. На вкладке Samogon можно менять масштаб, свет и генерацию кадров. Это отдельное меню поверх игры."/>
+        <TextBlock Margin="0,7,0,0" TextWrapping="Wrap" Foreground="#EED9D3" Text="Меню откроется поверх игры. На вкладке Samogon меняются масштаб, лимиты, генерация кадров и фильтры."/>
        </StackPanel>
       </Border>
       <Grid Margin="3,0">
        <Grid.ColumnDefinitions><ColumnDefinition Width="126"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
        <Grid.RowDefinitions>
-        <RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="30"/>
+        <RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="30"/>
        </Grid.RowDefinitions>
-       <TextBlock Grid.Row="0" FontWeight="SemiBold" Text="Q  /  E"/><TextBlock Grid.Column="1" Grid.Row="0" Foreground="#CCD3DF" Text="Перейти на другую вкладку"/>
+       <TextBlock Grid.Row="0" FontWeight="SemiBold" Text="Q / E    ·    LB / RB"/><TextBlock Grid.Column="1" Grid.Row="0" Foreground="#CCD3DF" Text="Переключать вкладки"/>
        <TextBlock Grid.Row="1" FontWeight="SemiBold" Text="↑ ↓    /    ← →"/><TextBlock Grid.Column="1" Grid.Row="1" Foreground="#CCD3DF" Text="Выбрать настройку или изменить значение"/>
        <TextBlock Grid.Row="2" FontWeight="SemiBold" Text="F9"/><TextBlock Grid.Column="1" Grid.Row="2" Foreground="#CCD3DF" Text="Переключить вид статистики"/>
        <TextBlock Grid.Row="3" FontWeight="SemiBold" Text="F1"/><TextBlock Grid.Column="1" Grid.Row="3" Foreground="#CCD3DF" Text="Показать клавиши для текущего транспорта"/>
        <TextBlock Grid.Row="4" FontWeight="SemiBold" Text="F10"/><TextBlock Grid.Column="1" Grid.Row="4" Foreground="#CCD3DF" Text="Вернуться в игру"/>
+       <TextBlock Grid.Row="5" FontWeight="SemiBold" Foreground="#FFA581" Text="E   × 3"/>
+       <TextBlock Grid.Column="1" Grid.Row="5" Foreground="#EED9D3" Text="От Samogon до «Клавиши» и полёта"/>
       </Grid>
       <Border BorderThickness="0,1,0,0" BorderBrush="#343844" Padding="0,14,0,0" Margin="0,1,0,0">
        <StackPanel>
