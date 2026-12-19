@@ -176,6 +176,15 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static LAUNCHER_MENU: AtomicBool = AtomicBool::new(false);
+
+/// One-shot open, never toggle. The input thread handles it in the same
+/// place as a physical F10 press, after any active file dialog or rebind.
+pub(crate) fn launcher_menu() {
+    if !menu_open() {
+        LAUNCHER_MENU.store(true, Ordering::Release);
+    }
+}
 
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)

@@ -31,7 +31,7 @@
     <TextBlock Name="PageTitle" Text="Запуск" FontSize="24" FontWeight="SemiBold" VerticalAlignment="Center"/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
      <Button Name="KeysHelp" Style="{StaticResource SoftButton}" Padding="11,6" Margin="0,0,18,0" ToolTip="Как открыть настройки в окне игры">
-      <StackPanel Orientation="Horizontal"><TextBlock FontWeight="Bold" Foreground="#FFA581" Text="F10"/><TextBlock Margin="9,0,0,0" Text="Меню в игре"/></StackPanel>
+      <StackPanel Orientation="Horizontal"><TextBlock FontWeight="Bold" Foreground="#FFA581" Text="F10"/><TextBlock Name="KeysLabel" Margin="9,0,0,0" Text="Меню в игре"/></StackPanel>
      </Button>
      <Ellipse Name="StateDot" Fill="#67D7AC" Width="8" Height="8" Margin="0,1,8,0"/>
      <TextBlock Name="State" VerticalAlignment="Center" MaxWidth="224" TextTrimming="CharacterEllipsis" Text="Проверка файлов" Foreground="#B7C0CD" FontSize="13"/>
@@ -193,7 +193,7 @@
       <Border Margin="0,18,0,13" Padding="15" Background="#332621" CornerRadius="10">
        <StackPanel>
         <TextBlock Foreground="#FFA581" FontSize="17" FontWeight="SemiBold" Text="F10    или    View + Menu на геймпаде"/>
-        <TextBlock Margin="0,7,0,0" TextWrapping="Wrap" Foreground="#EED9D3" Text="В окне игры откроется отдельное меню. На первой вкладке Samogon можно менять масштаб, свет и генерацию кадров."/>
+        <TextBlock Margin="0,7,0,0" TextWrapping="Wrap" Foreground="#EED9D3" Text="Нажмите в окне игры. На вкладке Samogon можно менять масштаб, свет и генерацию кадров. Это отдельное меню поверх игры."/>
        </StackPanel>
       </Border>
       <Grid Margin="3,0">
@@ -202,7 +202,7 @@
         <RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="30"/>
        </Grid.RowDefinitions>
        <TextBlock Grid.Row="0" FontWeight="SemiBold" Text="Q  /  E"/><TextBlock Grid.Column="1" Grid.Row="0" Foreground="#CCD3DF" Text="Перейти на другую вкладку"/>
-       <TextBlock Grid.Row="1" FontWeight="SemiBold" Text="↑ ↓    /    ← →"/><TextBlock Grid.Column="1" Grid.Row="1" Foreground="#CCD3DF" Text="Выбрать настройку и изменить значение"/>
+       <TextBlock Grid.Row="1" FontWeight="SemiBold" Text="↑ ↓    /    ← →"/><TextBlock Grid.Column="1" Grid.Row="1" Foreground="#CCD3DF" Text="Выбрать настройку или изменить значение"/>
        <TextBlock Grid.Row="2" FontWeight="SemiBold" Text="F9"/><TextBlock Grid.Column="1" Grid.Row="2" Foreground="#CCD3DF" Text="Переключить вид статистики"/>
        <TextBlock Grid.Row="3" FontWeight="SemiBold" Text="F1"/><TextBlock Grid.Column="1" Grid.Row="3" Foreground="#CCD3DF" Text="Показать клавиши для текущего транспорта"/>
        <TextBlock Grid.Row="4" FontWeight="SemiBold" Text="F10"/><TextBlock Grid.Column="1" Grid.Row="4" Foreground="#CCD3DF" Text="Вернуться в игру"/>
@@ -210,6 +210,8 @@
       <Border BorderThickness="0,1,0,0" BorderBrush="#343844" Padding="0,14,0,0" Margin="0,1,0,0">
        <StackPanel>
         <CheckBox Name="MenuEdit" Content="Разрешить менять графику в игре"/>
+        <Button Name="KeysOpen" Style="{StaticResource SoftButton}" Padding="12,8" Visibility="Collapsed"
+                HorizontalContentAlignment="Center" Foreground="#FFA581" Content="Открыть настройки в игре     →"/>
         <TextBlock Margin="0,9,0,0" FontSize="13" Foreground="#AEB7C6" TextWrapping="Wrap" Name="KeyNote"/>
        </StackPanel>
       </Border>

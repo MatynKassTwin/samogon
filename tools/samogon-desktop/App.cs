@@ -110,9 +110,25 @@ internal sealed class App {
     void KeyText(){
         bool editable=s.Tune.Pick[MenuIndex]==0;
         C("MenuEdit").IsChecked=editable;
+        C("MenuEdit").Visibility=running?Visibility.Collapsed:Visibility.Visible;
         C("MenuEdit").IsEnabled=!running;
+        B("KeysOpen").Visibility=running?Visibility.Visible:Visibility.Collapsed;
+        if(running) {
+            T("KeyNote").Text="Лаунчер свернётся. Вернитесь в игру через Alt + Tab, если окно осталось на заднем плане.";
+            return;
+        }
         T("KeyNote").Text=(editable?"Если вкладок нет, переключите стиль меню с классического на новый.":"Часть параметров закреплена профилем лаунчера.")+
-            (running?" Настройки запуска доступны после выхода из игры.":" Переключатель действует со следующего запуска.");
+            " Переключатель действует со следующего запуска.";
+    }
+    void OpenGameMenu(){
+        if(!running||preview)return;
+        if(Session.SignalMenu(closeId)){
+            KeySheet(false);
+            w.WindowState=WindowState.Minimized;
+            return;
+        }
+        KeySheet(true);
+        T("KeyNote").Text="Движок пока не принял команду. После загрузки нажмите F10 в игре или повторите попытку.";
     }
     void SetupHarbor(){
         harbor=new Harbor(Find<Panel>("Illustration"));
@@ -123,11 +139,15 @@ internal sealed class App {
         Find<ScrollViewer>("Scroll").ScrollChanged+=delegate{Motion();};
         Find<StackPanel>("Home").IsVisibleChanged+=delegate{Motion();};
         ActionFor("KeysHelp",()=>KeySheet(true));ActionFor("KeysClose",()=>KeySheet(false));
+        ActionFor("KeysOpen",OpenGameMenu);
         w.PreviewKeyDown+=(o,e)=>{
             var key=e.Key==System.Windows.Input.Key.System?e.SystemKey:e.Key;
             if(System.Windows.Input.Keyboard.Modifiers!=System.Windows.Input.ModifierKeys.None)return;
             if(key==System.Windows.Input.Key.F10 || (keys && key==System.Windows.Input.Key.Escape)){
-                if(!e.IsRepeat)KeySheet(!keys);
+                if(!e.IsRepeat){
+                    if(!keys && running && key==System.Windows.Input.Key.F10)OpenGameMenu();
+                    else KeySheet(!keys);
+                }
                 e.Handled=true;
             }
         };
@@ -334,6 +354,8 @@ internal sealed class App {
             Find<Border>("LivePanel").Visibility=running?Visibility.Visible:Visibility.Collapsed;
             Find<StackPanel>("LaunchOptions").Visibility=running?Visibility.Collapsed:Visibility.Visible;
             C("Effects").IsChecked=s.Effects;
+            T("KeysLabel").Text=running?"Настройки в игре":"Меню в игре";
+            B("KeysHelp").ToolTip=running?"F10 открывает меню прямо в игре":"Как открыть настройки в окне игры";
             if(keys)KeyText();
             Layout();
             B("Run").IsEnabled=running||err==null;
@@ -493,6 +515,9 @@ internal sealed class App {
             live.Feed("render phases are built\nhost: 20.0 fps, 50.0 ms/frame (copies), 3000 draws/frame (0 being made)\n"+
                 "host: ChanceFrame: 40.0 Present calls/s, 20.0 title frames/s (all results)\n",0);
             ShowLive();Snapshot(dest,"Game"+j);
+            B("KeysHelp").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if(!keys || !B("KeysOpen").IsVisible || C("MenuEdit").IsVisible)throw new Exception("In-game command");
+            Snapshot(dest,"Open-"+j);KeySheet(false);
             if(!B("Run").IsEnabled||T("PlayLabel").Text!="Закрыть игру")throw new Exception("Close button unavailable");
             running=false;live=null;Refresh(false);
         }

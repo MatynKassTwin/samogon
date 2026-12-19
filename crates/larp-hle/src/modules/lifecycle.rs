@@ -312,11 +312,11 @@ fn detach_ime(hwnd: HWND) {
 // No PID or title matching. The launcher gives only this child an opaque
 // launch ID. Accept a 32-digit hex GUID, never an arbitrary object path.
 #[cfg(windows)]
-fn close_event(id: &str) -> Option<Vec<u16>> {
+fn launcher_events(id: &str) -> Option<[Vec<u16>; 2]> {
     if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    Some(format!("Local\\Samogon.Close.{id}\0").encode_utf16().collect())
+    Some(["Close", "Menu"].map(|action| format!("Local\\Samogon.{action}.{id}\0").encode_utf16().collect()))
 }
 
 /// WM_CLOSE may never reach the main window while it is being recreated
@@ -325,29 +325,45 @@ fn close_event(id: &str) -> Option<Vec<u16>> {
 #[cfg(windows)]
 pub(crate) fn listen_for_launcher() {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-    let Some(name) = std::env::var("SAMOGON_CLOSE_ID").ok().and_then(|id| close_event(&id)) else {
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
+    let Some([name, menu_name]) = std::env::var("SAMOGON_CLOSE_ID").ok().and_then(|id| launcher_events(&id)) else {
         return;
     };
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
-        let start = std::thread::Builder::new().name("Samogon close".into()).spawn(move || {
-            // SAFETY: name is NUL terminated, null attributes select default
-            // access and a non-inheritable handle. The waiter owns that handle.
-            let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
-            if event.is_null() {
+        let start = std::thread::Builder::new().name("Samogon commands".into()).spawn(move || {
+            // SAFETY: local NUL-terminated names, default access, non-inheritable
+            // auto-reset events. The waiter alone owns both handles.
+            let close = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+            if close.is_null() {
                 tracing::warn!("Samogon: close signal unavailable, use the window");
                 return;
             }
             tracing::info!("Samogon: launcher close signal ready");
-            // SAFETY: no other thread owns this handle. End only on a signal.
-            let signalled = unsafe {
-                let status = WaitForSingleObject(event, INFINITE);
-                CloseHandle(event);
-                status == WAIT_OBJECT_0
+            let menu = unsafe { CreateEventW(std::ptr::null(), 0, 0, menu_name.as_ptr()) };
+            let handles = [close, menu];
+            let count = if menu.is_null() { 1 } else { 2 };
+            let signalled = loop {
+                // SAFETY: both entries (or just close) are alive. Close wins
+                // if both commands are pending. The waiter never paints a UI.
+                let status = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE) };
+                if count == 2 && status == WAIT_OBJECT_0 + 1 {
+                    crate::settings::launcher_menu();
+                    continue;
+                }
+                break status == WAIT_OBJECT_0;
             };
+            // SAFETY: the previous wait has returned.
+            unsafe {
+                if !menu.is_null() {
+                    CloseHandle(menu);
+                }
+                CloseHandle(close);
+            }
             if signalled {
                 end_title("launcher close request", Box::new(|| {}));
+            } else {
+                tracing::warn!("Samogon: command listener stopped, use the window");
             }
         });
         if let Err(e) = start {
@@ -568,10 +584,11 @@ mod wndproc_tests {
     #[test]
     fn launcher_close_names_are_local_and_per_launch() {
         let token = "baba55aa01ff04dd99999999000111ee";
-        let name = String::from_utf16(&close_event(token).unwrap()).unwrap();
-        assert_eq!(name, format!("Local\\Samogon.Close.{token}\0"));
+        let [close, menu] = launcher_events(token).unwrap();
+        assert_eq!(String::from_utf16(&close).unwrap(), format!("Local\\Samogon.Close.{token}\0"));
+        assert_eq!(String::from_utf16(&menu).unwrap(), format!("Local\\Samogon.Menu.{token}\0"));
         for bad in ["", "hi", &token[1..], "Global\\C000000000000000000000000", "0000000000000000000000000000000\0"] {
-            assert!(close_event(bad).is_none());
+            assert!(launcher_events(bad).is_none());
         }
     }
 

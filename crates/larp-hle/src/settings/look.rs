@@ -1877,6 +1877,25 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("frame_generator = chanceframe"));
         press(TOGGLE);
         assert!(!crate::settings::is_open());
+
+        {
+            let mut guard = crate::settings::state();
+            let s = guard.as_mut().unwrap();
+            menu::set_value(s, "style", Some("classic"));
+            assert!(menu::classic(s));
+        }
+        crate::settings::launcher_menu();
+        assert!(input_with_state(0, 0, &[]));
+        screenshot("launcher.ppm");
+        let guard = crate::settings::state();
+        assert_eq!(view(guard.as_ref().unwrap()).tab, 0);
+        drop(guard);
+        crate::settings::launcher_menu();
+        assert!(input_with_state(0, 0, &[]));
+        assert!(crate::settings::is_open());
+        press(TOGGLE);
+        assert!(!crate::settings::is_open());
+        assert!(menu::classic(crate::settings::state().as_ref().unwrap()));
     }
 
     fn sample(ask_reset: bool) -> View {

@@ -146,6 +146,7 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     desktop: bool,
+    launcher_tab: bool,
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
@@ -219,7 +220,7 @@ fn classic_for(style: Option<&str>, desktop: bool) -> bool {
 }
 
 pub(super) fn classic(s: &State) -> bool {
-    classic_for(value(s, "style").as_deref(), std::env::var_os("SAMOGON_MENU").is_some())
+    !s.menu.launcher_tab && classic_for(value(s, "style").as_deref(), std::env::var_os("SAMOGON_MENU").is_some())
 }
 
 #[test]
@@ -271,6 +272,7 @@ pub(super) fn switch_console(s: &mut State) {
 /// The other style, kept in its file.
 pub(super) fn switch_style(s: &mut State) {
     let to = !classic(s);
+    s.menu.launcher_tab = false;
     set_value(s, "style", Some(if to { "classic" } else { "new" }));
 }
 
@@ -664,7 +666,16 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    if pressed & TOGGLE != 0 {
+    let launcher = super::LAUNCHER_MENU.load(std::sync::atomic::Ordering::Relaxed)
+        && super::LAUNCHER_MENU.swap(false, std::sync::atomic::Ordering::AcqRel);
+    if launcher && !s.menu.open {
+        // Explicit launcher action always opens the first tab. F10 alone
+        // continues to respect the saved layout and the previous selection.
+        s.menu.launcher_tab = true;
+        s.menu.look = Default::default();
+        tracing::info!("Samogon: launcher opened the in-game settings tab");
+    }
+    if pressed & TOGGLE != 0 || (launcher && !s.menu.open) {
         if s.menu.open {
             close(s);
         } else {
@@ -712,6 +723,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.launcher_tab = false;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
     s.menu.edit = None;

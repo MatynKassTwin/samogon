@@ -252,6 +252,13 @@ internal static class SessionTests {
             Check(close!=other && close.Length==32 && !Session.SignalClose(null),"unique close token");
             using(var signal=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,@"Local\Samogon.Close."+close)) {
                 Check(!Session.SignalClose(other) && !signal.WaitOne(0),"different launch untouched");
+            using(var menu=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,@"Local\Samogon.Menu."+close)) {
+                Check(!Session.SignalMenu(null) && !Session.SignalMenu(other) && !menu.WaitOne(0),"menu launch token");
+                Check(Session.SignalMenu(close) && menu.WaitOne(1000) && !menu.WaitOne(0),"open menu once");
+                Check(!signal.WaitOne(0),"open menu never requests exit");
+                Check(Session.SignalClose(close) && signal.WaitOne(1000) && !menu.WaitOne(0),"exit never opens menu");
+            }
+            Check(!Session.SignalMenu(close),"menu command unavailable");
                 Check(Session.SignalClose(close) && signal.WaitOne(1000) && !signal.WaitOne(0),"one request for this launch");
             }
             Check(!Session.SignalClose(close),"old engine fallback");

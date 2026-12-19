@@ -179,11 +179,13 @@ internal sealed class Session {
     internal string Log {get {return Path.Combine(Logs,"play.log");}}
     internal string Report {get {return Path.Combine(Logs,"samogon-report.txt");}}
     internal const string CloseId = "SAMOGON_CLOSE_ID";
-    internal static bool SignalClose(string id) {
+    internal static bool SignalClose(string id) {return Signal(id,@"Local\Samogon.Close.");}
+    internal static bool SignalMenu(string id) {return Signal(id,@"Local\Samogon.Menu.");}
+    static bool Signal(string id,string prefix) {
         Guid guid;
         if(!Guid.TryParseExact(id,"N",out guid))return false;
         try {
-            using(var signal=System.Threading.EventWaitHandle.OpenExisting(@"Local\Samogon.Close."+guid.ToString("N"),
+            using(var signal=System.Threading.EventWaitHandle.OpenExisting(prefix+guid.ToString("N"),
                 System.Security.AccessControl.EventWaitHandleRights.Modify))return signal.Set();
         } catch(System.Threading.WaitHandleCannotBeOpenedException){} catch(UnauthorizedAccessException){} catch(IOException){}
         return false;
