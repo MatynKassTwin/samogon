@@ -5248,10 +5248,9 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    let rate = crate::surface_rate::begin(list, self.opaque_targets, &self.viewports);
+                    crate::surface_rate::apply(list, self.opaque_targets, &self.viewports);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
-                    drop(rate);
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -6642,13 +6641,12 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
-            let rate = crate::surface_rate::begin(list, self.opaque_targets, &self.viewports);
+            crate::surface_rate::apply(list, self.opaque_targets, &self.viewports);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            drop(rate);
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -6944,13 +6942,12 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
-            let rate = crate::surface_rate::begin(list, self.opaque_targets, &self.viewports);
+            crate::surface_rate::apply(list, self.opaque_targets, &self.viewports);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            drop(rate);
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -7164,7 +7161,7 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
-        let rate = crate::surface_rate::begin(list, if kind == DISPATCH { 0 } else { self.opaque_targets }, &self.viewports);
+        crate::surface_rate::apply(list, if kind == DISPATCH { 0 } else { self.opaque_targets }, &self.viewports);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -7187,7 +7184,6 @@ impl State {
                 )
             }
         };
-        drop(rate);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]

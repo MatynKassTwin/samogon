@@ -1697,6 +1697,7 @@ fn dispatch_chance(ctx: &Context, desc: *const u8, title_list: This, d: &ChanceI
     let mut code = FFX_ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
+        crate::surface_rate::full(list);
         ran = true;
         let (Some(color), Some(out)) = (input_resource(list, d.color), output_resource(list, d.out)) else {
             SKIPPED.fetch_add(1, Relaxed);
@@ -1875,6 +1876,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
+        crate::surface_rate::full(list);
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {

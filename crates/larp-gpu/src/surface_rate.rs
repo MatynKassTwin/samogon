@@ -2,6 +2,7 @@
 //! render-target size, the graphics PSO or the pipeline cache identity. Only
 //! the base rate is used, so tier 1 devices need no shading-rate image.
 use crate::host::HostList;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Once, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -22,8 +23,11 @@ fn choose(
 
 pub(crate) fn extended() -> bool {
     static WIDE: OnceLock<bool> = OnceLock::new();
-    *WIDE.get_or_init(|| cfg!(windows) && std::env::var_os("SAMOGON_MENU").is_some()
-        && std::env::var("SAMOGON_VRS").as_deref() == Ok("wide"))
+    *WIDE.get_or_init(|| {
+        cfg!(windows)
+            && std::env::var_os("SAMOGON_MENU").is_some()
+            && std::env::var("SAMOGON_VRS").as_deref() == Ok("wide")
+    })
 }
 
 fn configured() -> D3D12_SHADING_RATE {
@@ -73,51 +77,107 @@ fn main_view(viewports: &[D3D12_VIEWPORT]) -> bool {
         && (1.3..=2.5).contains(&(vp.Width / vp.Height))
 }
 
-/// A scope limited to one command. A split list, private pass, dispatch or
-/// failing draw must never transfer a coarse rate to the next command.
-pub(crate) struct Surface<'a>(&'a HostList);
-impl Drop for Surface<'_> {
+/// The current base rate belongs to an open direct list. A list has one
+/// recorder at a time; the flag is atomic because HostList is also shared
+/// with code that retires completed lists. A new list starts at 1x1.
+#[derive(Default)]
+pub(crate) struct Recorded(AtomicBool);
+
+impl Recorded {
     #[inline]
-    fn drop(&mut self) {
-        // SAFETY: this is the same open direct list on which begin succeeded.
-        unsafe { self.0.list7.RSSetShadingRate(D3D12_SHADING_RATE_1X1, None) };
+    fn change(&self, coarse: bool) -> bool {
+        if self.0.load(Relaxed) == coarse {
+            return false;
+        }
+        self.0.store(coarse, Relaxed);
+        true
+    }
+
+    pub(crate) fn reset(&self) {
+        self.0.store(false, Relaxed);
     }
 }
 
+static COARSE: AtomicU64 = AtomicU64::new(0);
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
 #[inline]
-pub(crate) fn begin<'a>(
-    list: &'a HostList,
-    targets: u8,
-    viewports: &[D3D12_VIEWPORT],
-) -> Option<Surface<'a>> {
+fn detailed() -> bool {
+    static DETAIL: OnceLock<bool> = OnceLock::new();
+    *DETAIL.get_or_init(|| std::env::var("LARP_GPU_PROFILE").as_deref() == Ok("deep"))
+}
+
+pub(crate) fn report() {
+    if detailed() {
+        let coarse = COARSE.swap(0, Relaxed);
+        let changes = CHANGES.swap(0, Relaxed);
+        if coarse != 0 {
+            tracing::info!("Samogon VRS: coarse_draws={coarse} rate_changes={changes}");
+        }
+    }
+}
+
+/// Restore full shading before unclassified draws, private graphics
+/// passes or lending the list to another implementation.
+#[inline]
+pub(crate) fn full(list: &HostList) {
+    if list.surface_rate.change(false) {
+        // SAFETY: this open list has accepted a coarse rate, hence
+        // is a direct list on a tier 1+ device.
+        unsafe { list.list7.RSSetShadingRate(D3D12_SHADING_RATE_1X1, None) };
+        if detailed() {
+            CHANGES.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Called right before *every* title draw, including indirect and mesh.
+/// Reuse an identical rate only on this list. Dispatches carry no
+/// shading rate; private passes and list resets restore the default.
+#[inline]
+pub(crate) fn apply(list: &HostList, targets: u8, viewports: &[D3D12_VIEWPORT]) {
     if targets == 0 {
-        return None;
+        return full(list);
     }
     let rate = configured();
     if rate == D3D12_SHADING_RATE_1X1 || !main_view(viewports) {
-        return None;
+        return full(list);
     }
     // Auxiliary passes are opt-in and must be at the actual render size.
     // Avoid reflection atlases and layers rendered at the output resolution.
     if targets != 6 {
         let [w, h] = crate::dlss::last_render_extent();
         if viewports[0].Width != w as f32 || viewports[0].Height != h as f32 {
-            return None;
+            return full(list);
         }
     }
     static FIRST: [Once; 3] = [const { Once::new() }; 3];
-    let index = match targets { 6 => 0, 3 => 1, 2 => 2, _ => return None };
+    let index = match targets {
+        6 => 0,
+        3 => 1,
+        2 => 2,
+        _ => return full(list),
+    };
     FIRST[index].call_once(|| {
         tracing::info!(
             "Samogon VRS: shading opaque surfaces at {}x{} viewport targets={}",
             viewports[0].Width,
-            viewports[0].Height, targets
+            viewports[0].Height,
+            targets
         )
     });
     // SAFETY: an open graphics list on a tier 1+ device. No per-primitive
     // combiner or shading-rate image, only the tier 1 base rates.
-    unsafe { list.list7.RSSetShadingRate(rate, None) };
-    Some(Surface(list))
+    let changed = list.surface_rate.change(true);
+    if changed {
+        unsafe { list.list7.RSSetShadingRate(rate, None) };
+    }
+    if detailed() {
+        COARSE.fetch_add(1, Relaxed);
+        if changed {
+            CHANGES.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -142,6 +202,25 @@ mod tests {
             choose(true, D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED, "2x1"),
             D3D12_SHADING_RATE_1X1
         );
+    }
+    #[test]
+    fn adjacent_draws_reuse_only_their_own_lists_rate() {
+        let first = Recorded::default();
+        let other = Recorded::default();
+        assert!(!first.change(false));
+        assert!(first.change(true));
+        for _ in 0..100 {
+            assert!(!first.change(true));
+            assert!(!other.change(false));
+        }
+        assert!(other.change(true));
+        assert!(first.change(false)); // private depth pass
+        assert!(!first.change(false));
+        assert!(first.change(true));
+        first.reset(); // list split or reuse
+        assert!(!first.change(false));
+        assert!(first.change(true));
+        assert!(other.change(false));
     }
     #[test]
     fn single_main_view_only() {
