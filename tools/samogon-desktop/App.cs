@@ -23,7 +23,7 @@ namespace Samogon {
 internal sealed class App {
     Window w;
     Session s;
-    bool updating, preview, running;
+    bool updating, preview, running, preloading, warmCancel;
     readonly Button[] nav=new Button[5], profiles=new Button[3], tabs=new Button[3];
     readonly ComboBox[] fields=new ComboBox[8];
     readonly string[] pages={"Home","Graphics","Advanced","Data","Guide"}, labels={"Запуск","Графика","Параметры","Данные","Справка"};
@@ -112,7 +112,11 @@ internal sealed class App {
         C("MenuEdit").IsChecked=editable;
         C("MenuEdit").Visibility=running?Visibility.Collapsed:Visibility.Visible;
         C("MenuEdit").IsEnabled=!running;
-        B("KeysOpen").Visibility=running?Visibility.Visible:Visibility.Collapsed;
+        B("KeysOpen").Visibility=running&&!preloading?Visibility.Visible:Visibility.Collapsed;
+        if(preloading) {
+            T("KeyNote").Text="Дождитесь окончания прогрева. Настройки доступны при обычном запуске игры.";
+            return;
+        }
         if(running) {
             T("KeyNote").Text="Лаунчер свернётся. Вернитесь в игру через Alt + Tab, если окно осталось на заднем плане.";
             return;
@@ -121,7 +125,7 @@ internal sealed class App {
             " Переключатель действует со следующего запуска.";
     }
     void OpenGameMenu(){
-        if(!running||preview)return;
+        if(!running||preview||preloading)return;
         if(Session.SignalMenu(closeId)){
             KeySheet(false);
             w.WindowState=WindowState.Minimized;
@@ -145,7 +149,7 @@ internal sealed class App {
             if(System.Windows.Input.Keyboard.Modifiers!=System.Windows.Input.ModifierKeys.None)return;
             if(key==System.Windows.Input.Key.F10 || (keys && key==System.Windows.Input.Key.Escape)){
                 if(!e.IsRepeat){
-                    if(!keys && running && key==System.Windows.Input.Key.F10)OpenGameMenu();
+                    if(!keys && running && !preloading && key==System.Windows.Input.Key.F10)OpenGameMenu();
                     else KeySheet(!keys);
                 }
                 e.Handled=true;
@@ -236,6 +240,7 @@ internal sealed class App {
         }
         ActionFor("Edit",()=>Show(1)); ActionFor("Reset",()=>Choose(0));
         ActionFor("Pick",PickGame);ActionFor("Run",Run);
+        ActionFor("Preload",delegate{if(!running&&!preview)StartSession(true);});
         ActionFor("BrowseSaves",()=>Browse(Path.Combine(s.Data,"saves")));
         ActionFor("BrowseCopies",()=>Browse(s.Copies));ActionFor("BrowseLogs",()=>Browse(s.Logs));
         ActionFor("Backup",delegate{string dst=s.Backup();FillData();T("SaveInfo").Text="Копия сохранена  ·  "+Path.GetFileName(dst);});
@@ -306,6 +311,12 @@ internal sealed class App {
     void FillData() {
         RefreshSaves();
         T("CacheInfo").Text=s.CacheCount();
+        bool available=s.CanPreload;
+        var problem=s.Problem();
+        B("Preload").IsEnabled=!running&&available&&problem==null;
+        T("WarmNote").Text=running?(preloading?"Ход прогрева виден в разделе «Запуск».":"Сначала закройте игру."):
+            problem??(!available?"После первой игры здесь можно будет заранее подготовить встреченные эффекты.":
+            "Заранее подготовить знакомые эффекты. Движок откроется и закроется сам. Сохранения и последний отчёт останутся на месте.");
         T("Report").Text=File.Exists(s.Report)?File.ReadAllText(s.Report,Encoding.UTF8):"После выхода из игры здесь появятся базовый FPS, расход видеопамяти и задержки при подготовке шейдеров.";
     }
     void Browse(string dir) {
@@ -333,8 +344,8 @@ internal sealed class App {
             C("Reserve").IsEnabled=Find<Panel>("Advanced").IsEnabled=Find<Panel>("Graphics").IsEnabled=B("Pick").IsEnabled=!running;
             fields[6].IsEnabled=!s.Reserve;
             if(s.Reserve)fields[6].SelectedIndex=0;
-            if(running)B("Backup").IsEnabled=false;
-            else if(Find<StackPanel>("Data").Visibility==Visibility.Visible)RefreshSaves();
+            if(running)B("Backup").IsEnabled=B("Preload").IsEnabled=false;
+            else if(Find<StackPanel>("Data").Visibility==Visibility.Visible)FillData();
             string mode=match<0?"Свой профиль":Session.Names[match];
             string up=s.Cubic?"Catmull–Rom":"ChanceScale";
             string gen=Session.Options[1][s.Pick[1]];
@@ -347,19 +358,19 @@ internal sealed class App {
             T("GamePath").ToolTip=preview?null:s.Game;
             var err=s.Problem();
             T("State").ToolTip=err;
-            T("State").Text=running?"Игра запущена":(err??"Всё готово");
+            T("State").Text=preloading?"Прогрев шейдеров":running?"Игра запущена":(err??"Всё готово");
             Find<System.Windows.Shapes.Ellipse>("StateDot").Fill=Color(err==null?"#68DAB2":"#FFB36B");
-            T("FooterTitle").Text=running?"Игра запущена":(err??mode+"   ·   "+Session.Sizes[scale]);
-            T("FooterText").Text=running?live.Summary:(err==null?gen+"    /    "+(s.Reserve?"Резерв для системы":"Цель "+Session.Options[6][s.Pick[6]])+"    /    "+Session.Options[2][s.Pick[2]]:"Проверьте папку Samogon и путь к игре.");
+            T("FooterTitle").Text=preloading?"Прогрев шейдеров":running?"Игра запущена":(err??mode+"   ·   "+Session.Sizes[scale]);
+            T("FooterText").Text=preloading?WarmSummary():running?live.Summary:(err==null?gen+"    /    "+(s.Reserve?"Резерв для системы":"Цель "+Session.Options[6][s.Pick[6]])+"    /    "+Session.Options[2][s.Pick[2]]:"Проверьте папку Samogon и путь к игре.");
             Find<Border>("LivePanel").Visibility=running?Visibility.Visible:Visibility.Collapsed;
             Find<StackPanel>("LaunchOptions").Visibility=running?Visibility.Collapsed:Visibility.Visible;
             C("Effects").IsChecked=s.Effects;
-            T("KeysLabel").Text=running?"Настройки в игре":"Меню в игре";
-            B("KeysHelp").ToolTip=running?"F10 открывает меню прямо в игре":"Как открыть настройки в окне игры";
+            T("KeysLabel").Text=running&&!preloading?"Настройки в игре":"Меню в игре";
+            B("KeysHelp").ToolTip=running&&!preloading?"F10 открывает меню прямо в игре":"Как открыть настройки в окне игры";
             if(keys)KeyText();
             Layout();
             B("Run").IsEnabled=running||err==null;
-            T("PlayLabel").Text=running?"Закрыть игру":"Запустить";
+            T("PlayLabel").Text=preloading?"Остановить":running?"Закрыть игру":"Запустить";
             Find<System.Windows.Shapes.Path>("PlayIcon").Visibility=running?Visibility.Collapsed:Visibility.Visible;
             if(persist&&!preview)s.Save();
         }finally{updating=false;}
@@ -392,36 +403,54 @@ internal sealed class App {
         if(preview)return;
         if(running){
             var shell=proc;
-            if(MessageBox.Show(w,"Закрыть игру? Несохранённый прогресс может быть потерян.","Samogon",
+            if(preloading && warmCancel)return;
+            if(MessageBox.Show(w,preloading?"Остановить прогрев? Часть эффектов придётся подготовить при запуске.":"Закрыть игру? Несохранённый прогресс может быть потерян.","Samogon",
                 MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
             if(shell!=proc||shell.HasExited)return;
             if(!RequestClose(shell))MessageBox.Show(w,"Окно этого сеанса не найдено. Если игра загружается, повторите позже.","Samogon");
+            else if(preloading){warmCancel=true;B("Run").IsEnabled=false;ShowLive();}
             else T("FooterTitle").Text="Запрошено закрытие игры";
             return;
         }
+        StartSession(false);
+    }
+    void StartSession(bool warm){
         string msg=s.Problem();if(msg!=null)throw new IOException(msg);
+        if(warm&&!s.CanPreload)throw new IOException("Сначала запустите игру, чтобы собрать список эффектов.");
         if(s.Running())throw new IOException("Игра уже запущена из этого пакета.");
         Directory.CreateDirectory(s.Logs);
-        if(File.Exists(s.Log)) {
+        if(warm){
+            Directory.CreateDirectory(s.WarmData);
+            if(File.Exists(s.WarmLog)){
+                Directory.CreateDirectory(Path.Combine(s.Logs,"old"));
+                File.Move(s.WarmLog,Path.Combine(s.Logs,"old","preload-before-"+DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+".log"));
+            }
+        }else if(File.Exists(s.Log)) {
             Directory.CreateDirectory(Path.Combine(s.Logs,"old"));
             string old=Path.Combine(s.Logs,"old","play-before-"+DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+".log");
             File.Copy(s.Log,old);
         }
-        s.Save();
-        var plan=s.Plan();
+        if(!warm)s.Save();
+        var plan=warm?s.PreloadPlan():s.Plan();
         proc=Process.Start(plan);
+        preloading=warm;warmCancel=false;
         closeId=plan.EnvironmentVariables[Session.CloseId];
         live=new LiveProgress();elapsed.Restart();running=true;
-        Refresh(false);Show(0);timer.Start();w.WindowState=WindowState.Minimized;
+        Refresh(false);Show(0);timer.Start();
+        if(!warm)w.WindowState=WindowState.Minimized;
+    }
+    string WarmSummary(){
+        if(warmCancel)return "Ожидаем остановки прогрева…";
+        return live.Phase==LiveProgress.Stage.Menu?"Записываем готовые данные в кэш…":"Движок закроется автоматически.";
     }
     void ShowLive(){
         if(!running||w.WindowState==WindowState.Minimized)return;
         var time=elapsed.Elapsed;
-        string title=live.Title;
+        string title=preloading?(warmCancel?"Завершение":live.Phase==LiveProgress.Stage.Menu?"Запись кэша":"Прогрев шейдеров"):live.Title;
         bool home=Find<StackPanel>("Home").Visibility==Visibility.Visible;
-        T("State").Text="Движок запущен";
-        T("FooterTitle").Text=home?"Текущий сеанс":title;
-        T("FooterText").Text=live.Summary;
+        T("State").Text=preloading?"Прогрев шейдеров":"Движок запущен";
+        T("FooterTitle").Text=home&&!preloading?"Текущий сеанс":title;
+        T("FooterText").Text=preloading?WarmSummary():live.Summary;
         if(!home)return;
         T("LiveTime").Text=time.ToString(time.TotalHours>=1?@"h\:mm\:ss":@"mm\:ss");
         T("LiveTitle").Text=title;
@@ -429,7 +458,7 @@ internal sealed class App {
         T("MetricA").Text=values[0];T("ValueA").Text=values[1];
         T("MetricB").Text=values[2];T("ValueB").Text=values[3];
         T("MetricC").Text=values[4];T("ValueC").Text=values[5];
-        T("LiveHint").Text=live.Hint(time.TotalSeconds);
+        T("LiveHint").Text=preloading?"Идёт подготовка ранее встреченных эффектов. Игра использует отдельную папку данных.":live.Hint(time.TotalSeconds);
         var track=Find<Grid>("LiveTrack");
         track.Visibility=live.Fraction>=0?Visibility.Visible:Visibility.Collapsed;
         if(live.Fraction>=0){
@@ -443,8 +472,17 @@ internal sealed class App {
         if(!running)return;
         if(proc.HasExited){
             timer.Stop();int exit=proc.ExitCode;proc.Dispose();proc=null;closeId=null;
-            running=false;elapsed.Stop();live=null;Refresh(false);
+            bool warm=preloading;
+            running=preloading=false;elapsed.Stop();live=null;Refresh(false);
             if(w.WindowState==WindowState.Minimized)w.WindowState=WindowState.Normal;
+            if(warm){
+                var result=s.PreloadStatus(exit,warmCancel);
+                Show(3);
+                T("FooterTitle").Text=result;
+                T("FooterText").Text="Журнал прогрева   ·   preload.log";
+                T("WarmNote").Text=result+". Последний отчёт об игре сохранён.";
+                return;
+            }
             T("FooterTitle").Text=exit==0?"Игра закрыта":"Игра завершилась с кодом "+exit;
             T("FooterText").Text="Подготовка отчёта на вкладке «Данные»…";
             ThreadPool.QueueUserWorkItem(delegate{
@@ -462,7 +500,7 @@ internal sealed class App {
             });
             return;
         }
-        try {live.Read(s.Log,elapsed.Elapsed.TotalSeconds);}
+        try {live.Read(preloading?s.WarmLog:s.Log,elapsed.Elapsed.TotalSeconds);}
         catch(IOException){}catch(UnauthorizedAccessException){}
         ShowLive();
     }
@@ -508,6 +546,13 @@ internal sealed class App {
             live.Feed("in earlier runs are queued listed=12000 queued=12000 quad_mask_variants=200\n"+
                 "host: 30.0 fps, 33.3 ms/frame (copies), 14 draws/frame (4700 being made)\n",0);
             ShowLive();Snapshot(dest,"Warmup"+j);
+            preloading=true;Refresh(false);ShowLive();
+            if(B("Preload").IsEnabled || !B("Run").IsEnabled || T("PlayLabel").Text!="Остановить" || T("LiveTitle").Text!="Прогрев шейдеров")
+                throw new Exception("Preload controls");
+            Snapshot(dest,"Preload"+j);
+            KeySheet(true);
+            if(B("KeysOpen").IsVisible)throw new Exception("No menu during preload");
+            KeySheet(false);preloading=false;Refresh(false);ShowLive();
             if(harbor.Active || C("MenuEdit").IsEnabled && keys)throw new Exception("Running state");
             live.Feed("every queued one is made, the title gets its input made=12200\n"+
                 "host: 30.0 fps, 33.3 ms/frame (copies), 14 draws/frame (2500 being made)\n",0);

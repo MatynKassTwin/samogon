@@ -159,7 +159,8 @@
       <Border CornerRadius="12" Padding="20,17" Background="#191C23" Margin="0,14,0,0">
        <StackPanel><TextBlock Text="Шейдеры и кэш" FontSize="18" FontWeight="SemiBold"/>
         <TextBlock Name="CacheInfo" Margin="0,8,0,5" TextWrapping="Wrap" Foreground="#D2D8E0"/>
-        <TextBlock Text="Движок готовит ранее встречавшиеся эффекты при загрузке. После обновления первый запуск может занять несколько минут." FontSize="13" TextWrapping="Wrap" Foreground="#AAB3C1"/>
+        <TextBlock Name="WarmNote" FontSize="13" TextWrapping="Wrap" Foreground="#AAB3C1"/>
+        <Button Name="Preload" HorizontalAlignment="Left" Content="Прогреть шейдеры" Style="{StaticResource SoftButton}" Margin="0,14,0,0"/>
        </StackPanel>
       </Border>
       <Border CornerRadius="12" Padding="20,17" Background="#191C23" Margin="0,14,0,0">

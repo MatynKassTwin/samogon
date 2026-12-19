@@ -177,6 +177,37 @@ internal sealed class Session {
         return null;
     }
     internal string Log {get {return Path.Combine(Logs,"play.log");}}
+    internal string WarmLog {get {return Path.Combine(Logs,"preload.log");}}
+    internal string WarmData {get {return Path.Combine(Root,@"cache\preload-data");}}
+    internal bool CanPreload {
+        get {
+            try {
+                string dir=Path.Combine(Root,@"cache\pipelines");
+                return new FileInfo(Path.Combine(dir,"created-pipelines.bin")).Length>8 &&
+                    new FileInfo(Path.Combine(dir,"created-shaders.bin")).Length>8;
+            }catch(IOException){}catch(UnauthorizedAccessException){}
+            return false;
+        }
+    }
+    // A close request also exits cleanly. The success marker from *this*
+    // launch, not its exit code alone, tells us the writer really drained.
+    internal string PreloadStatus(int code,bool cancelled) {
+        if(code!=0)return "Ошибка прогрева · код "+code;
+        try {
+            using(var stream=File.Open(WarmLog,FileMode.Open,FileAccess.Read,FileShare.ReadWrite)){
+                stream.Position=Math.Max(0,stream.Length-65536);
+                using(var reader=new StreamReader(stream,Encoding.UTF8)){
+                    var text=Regex.Replace(reader.ReadToEnd(),@"\x1b\[[0-?]*[ -/]*[@-~]","");
+                    var row=Regex.Match(text,@"pipelines: preload done, leaving\b[^\r\n]*\bmade=(\d+)\b[^\r\n]*\bblobs_not_written=(\d+)\b");
+                    if(row.Success){
+                        if(row.Groups[2].Value!="0")return "Часть кэша не успела записаться";
+                        return row.Groups[1].Value=="0"?"Нет эффектов для прогрева":"Прогрев завершён";
+                    }
+                }
+            }
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+        return cancelled?"Прогрев остановлен":"Завершение прогрева не подтверждено";
+    }
     internal string Report {get {return Path.Combine(Logs,"samogon-report.txt");}}
     internal const string CloseId = "SAMOGON_CLOSE_ID";
     internal static bool SignalClose(string id) {return Signal(id,@"Local\Samogon.Close.");}
@@ -199,6 +230,14 @@ internal sealed class Session {
     }
     internal static string ShaderFolder(string appData,string installation) {
         return Path.Combine(appData,"Samogon","Warm",PackageKey(installation),"shaders");
+    }
+    internal ProcessStartInfo PreloadPlan() {
+        var ps=Plan();
+        var e=ps.EnvironmentVariables;
+        e["LARP_PRELOAD"]="1";
+        e["LARP_DATA_DIR"]=WarmData;
+        e["SAMOGON_PLAYLOG"]=WarmLog;
+        return ps;
     }
     internal ProcessStartInfo Plan() {
         // The command is constant apart from an enumerated budget. Paths only

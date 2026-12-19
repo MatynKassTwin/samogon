@@ -77,7 +77,7 @@
     <Expander Style="{StaticResource HelpSection}" Header="Первый запуск и клавиши" IsExpanded="True">
         <StackPanel>
             <TextBlock Style="{StaticResource HelpText}">На вкладке «Запуск» выберите EXE-файл игры и профиль «Баланс». Запустите игру и дождитесь подготовки шейдеров.</TextBlock>
-            <TextBlock Style="{StaticResource HelpText}">Первый запуск после обновления может занять больше времени. Движок заново готовит кэш. Сохраните его для следующих запусков.</TextBlock>
+            <TextBlock Style="{StaticResource HelpText}">После обновления драйвера или движка откройте «Данные» → «Прогреть шейдеры». Окно игры закроется само. Прогрев использует список прошлых эффектов и отдельную папку данных. Новые эффекты всё ещё могут потребовать времени в игре.</TextBlock>
             <WrapPanel Margin="0,4,0,0">
                 <StackPanel Orientation="Horizontal" Margin="0,0,22,6">
                     <Border Style="{StaticResource HelpKey}"><TextBlock Text="F1"/></Border>

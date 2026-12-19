@@ -33,6 +33,39 @@ internal static class SessionTests {
         Check(expected.Length==actual.Length,"log length");
         for(int i=0;i<actual.Length;i++)Check(actual[i]==expected[i],"log line "+i);
     }
+    static void Preload(Session s) {
+        Check(!s.CanPreload,"no prior list");
+        var dir=Path.Combine(s.Root,@"cache\pipelines");
+        Directory.CreateDirectory(dir);
+        File.WriteAllBytes(Path.Combine(dir,"created-pipelines.bin"),new byte[32]);
+        Check(!s.CanPreload,"need shaders");
+        File.WriteAllBytes(Path.Combine(dir,"created-shaders.bin"),new byte[8]);
+        Check(!s.CanPreload,"empty shader list");
+        File.WriteAllBytes(Path.Combine(dir,"created-shaders.bin"),new byte[32]);
+        Check(s.CanPreload,"both lists");
+        var plan=s.PreloadPlan();
+        var a=plan.EnvironmentVariables;
+        var b=s.Plan().EnvironmentVariables;
+        Check(a["LARP_PRELOAD"]=="1"&&b["LARP_PRELOAD"]==null,"preload isolated");
+        Check(a["LARP_CACHE_DIR"]==b["LARP_CACHE_DIR"]&&a["LARP_DATA_DIR"]==s.WarmData&&
+            !s.WarmData.StartsWith(b["LARP_DATA_DIR"]),"preload leaves saves alone");
+        Check(a[Session.CloseId]!=b[Session.CloseId]&&a["SAMOGON_PLAYLOG"]==s.WarmLog&&
+            b["SAMOGON_PLAYLOG"]==s.Log&&s.WarmLog!=s.Log,"preload log and cancel token");
+        var old=File.ReadAllBytes(s.Log);
+        using(var p=Process.Start(plan))Check(p.WaitForExit(8000)&&p.ExitCode==0,"preload command");
+        Check(File.ReadAllLines(s.WarmLog).Contains("LARP_DATA_DIR="+s.WarmData)&&
+            File.ReadAllBytes(s.Log).SequenceEqual(old),"previous launch log untouched");
+        Check(s.PreloadStatus(0,false).Contains("не подтверждено"),"ordinary exit is not success");
+        Check(s.PreloadStatus(0,true).Contains("остановлен"),"receive cancellation");
+        const string end=" INFO pipelines: preload done, leaving \u001b[1mmade\u001b[0m=222 blobs_not_written=";
+        File.WriteAllText(s.WarmLog,new string('X',128000)+end+"0\r\n");
+        Check(s.PreloadStatus(0,false)=="Прогрев завершён","checked tail");
+        Check(s.PreloadStatus(2,false).Contains("код 2"),"preload failure");
+        File.WriteAllText(s.WarmLog,end+"12");
+        Check(s.PreloadStatus(0,false).Contains("не успела"),"incomplete writer");
+        File.WriteAllText(s.WarmLog,end.Replace("222","0")+"0");
+        Check(s.PreloadStatus(0,false).Contains("Нет эффектов"),"no work");
+    }
     static void Matrix(Session s) {
         string shaders=Session.ShaderFolder(s.Root, s.Root);
         Check(shaders==Session.ShaderFolder(s.Root,s.Root.ToLowerInvariant()+Path.DirectorySeparatorChar),"shader root canonical");
@@ -282,7 +315,7 @@ internal static class SessionTests {
             Directory.CreateDirectory(Path.Combine(test,@"bin\shader-replace-softrt"));
             Environment.SetEnvironmentVariable("LARP_UNEXPECTED_TEST_KEY","sample");
             Environment.SetEnvironmentVariable("SAMOGON_UNEXPECTED_TEST_KEY","sample");
-            Matrix(s); Files(s); TuningOptions(s); LiveChecks(); LiveProgressSceneTests.Run();
+            Matrix(s); Preload(s); Files(s); TuningOptions(s); LiveChecks(); LiveProgressSceneTests.Run();
             Console.WriteLine("PASS "+checks+" checks"); return 0;
         }catch(Exception ex){Console.Error.WriteLine(ex.GetType().Name+" "+ex.Message);return 1;}
     }
