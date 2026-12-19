@@ -234,7 +234,7 @@
         "look.bind.assign": "Assign",
         "look.bind.listen": "Release Enter or A. Press a key or the middle or side mouse button. This replaces all keys on the selected row.",
         "look.bind.use": "Press Enter or controller A, then press a new key. Changes apply immediately. Del during capture clears the row.",
-        "look.bind.restore": "Space or X restores this action's Classic PC keys ({0}).",
+        "look.bind.restore": "Press Space or the controller’s X button to restore the classic keys ({0}).",
         "look.bind.pilot": "These bindings work in the pilot seat. F1 shows the current controls. If on-foot mode is forced, use F5 to turn it off.",
         "look.bind.game_icons": "The game selects icons at launch. Press F1 for your current bindings.",
         "look.bind.takeoff": "Hold throttle ({0}). When the plane has enough speed, ease the nose up ({1}). Retract the landing gear ({2}) after lift-off.",

@@ -193,8 +193,26 @@ fn next_group(tab: &Tab, at: usize) -> usize {
     0
 }
 
+/// Prefer alternatives reachable on a keyboard without a number pad.
+/// The profile's spelling and order still round-trip through the file.
+fn display_binding(text: &str) -> String {
+    if text == "none" || text.is_empty() {
+        return t("look.bind.empty").to_owned();
+    }
+    let mut keys: Vec<_> = text.split(", ").map(|k| match k {
+        "NumAdd" => "Num+",
+        "NumSubtract" => "Num−",
+        "NumMultiply" => "Num*",
+        "NumDivide" => "Num/",
+        "NumDecimal" => "Num.",
+        _ => k,
+    }).collect();
+    keys.sort_by_key(|k| k.starts_with("Num"));
+    keys.join(", ")
+}
+
 fn key_text(key: &str) -> String {
-    mouse::binding_text(key).filter(|v| v != "none").unwrap_or_else(|| t("look.bind.empty").to_owned())
+    display_binding(mouse::binding_text(key).as_deref().unwrap_or("none"))
 }
 
 fn key_help(s: &State, i: usize) -> (String, String, Vec<(String, bool)>, Vec<String>) {
@@ -215,8 +233,8 @@ fn key_help(s: &State, i: usize) -> (String, String, Vec<(String, bool)>, Vec<St
         notes.push(t("look.bind.pad_mode").to_owned());
     }
     if !capturing {
-        let base = mouse::classic_binding(meta);
-        let base = if base == "none" { t("look.bind.empty") } else { base };
+        let canonical = mouse::clean_binding(mouse::classic_binding(meta));
+        let base = display_binding(canonical.as_deref().unwrap_or("none"));
         notes.push(larp_core::i18n::format("look.bind.restore", &[&base]));
         notes.push(format!("\t{}", t(if aircraft { "look.bind.pilot" } else { "look.bind.game_icons" })));
     }
@@ -1613,6 +1631,19 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
     x
 }
 
+/// Keep the cursor visible even for lists longer than the help column.
+/// Reserve space below the list for when a change is applied and what
+/// will actually be rendered. All distances are in 1080p design units.
+fn help_window(options: &[(String, bool)], cursor: Option<usize>, first: f32, bottom: f32, notes: usize) -> std::ops::Range<usize> {
+    let count = options.len();
+    let reserve = if notes == 0 { 0.0 } else { 14.0 + notes as f32 * 39.0 };
+    let room = (bottom - first - reserve).max(0.0);
+    let shown = (1 + (room / 38.0) as usize).min(count);
+    let active = cursor.filter(|&n| n < count).or_else(|| options.iter().position(|o| o.1)).unwrap_or(0);
+    let start = active.saturating_sub(shown / 2).min(count - shown);
+    start..start + shown
+}
+
 /// The picture of `v` for an output `w` x `h`.
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
@@ -1818,22 +1849,43 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // then the text 39 a line.
     let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
+    let room = geo.s(hx1 - hx0);
+    let heading = c.fitted(&v.help_title, heading_font, room);
+    c.text(geo.x(hx0), geo.y(hy + 35.0), &heading, heading_font, WHITE);
     c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, ACCENT, 0.9, true);
     hy += 109.0;
     let step = 39.0;
-    for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
+    let limit = if v.foot_note.is_some() { 944.0 } else { 978.0 };
+    let mut notes = Vec::new();
+    for note in &v.notes {
+        let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
+        for (part, ink, f) in [(warn, ACCENT, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
+            notes.extend(c.wrap(part, f, room).into_iter().map(|l| (l, ink, f)));
+        }
+    }
+    let text_limit = if v.options.len() > 1 { limit - 100.0 } else { limit };
+    let lines = c.wrap(&v.help_text, help_font, room);
+    for (i, line) in lines.iter().enumerate() {
+        let last = hy + step > text_limit && i + 1 < lines.len();
+        let label = if last { c.fitted(&format!("{line}…"), help_font, room) } else { c.fitted(line, help_font, room) };
+        c.text(geo.x(hx0), geo.y(hy), &label, help_font, WHITE);
         hy += step;
+        if last { break; }
     }
     if v.options.len() > 1 {
         hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
+        let shown = help_window(&v.options, v.choosing, hy + 40.0, limit, notes.len());
+        let mut available = room;
+        if shown.len() < v.options.len() {
+            let range = format!("{}–{} / {}", shown.start + 1, shown.end, v.options.len());
+            c.text_right(geo.x(hx1), geo.y(hy), &range, help_font, DIM);
+            available -= c.width(&range, help_font) + geo.s(22.0);
+        }
+        let title = c.fitted(&v.words.options, help_strong, available);
+        c.text(geo.x(hx0), geo.y(hy), &title, help_strong, WHITE);
         hy += 40.0;
-        for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 960.0 {
-                break;
-            }
+        for n in shown {
+            let (o, current) = &v.options[n];
             if v.choosing == Some(n) {
                 c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
                 c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), ACCENT, 0.9, true);
@@ -1851,24 +1903,14 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             hy += 38.0;
         }
     }
-    if !v.notes.is_empty() {
-        hy += 18.0;
-        for note in &v.notes {
-            // A line after a tab: plain help under the orange warning, in white.
-            let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, ACCENT, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
-                for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
-                    if hy > 990.0 {
-                        break;
-                    }
-                    c.text(geo.x(hx0), geo.y(hy), &l, f, ink);
-                    hy += step;
-                }
-            }
-        }
+    hy += 14.0;
+    for (i, (line, ink, font)) in notes.iter().enumerate() {
+        if hy > limit { break; }
+        let last = hy + step > limit && i + 1 < notes.len();
+        let label = if last { c.fitted(&format!("{line}…"), *font, room) } else { c.fitted(line, *font, room) };
+        c.text(geo.x(hx0), geo.y(hy), &label, *font, *ink);
+        hy += step;
     }
-
-    // The foot: what the menu says, and the buttons.
     let foot_mid = geo.y(1036.0);
     let foot_px = geo.px(30.0);
     let mut right = geo.x(1884.0);
@@ -1955,6 +1997,38 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn help_column_follows_selection_without_covering_resolution_notes() {
+        for n in [0, 1, 2, 13, 30, 101] {
+            let mut list = vec![(String::new(), false); n];
+            if let Some(last) = list.last_mut() {
+                last.1 = true;
+            }
+            let default = help_window(&list, None, 455.0, 978.0, 6);
+            assert_eq!(default.end, n);
+            assert_eq!(default.len(), n.min(8));
+            for i in 0..n {
+                for lines in 0..=10 {
+                    let shown = help_window(&list, Some(i), 455.0, 944.0, lines);
+                    assert!(shown.contains(&i) && shown.end <= n);
+                    let end = 455.0 + (shown.len() - 1) as f32 * 38.0;
+                    assert!(end + 14.0 + 39.0 * lines as f32 <= 944.0);
+                }
+            }
+        }
+        let list = vec![(String::new(), false); 13];
+        assert_eq!(help_window(&list, Some(99), 955.0, 944.0, 40), 0..1);
+    }
+
+    #[test]
+    fn flight_alternatives_are_display_only_and_leave_primary_keys_in_order() {
+        assert_eq!(display_binding("Num5, K"), "K, Num5");
+        assert_eq!(display_binding("K, L, NumSubtract"), "K, L, Num−");
+        assert_eq!(display_binding(&mouse::clean_binding("W, NUMADD").unwrap()), "W, Num+");
+        assert_eq!(display_binding("NumDivide, NumMultiply"), "Num/, Num*");
+        assert_eq!(display_binding("NumDecimal"), "Num.");
     }
 
     #[test]
@@ -2090,6 +2164,10 @@ mod tests {
         assert_eq!(larp_gpu::cardmem::texture_drop(), 1);
         press(TOGGLE);
         screenshot("samogon.ppm");
+        press(CONFIRM);
+        press(UP);
+        screenshot("quality-cursor.ppm");
+        press(BACK);
         press(LEFT);
         assert!(std::fs::read_to_string(&path).unwrap().contains("upscaler_mode = 75%"));
         press(RIGHT);
