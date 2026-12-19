@@ -214,6 +214,38 @@ internal sealed class Session {
     }
     internal string Report {get {return Path.Combine(Logs,"samogon-report.txt");}}
     internal const string CloseId = "SAMOGON_CLOSE_ID";
+    // Loading the engine from a slow drive can take longer than the
+    // launcher window. A confirmed stop stays bound to its launch token.
+    // Retry from the existing UI timer, even when minimized. Never create
+    // the event here: that would look like success on older engines.
+    internal sealed class PendingStop {
+        readonly string token;
+        readonly double since;
+        bool triedWindow;
+        internal bool Delivered {get;private set;}
+        internal bool Expired {get;private set;}
+        double sent;
+        internal PendingStop(string id,double seconds){
+            Guid parsed;
+            if(!Guid.TryParseExact(id,"N",out parsed))throw new ArgumentException("launch ID");
+            token=id;since=seconds;
+        }
+        internal bool RetryAllowed(double seconds) {
+            return Expired || (Delivered && seconds-sent>=20);
+        }
+        internal void Poll(string current,double seconds,Func<bool> window){
+            if(Delivered||Expired)return;
+            if(token!=current){Expired=true;return;}
+            double age=seconds-since;
+            bool posted=SignalClose(token);
+            if(!posted && window!=null && ((!triedWindow && seconds>=6)||age>=90)){
+                triedWindow=true;
+                posted=window();
+            }
+            if(posted){Delivered=true;sent=seconds;}
+            else if(age>=90)Expired=true;
+        }
+    }
     internal static bool SignalClose(string id) {return Signal(id,@"Local\Samogon.Close.");}
     internal static bool SignalMenu(string id) {return Signal(id,@"Local\Samogon.Menu.");}
     static bool Signal(string id,string prefix) {

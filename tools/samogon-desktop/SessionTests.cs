@@ -327,6 +327,30 @@ internal static class SessionTests {
                 Check(Session.SignalClose(close) && signal.WaitOne(1000) && !signal.WaitOne(0),"one request for this launch");
             }
             Check(!Session.SignalClose(close),"old engine fallback");
+        var q=new Session.PendingStop(close,0);
+        int fallback=0;
+        Func<bool> missing=delegate{fallback++;return false;};
+        q.Poll(close,0,missing);
+        q.Poll(close,5,missing);
+        Check(!q.Delivered && !q.Expired && fallback==0,"early stop waits for the correct child");
+        q.Poll(close,7,missing);
+        q.Poll(close,9,missing);
+        Check(!q.Delivered && fallback==1,"one old window probe while loading");
+        using(var delayed=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,@"Local\Samogon.Close."+close)) {
+            var stale=new Session.PendingStop(close,0);
+            stale.Poll(other,10,missing);
+            Check(stale.Expired && fallback==1 && !delayed.WaitOne(0),"stale launch rejected before fallback");
+            q.Poll(close,13,missing);
+            Check(q.Delivered && !q.Expired && delayed.WaitOne(500),"late event receives pending request");
+            q.Poll(close,18,missing);
+            Check(!q.RetryAllowed(23) && q.RetryAllowed(33) && !delayed.WaitOne(0),"no duplicate delivery");
+        }
+        var timeout=new Session.PendingStop(close,0);
+        timeout.Poll(close,91,missing);
+        Check(timeout.Expired&&!timeout.Delivered&&timeout.RetryAllowed(91),"retry available after timeout");
+        var oldEngine=new Session.PendingStop(close,12);
+        oldEngine.Poll(close,20,delegate{return true;});
+        Check(oldEngine.Delivered&&!oldEngine.Expired,"verified older window can close");
             Check(s.IsGameChild(42,42,start,start,start,s.Engine),"current game");
             Check(!s.IsGameChild(42,43,start,start,start,s.Engine),"different session");
             Check(!s.IsGameChild(42,42,start,start.AddSeconds(-1),start,s.Engine),"reused shell PID");

@@ -30,6 +30,8 @@ internal sealed class App {
     int category;
     Process proc;
     string closeId;
+    Session.PendingStop stop;
+    bool stopMissed;
     readonly DispatcherTimer timer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(1.5)};
     LiveProgress live;
     readonly Stopwatch elapsed=new Stopwatch();
@@ -126,7 +128,7 @@ internal sealed class App {
             " Переключатель действует со следующего запуска.";
     }
     void OpenGameMenu(){
-        if(!running||preview||preloading)return;
+        if(!running||preview||preloading||stop!=null)return;
         if(Session.SignalMenu(closeId)){
             KeySheet(false);
             w.WindowState=WindowState.Minimized;
@@ -386,16 +388,15 @@ internal sealed class App {
             B("KeysHelp").ToolTip=running&&!preloading?"F10 открывает меню прямо в игре":"Как открыть настройки в окне игры";
             if(keys)KeyText();
             Layout();
-            B("Run").IsEnabled=running||err==null;
-            T("PlayLabel").Text=preloading?"Остановить":running?"Закрыть игру":"Запустить";
+            ShowStopButton(err==null);
             Find<System.Windows.Shapes.Path>("PlayIcon").Visibility=running?Visibility.Collapsed:Visibility.Visible;
             if(persist&&!preview)s.Save();
         }finally{updating=false;}
     }
     // Prefer the launch-specific suspend signal. Older engines fall back
     // to WM_CLOSE on the direct AURA child's presenter window only.
-    bool RequestClose(Process shell){
-        if(!shell.HasExited && Session.SignalClose(closeId))return true;
+    bool CloseWindow(Process shell){
+        if(shell.HasExited||shell!=proc)return false;
         const uint WM_CLOSE=0x0010;
         var beforeQuery=DateTime.UtcNow;
         using(var query=new ManagementObjectSearcher("SELECT ProcessId,ParentProcessId FROM Win32_Process WHERE Name='aura.exe' AND ParentProcessId="+shell.Id))
@@ -416,17 +417,40 @@ internal sealed class App {
         }
         return false;
     }
+    void ShowStopButton(bool launchable) {
+        B("Run").IsEnabled=running?stop==null:launchable;
+        T("PlayLabel").Text=stop!=null?"Завершение…":preloading?"Остановить":running?"Закрыть игру":"Запустить";
+    }
+    void SendStop(){
+        if(stop==null||proc==null||proc.HasExited)return;
+        double now=elapsed.Elapsed.TotalSeconds;
+        stop.Poll(closeId,now,delegate{
+            try{return CloseWindow(proc);}
+            catch(ManagementException){return false;}
+            catch(System.ComponentModel.Win32Exception){return false;}
+            catch(InvalidOperationException){return false;}
+            catch(UnauthorizedAccessException){return false;}
+            catch(ArgumentException){return false;}
+        });
+        if(preloading&&stop.Delivered)warmCancel=true;
+        if(stop.RetryAllowed(now)){
+            stop=null;stopMissed=true;
+            ShowStopButton(true);
+        }
+    }
     void Run(){
         if(preview)return;
         if(running){
             var shell=proc;
-            if(preloading && warmCancel)return;
+            if(stop!=null)return;
             if(MessageBox.Show(w,preloading?"Остановить прогрев? Часть эффектов придётся подготовить при запуске.":"Закрыть игру? Несохранённый прогресс может быть потерян.","Samogon",
                 MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
             if(shell!=proc||shell.HasExited)return;
-            if(!RequestClose(shell))MessageBox.Show(w,"Окно этого сеанса не найдено. Если игра загружается, повторите позже.","Samogon");
-            else if(preloading){warmCancel=true;B("Run").IsEnabled=false;ShowLive();}
-            else T("FooterTitle").Text="Запрошено закрытие игры";
+            stopMissed=false;
+            stop=new Session.PendingStop(closeId,elapsed.Elapsed.TotalSeconds);
+            ShowStopButton(true);
+            SendStop();
+            ShowLive();
             return;
         }
         StartSession(false);
@@ -450,7 +474,7 @@ internal sealed class App {
         if(!warm)s.Save();
         var plan=warm?s.PreloadPlan():s.Plan();
         proc=Process.Start(plan);
-        preloading=warm;warmCancel=false;
+        preloading=warm;warmCancel=false;stop=null;stopMissed=false;
         closeId=plan.EnvironmentVariables[Session.CloseId];
         live=new LiveProgress();elapsed.Restart();running=true;
         Refresh(false);Show(0);timer.Start();
@@ -469,6 +493,13 @@ internal sealed class App {
         T("State").Text=preloading?"Прогрев шейдеров":"Движок запущен";
         T("FooterTitle").Text=home&&!preloading?"Текущий сеанс":title;
         T("FooterText").Text=preloading?WarmSummary():live.Summary;
+        if(stopMissed)T("FooterTitle").Text="Можно повторить запрос остановки";
+        if(stop!=null){
+            title=preloading?"Остановка прогрева":"Закрытие игры";
+            T("State").Text="Завершение";
+            T("FooterTitle").Text=title;
+            T("FooterText").Text=stop.Delivered?"Запрос отправлен. Ждём завершения.":"Ждём готовности движка. Запрос отправится автоматически.";
+        }
         if(!home)return;
         T("LiveTime").Text=time.ToString(time.TotalHours>=1?@"h\:mm\:ss":@"mm\:ss");
         T("LiveTitle").Text=title;
@@ -489,7 +520,7 @@ internal sealed class App {
     void Poll(){
         if(!running)return;
         if(proc.HasExited){
-            timer.Stop();int exit=proc.ExitCode;proc.Dispose();proc=null;closeId=null;
+            timer.Stop();int exit=proc.ExitCode;proc.Dispose();proc=null;closeId=null;stop=null;stopMissed=false;
             bool warm=preloading;
             running=preloading=false;elapsed.Stop();live=null;Refresh(false);
             if(w.WindowState==WindowState.Minimized)w.WindowState=WindowState.Normal;
@@ -518,6 +549,7 @@ internal sealed class App {
             });
             return;
         }
+        SendStop();
         try {live.Read(preloading?s.WarmLog:s.Log,elapsed.Elapsed.TotalSeconds);}
         catch(IOException){}catch(UnauthorizedAccessException){}
         ShowLive();
@@ -582,6 +614,11 @@ internal sealed class App {
             if(B("Preload").IsEnabled || !B("Run").IsEnabled || T("PlayLabel").Text!="Остановить" || T("LiveTitle").Text!="Прогрев шейдеров")
                 throw new Exception("Preload controls");
             Snapshot(dest,"Preload"+j);
+            stop=new Session.PendingStop(Guid.NewGuid().ToString("N"),0);
+            Refresh(false);ShowLive();
+            if(B("Run").IsEnabled || !T("FooterText").Text.Contains("автоматически"))throw new Exception("Stop queued");
+            Snapshot(dest,"EarlyStop"+j);
+            stop=null;Refresh(false);ShowLive();
             var prior=live;live=new LiveProgress();
             live.Feed("Samogon: local PSO copy shards=128 total=256 mib=1221 entries=42000\n",0);
             ShowLive();Snapshot(dest,"LocalCopy"+j);live=prior;
