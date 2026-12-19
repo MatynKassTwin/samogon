@@ -677,13 +677,44 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
-/// The host pipeline if it is made (or is made within the frame's budget);
-/// queues it on first use.
+/// The title can ask for many new *optional* dither patterns in a single
+/// frame. Even when the draw does not wait for them, driver compilation on
+/// a worker can block unrelated base PSOs for seconds. With a persistent
+/// catalog, the next startup already knows how to build exactly this set.
+fn defer_new_fades() -> bool {
+    static DEFER: OnceLock<bool> = OnceLock::new();
+    *DEFER.get_or_init(|| {
+        let on = parse_defer_fades(std::env::var("SAMOGON_FADES").ok().as_deref())
+            && !quad_variant_waits()
+            && !quad_prewarm()
+            && super::blobs::dir().is_some();
+        if on {
+            tracing::info!("Samogon: learn new fade patterns in play and prepare them at next startup");
+        }
+        on
+    })
+}
+
+fn parse_defer_fades(value: Option<&str>) -> bool {
+    value.is_some_and(|s| s.trim().eq_ignore_ascii_case("defer"))
+}
+
+fn fresh_fade(p: &Pending, world_ready: bool) -> bool {
+    world_ready
+        && p.base.is_some()
+        && !p.lasting()
+        && !p.warmed.load(Ordering::Relaxed)
+        && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+}
+
+/// The host pipeline if it is made (or is made within the frame's budget).
+/// The only first uses that can defer queuing are optional quad masks
+/// requested by draw::State::quad_pipeline with the real base PSO in hand.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -694,6 +725,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        if let Some(base) = &p.base
+            && defer_new_fades()
+            && fresh_fade(p, PHASES_DONE.load(Ordering::Relaxed))
+            && matches!(base.made.get(), Some(Some(_)))
+        {
+            // note_quad and note_drawn above must still run once. Keep drawing
+            // the whole object as for an outstanding variant. Do not mark the
+            // variant failed, queued or made, or touch the worker counters.
+            if first {
+                static COUNT: AtomicU64 = AtomicU64::new(0);
+                let learned = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                if learned <= 16 || learned.is_power_of_two() {
+                    tracing::info!(learned, frame, base = %base.key, "Samogon: fade deferred until next startup");
+                }
+            }
+            return p.made.get().and_then(Option::as_ref);
+        }
         start(p, REQUESTED);
         match budgeted_wait(
             p.lasting(),
@@ -2249,7 +2297,19 @@ fn workers() -> bool {
                         raised = after_made(lock, mark, raised);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+                        let time = began.elapsed();
+                        WORKER_NS[1].fetch_add(ns(time), Ordering::Relaxed);
+                        if time >= Duration::from_millis(100) && PHASES_DONE.load(Ordering::Relaxed) {
+                            static SLOW: AtomicU64 = AtomicU64::new(0);
+                            let nth = SLOW.fetch_add(1, Ordering::Relaxed) + 1;
+                            if nth <= 16 || nth.is_power_of_two() {
+                                tracing::info!(
+                                    nth, ms = time.as_millis() as u64, pso = %p.key, quad = p.base.is_some(),
+                                    warmed = p.warmed.load(Ordering::Relaxed), frame = crate::frame::current(),
+                                    "Samogon: slow pipeline worker in play"
+                                );
+                            }
+                        }
                         finished();
                     }
                 });
@@ -3024,6 +3084,29 @@ mod tests {
             BudgetedWait::Wait(Duration::from_millis(8))
         );
         assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn opt_in_defers_only_unseen_transient_fades_in_the_world() {
+        for value in [None, Some(""), Some("1"), Some("normal"), Some("defer-all")] {
+            assert!(!parse_defer_fades(value));
+        }
+        assert!(parse_defer_fades(Some(" DEFER ")));
+        let base = pending("pixel", "new ps");
+        let fade = Pending::quad_of(&base);
+        let bake = pending("pixel", crate::draw::BAKE_PIXEL_SHADERS[0]);
+        assert!(!fresh_fade(&base, true));
+        assert!(!fresh_fade(&pending("compute", "cs"), true));
+        assert!(!fresh_fade(&Pending::quad_of(&bake), true));
+        assert!(!fresh_fade(&fade, false));
+        assert!(fresh_fade(&fade, true));
+        for state in [QUEUED, REQUESTED, MAKING] {
+            fade.queue_state.store(state, Ordering::Relaxed);
+            assert!(!fresh_fade(&fade, true));
+        }
+        fade.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        fade.warmed.store(true, Ordering::Relaxed);
+        assert!(!fresh_fade(&fade, true));
     }
 
     #[test]

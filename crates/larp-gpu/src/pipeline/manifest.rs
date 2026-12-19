@@ -50,7 +50,7 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 51] = [
+const RUNTIME_ONLY: [&str; 54] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -99,6 +99,9 @@ const RUNTIME_ONLY: [&str; 51] = [
     "LARP_DS_TOUCHPAD",
     "LARP_DS_LIGHTBAR",
     "LARP_PROMPTS",
+    "LARP_CONTROLS",
+    "LARP_FLIGHT_MOUSE",
+    "LARP_CAPTURE_FRAMES",
     "LARP_KEPT_MIPS_MB",
     "LARP_REFLEX",
     "LARP_HUD_SCALE",
@@ -118,7 +121,7 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
 /// with its own rules). Not
 /// `LARP_SHADER_REPLACE`, whose replacements a description is made from, nor
 /// `LARP_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+const PLACES: [&str; 12] = [
     "LARP_DATA_DIR",
     "LARP_CACHE_DIR",
     "LARP_CAPTURE",
@@ -127,6 +130,7 @@ const PLACES: [&str; 11] = [
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
     "LARP_DITTOSR_PATH",
+    "LARP_CHANCESCALE_PATH",
     "LARP_STREAMLINE_DIR",
     "LARP_SDL_PATH",
     "LARP_MFG_UNLOCKER_DLL",
@@ -776,6 +780,9 @@ mod tests {
             ("LARP_UPSCALER_SCALE", "0.58"),
             ("LARP_FRAME_GENERATION", "off"),
             ("LARP_PERF_OVERLAY", "medium"),
+            ("LARP_CAPTURE_FRAMES", "60,120"),
+            ("LARP_CONTROLS", "mnk"),
+            ("LARP_FLIGHT_MOUSE", "1"),
         ]);
         let second = profile(&[
             ("LARP_SOFT_RT", "1"),
@@ -786,6 +793,8 @@ mod tests {
             ("LARP_UPSCALER_SCALE", "0.67"),
             ("LARP_FRAME_GENERATION", "2x"),
             ("LARP_FRAME_GENERATOR", "mvfg"),
+            ("LARP_CHANCESCALE_PATH", "models"),
+            ("LARP_CONTROLS", "auto"),
             ("LARP_DYN_LOD", "15,19,0.5,0.75"),
             ("LARP_TEXTURE_DETAIL", "1"),
             ("LARP_PERF_OVERLAY", "mini"),
