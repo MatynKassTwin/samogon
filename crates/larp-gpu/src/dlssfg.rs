@@ -1405,6 +1405,33 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
 
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
+#[path = "chance_cadence.rs"]
+mod cadence;
+
+const CHANCE_TARGETS: [u32; 5] = [0, 30, 40, 48, 60];
+
+fn target_choice() -> &'static AtomicU32 {
+    static CHOSEN: OnceLock<AtomicU32> = OnceLock::new();
+    CHOSEN.get_or_init(|| {
+        let target = if samogon_chance() {
+            std::env::var("SAMOGON_FRAME_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+        } else {
+            0
+        };
+        AtomicU32::new(CHANCE_TARGETS.iter().position(|v| *v == target).unwrap_or(0) as u32)
+    })
+}
+
+pub fn chance_target_mode() -> usize {
+    target_choice().load(Relaxed) as usize
+}
+
+pub fn set_chance_target_mode(index: usize) {
+    if index < CHANCE_TARGETS.len() && samogon_chance() && std::env::var("SAMOGON_MENU").as_deref() == Ok("1") {
+        target_choice().store(index as u32, Relaxed);
+    }
+}
+
 struct Presenting {
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
@@ -1424,6 +1451,7 @@ struct Presenting {
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
+    cadence: cadence::Cadence,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1472,6 +1500,7 @@ impl Presenting {
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
+            cadence: cadence::Cadence::default(),
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
@@ -2162,6 +2191,7 @@ fn switch(
         Some(p) => {
             p.anew = true;
             p.earlier = None;
+            p.cadence = cadence::Cadence::default();
             p.failures = 0;
         }
         None => {
@@ -2221,8 +2251,8 @@ pub(crate) fn present(
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
-    if each == 0 {
+    let limit = switch(&mut presenting, host, swap_chain, (window, format), target);
+    if limit == 0 {
         return false;
     }
     let generator = target.0;
@@ -2237,6 +2267,7 @@ pub(crate) fn present(
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
+    let mut discontinuity = true;
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
@@ -2247,6 +2278,7 @@ pub(crate) fn present(
             p.anew = true;
             p.earlier = None;
         } else {
+            discontinuity = false;
             let step = clamp_step(p.step);
             p.interval = (p.interval + step) / 2;
         }
@@ -2293,6 +2325,20 @@ pub(crate) fn present(
             );
         }
     }
+    let floor = if generator == Generator::ChanceFrame && samogon_chance() {
+        CHANCE_TARGETS[chance_target_mode()]
+    } else {
+        0
+    };
+    let each = p.cadence.choose(floor, limit, p.step, discontinuity || inputs.reset);
+    if each == 0 {
+        // Fall through to the normal presentation path. When real frames
+        // get slower again, seed a new pair instead of reading old history.
+        p.anew = true;
+        p.earlier = None;
+        note_factor(0);
+        return false;
+    }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
     let wanted = Made {
@@ -2309,7 +2355,7 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let Some(pictures) = p.pictures_for(size, format, limit as usize, over) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -2361,7 +2407,7 @@ pub(crate) fn present(
             )]);
             if let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
-                    .generated
+                    .generated[..each as usize]
                     .iter()
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
@@ -2446,7 +2492,7 @@ pub(crate) fn present(
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: &pictures.kept,
-                            outputs: &pictures.generated,
+                            outputs: &pictures.generated[..each as usize],
                             size,
                             format,
                             render: inputs.vectors_size,
@@ -2463,7 +2509,7 @@ pub(crate) fn present(
                     }
                 }
                 let to_show: Vec<_> = pictures
-                    .generated
+                    .generated[..each as usize]
                     .iter()
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();
@@ -2535,10 +2581,14 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     if seeded {
+        note_factor(3);
         // The current real frame is already in both histories. There
         // was no pair to interpolate. Do not count, pace or read UAVs.
         p.show(host, Shown::Kept);
         return true;
+    }
+    if generator == Generator::ChanceFrame && samogon_chance() {
+        note_factor(each as usize);
     }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
@@ -2573,6 +2623,25 @@ pub(crate) fn before_resize() {
 /// Whether the steps between shown pictures start when the card has made
 /// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
 /// title's present, as before.
+static FACTORS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn note_factor(index: usize) {
+    if crate::gpuprofile::enabled() {
+        FACTORS[index].fetch_add(1, Relaxed);
+    }
+}
+
+pub(crate) fn report_chance() {
+    let [single, double, triple, seeded] = FACTORS.each_ref().map(|n| n.swap(0, Relaxed));
+    if single | double | triple | seeded != 0 {
+        tracing::info!(
+            single, double, triple, seeded,
+            target = CHANCE_TARGETS[chance_target_mode()],
+            "Samogon ChanceFrame: selected multipliers on input frames"
+        );
+    }
+}
+
 fn samogon_chance() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -2637,7 +2706,10 @@ fn pacer() {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
-            let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+            // The first generated frame has been submitted, so the
+            // queue contains each remaining interpolation and the real
+            // picture. Use that pair's actual count, not the UI limit.
+            let each = (p.waiting.len() as u32).max(1);
             let most = anchor_wait_cap(p.interval, each);
             if made || took >= most {
                 p.anchor = None;

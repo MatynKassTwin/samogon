@@ -239,6 +239,14 @@ internal static class SessionTests {
                 count++;
             }
         }
+        for(int i=0;i<5;i++){
+            s.Pick[1]=i;
+            foreach(string value in new[]{"0","30","40","48","60"}) {
+                s.Tune.Read("opt.SAMOGON_FRAME_FLOOR",value);
+                Check(s.Adaptive==((i==1||i==2)&&value!="0"),"auto factor applies to ChanceFrame only");
+                Check(s.Plan().EnvironmentVariables["SAMOGON_FRAME_FLOOR"]==value,"automatic target");
+            }
+        }
         s.Save();var read=new Session(s.Root);read.Load();
         Check(read.Stripes && read.Tune.Pick.SequenceEqual(s.Tune.Pick),"all saved");
         read.Tune.Read("opt.DISPLAY_MODE","unknown");

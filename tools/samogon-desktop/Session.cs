@@ -251,6 +251,9 @@ internal sealed class Session {
             }
         }catch{return false;}
     }
+    internal bool Adaptive {
+        get {return (Pick[1]==1||Pick[1]==2) && Tune.Pick[Array.FindIndex(Tuning.All,k=>k.Key=="SAMOGON_FRAME_FLOOR")]!=0;}
+    }
     internal bool LowPost {get {return (Pick[0]==0||Pick[0]==1||Pick[0]==6)
         && Tune.Pick[Array.FindIndex(Tuning.All,k=>k.Key=="SAMOGON_COMPOSITE")]==1;}}
     internal string RenderScale {get {return !LowPost?Scale[Pick[0]]:Pick[0]==6?"0.625":Pick[0]==0?"0.75":"0.875";}}

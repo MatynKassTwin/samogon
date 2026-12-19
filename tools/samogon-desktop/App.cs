@@ -373,12 +373,13 @@ internal sealed class App {
             else if(Find<StackPanel>("Data").Visibility==Visibility.Visible)FillData();
             string mode=match<0?"Свой профиль":Session.Names[match];
             string up=s.Cubic?"Catmull–Rom":"ChanceScale";
-            string gen=Session.Options[1][s.Pick[1]];
+            string gen=s.Adaptive?"Авто до "+(s.Pick[1]+1)+"×":Session.Options[1][s.Pick[1]];
             T("HeroMode").Text=mode.ToUpperInvariant();
             T("HeroSize").Text=Session.Height[scale]+"p → 1080p";
             T("HeroSub").Text=up+"  ·  "+gen+(s.LowPost?"  ·  Эффекты 720p":"");
             T("ImageNote").Text=Session.Sizes[scale]+(s.LowPost?" → 1280 × 720":"")+" → 1920 × 1080. "+(s.Cubic?"Кубический фильтр Catmull–Rom. ":"Апскейлер ChanceScale FAST. ")+
-                (s.Pick[1]==1||s.Pick[1]==2?"ChanceFrame экспериментальный. При шлейфах попробуйте MVFG.":"Генерация не повышает частоту расчёта игры.");
+                (s.Adaptive?"ChanceFrame выбирает множитель по базовому FPS. Ориентир можно менять в «Параметрах» и по F10.":
+                s.Pick[1]==1||s.Pick[1]==2?"ChanceFrame экспериментальный. При шлейфах попробуйте MVFG.":"Генерация не повышает частоту расчёта игры.");
             T("GamePath").Text=preview?"Выбран 64-разрядный файл игры":(String.IsNullOrWhiteSpace(s.Game)?"Укажите основной EXE-файл":s.Game);
             T("GamePath").ToolTip=preview?null:s.Game;
             var err=s.Problem();

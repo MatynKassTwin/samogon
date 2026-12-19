@@ -15245,6 +15245,7 @@ impl Meter {
             if crate::gpuprofile::enabled() {
                 crate::hostmem::profile();
                 crate::pipeline::profile();
+                crate::dlssfg::report_chance();
             }
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
