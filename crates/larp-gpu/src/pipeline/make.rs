@@ -1785,8 +1785,11 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                    let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
                     pack_since = note_hold_ended(true);
-                    HOLD.store(false, Ordering::Relaxed);
+                    if !preload {
+                        HOLD.store(false, Ordering::Relaxed);
+                    }
                     super::blobs::checkpoint_warmup();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
@@ -1817,7 +1820,7 @@ fn progress() {
                             "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
                         );
                     }
-                    if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+                    if preload {
                         preload_done(made);
                     }
                 }
@@ -2709,7 +2712,8 @@ fn preload_done(made: u64) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    let local_complete = not_written == 0 && super::blobs::preload_local_play();
+    tracing::info!(made, blobs_not_written = not_written, local_complete, "pipelines: preload done, leaving");
     std::process::exit(0);
 }
 
@@ -2720,7 +2724,7 @@ const PRELOAD_FLUSH_S: u64 = 120;
 /// surrounding whitespace ignored. Anything else, empty and `0 ` (cmd
 /// keeps the space in `set LARP_PRELOAD=0 && ...`) among them, is a
 /// normal run.
-fn preload_asked(value: Option<&str>) -> bool {
+pub(super) fn preload_asked(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 

@@ -49,6 +49,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+#[path = "blobs/play.rs"]
+mod play;
 #[path = "blobs/startup.rs"]
 mod startup;
 #[cfg(test)]
@@ -145,6 +147,8 @@ struct Store {
     warm_index: Mutex<Option<Arc<WarmIndex>>>,
     /// Sequential copies for the hold only. No fallback across scopes.
     startup: Option<startup::Pack>,
+    /// Opt-in, indexed, on-demand copy. Same native scope, no Wine fallback.
+    play: Option<play::Play>,
     entries: Option<PathBuf>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
@@ -231,7 +235,11 @@ impl Store {
         };
         let startup = (desktop && std::env::var("SAMOGON_PSO_PACK").as_deref() != Ok("0"))
             .then(startup::Pack::default);
-        Self { warm_index, startup, entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        let play = (desktop && local_play_requested() && std::env::var_os("SAMOGON_SHADER_DIR").is_some())
+            .then(|| play::Play::for_preload(super::make::preload_asked(
+                std::env::var("LARP_PRELOAD").ok().as_deref(),
+            )));
+        Self { warm_index, startup, play, entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
@@ -244,6 +252,9 @@ impl Store {
     fn has_file(&self, name: &str, holding: bool) -> bool {
         let Some(dir) = self.entries.as_deref() else { return false };
         if holding {
+            if self.play.as_ref().is_some_and(|p| p.needs_read(dir, name)) {
+                return false;
+            }
             // No lock over I/O other than one OnceLock per shard. Only
             // positive hits skip a stat. Files written since the scan,
             // failed enumerations and unfamiliar names use the live path.
@@ -275,6 +286,20 @@ pub(super) fn discard_warm_index(world: bool) -> bool {
     }
     finish_pack();
     false
+}
+
+fn local_play_requested() -> bool {
+    std::env::var("SAMOGON_PSO_STORE").as_deref() == Ok("local")
+}
+
+/// Called only by the explicit preload command, never during a normal boot.
+pub(super) fn preload_local_play() -> bool {
+    if !local_play_requested() {
+        return true;
+    }
+    let Some(store) = STORE.get() else { return false };
+    let (Some(_), Some(dir)) = (&store.play, &store.entries) else { return false };
+    play::preload(dir)
 }
 
 pub(super) fn room_for_world() -> bool {
@@ -656,10 +681,20 @@ fn read(store: &Store, name: &str) -> Found {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = &store.entries else { return Found::Absent };
+    if let Some(play) = &store.play
+        && super::make::holding_input()
+    {
+        play.prepare(dir);
+    }
     if let Some(pack) = &store.startup
         && (super::make::holding_input() || pack.world())
         && let Some(blob) = pack.find(dir, name)
         && store.has_file(name, super::make::holding_input())
+    {
+        return Found::Blob(blob);
+    }
+    if let Some(play) = &store.play
+        && let Some(blob) = play.read(name)
     {
         return Found::Blob(blob);
     }
@@ -785,9 +820,10 @@ pub(super) fn profile(blocked_ms: f64) {
         timings.iter().map(|t| t.0[1].load(Relaxed)).sum::<u64>() as f64 / 1e3
     };
     let reads = &COUNTS.read;
+    let (local, local_ms, local_peak) = play::counts();
     tracing::info!(
         "Samogon PSO: reads={} read_ms={:.2} read_worst_ms={:.2} cached={} cached_ms={:.2} \
-         compiled={} compiled_ms={:.2} wait_ms={blocked_ms:.2}",
+         compiled={} compiled_ms={:.2} wait_ms={blocked_ms:.2} local={local} local_ms={local_ms:.2} local_worst_ms={local_peak:.2}",
         reads.n(), total_ms(std::slice::from_ref(reads)), reads.0[2].load(Relaxed) as f64 / 1e3,
         COUNTS.with_blob.iter().map(Timed::n).sum::<u64>(), total_ms(&COUNTS.with_blob),
         COUNTS.without.iter().map(Timed::n).sum::<u64>(), total_ms(&COUNTS.without),
@@ -858,6 +894,9 @@ fn pipeline_in<T>(
                 Err(e) => {
                     if let Some(pack) = store.and_then(|s| s.startup.as_ref()) {
                         pack.record(name, None);
+                    }
+                    if let Some(play) = store.and_then(|s| s.play.as_ref()) {
+                        play.forget(name);
                     }
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
