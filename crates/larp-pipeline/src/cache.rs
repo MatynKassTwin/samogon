@@ -54,23 +54,41 @@ impl Cache {
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let key = CacheKey::new(converter, input);
-        if let Some(front) = self.front.as_ref().filter(|_| shader_front::shader(converter.id())) {
-            match front.lookup(&key) {
-                shader_front::Look::Hit(path) => return Ok(path),
-                shader_front::Look::Repair(path) => {
-                    let repaired = Self::get_at(path, key, converter, input);
-                    if !repaired.as_ref().is_err_and(|e| e.is::<std::io::Error>()) {
-                        return repaired;
-                    }
-                    // If the local drive disappeared, let the package answer.
-                    return Self::get_at(self.path_for(&key), key, converter, input);
+        // Keep only this request's fresh translation across a failed
+        // publication. Never turn a converter error into a cache hit.
+        let mut output = None;
+        let slow = || self.path_for(&key);
+        let Some(front) = self
+            .front
+            .as_ref()
+            .filter(|_| shader_front::shader(converter.id()))
+        else {
+            return Self::get_at(slow(), key, converter, input, &mut output, None);
+        };
+        match front.lookup(&key) {
+            shader_front::Look::Hit(path) => return Ok(path),
+            shader_front::Look::Repair(path) => {
+                let repaired = Self::get_at(path, key, converter, input, &mut output, Some(front));
+                if output.is_none() || repaired.is_ok() {
+                    return repaired;
                 }
-                shader_front::Look::Cold => {}
+                // The fast file vanished and could not be restored. Drop
+                // its flight before taking the package's, reuse the bytes.
+                return Self::get_at(slow(), key, converter, input, &mut output, None);
             }
-            let source = Self::get_at(self.path_for(&key), key, converter, input)?;
-            return Ok(front.promote(&key, &source).unwrap_or(source));
+            shader_front::Look::Cold => {}
         }
-        Self::get_at(self.path_for(&key), key, converter, input)
+        let stored = Self::get_at(slow(), key, converter, input, &mut output, None);
+        if let Some(bytes) = output {
+            // Avoid reopening a just-written HDD file to seed the SSD.
+            // If the original write failed, this is the only copy.
+            if let Some(path) = front.put(&key, &bytes, stored.is_err()) {
+                return Ok(path);
+            }
+            return stored;
+        }
+        let source = stored?;
+        Ok(front.promote(&key, &source).unwrap_or(source))
     }
 
     /// Only a live, initialized desktop front can host a secondary startup pack.
@@ -85,7 +103,14 @@ impl Cache {
         shader_front::Front::finish();
     }
 
-    fn get_at(path: PathBuf, key: CacheKey, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+    fn get_at(
+        path: PathBuf,
+        key: CacheKey,
+        converter: &dyn Converter,
+        input: &[u8],
+        fresh: &mut Option<Vec<u8>>,
+        repair: Option<&shader_front::Front>,
+    ) -> Result<PathBuf> {
         let looking = larp_tracy::zone!("cache: look up");
         let found = path.is_file();
         drop(looking);
@@ -99,10 +124,22 @@ impl Cache {
         if path.is_file() {
             return Ok(path.clone());
         }
-        let output = converter
-            .convert(input)
-            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        let bytes = match fresh {
+            Some(bytes) => bytes,
+            None => fresh.insert(converter.convert(input).with_context(|| {
+                format!("converter {} v{}", converter.id(), converter.version())
+            })?),
+        };
         let _zone = larp_tracy::zone!("cache: write");
+        if let Some(front) = repair {
+            front.repair_locked(&key, &path, bytes)?;
+        } else {
+            Self::publish(&path, bytes)?;
+        }
+        Ok(path.clone())
+    }
+
+    fn publish(path: &Path, output: &[u8]) -> std::io::Result<()> {
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output. A stale
@@ -121,22 +158,21 @@ impl Cache {
                     break file;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
         };
-        let written = file.write_all(&output);
+        let written = file.write_all(output);
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
+        let published = written.and_then(|()| std::fs::rename(&tmp, path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
             // A concurrent process may have published the same key while we
             // converted. If the destination now exists, treat it as a hit.
             if path.is_file() {
-                return Ok(path.clone());
+                return Ok(());
             }
         }
-        published?;
-        Ok(path.clone())
+        published
     }
 }
 

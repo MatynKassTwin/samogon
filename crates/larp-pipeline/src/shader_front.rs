@@ -5,9 +5,11 @@
 //! The original cache remains authoritative on cold misses. Never copy a
 //! second file during gameplay. I/O errors disable further promotion, without
 //! preventing the game from using the original cache.
-use super::{CacheKey, Flight, tempfile_in};
-use std::collections::HashSet;
-use std::io::{self, Read, Write};
+#[cfg(test)]
+use super::tempfile_in;
+use super::{Cache, CacheKey, Flight};
+use std::collections::HashMap;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -25,7 +27,8 @@ pub(super) fn shader(id: &str) -> bool {
 struct Ledger {
     // Includes previously promoted files removed by decode on a failed
     // read. Never seed the same broken entry from the backing store twice.
-    known: HashSet<blake3::Hash>,
+    known: HashMap<blake3::Hash, u64>,
+    pending: usize,
     bytes: u64,
 }
 
@@ -36,6 +39,7 @@ pub(super) struct Front {
     filling: AtomicBool,
     hits: AtomicU64,
     fills: AtomicU64,
+    rescued: AtomicU64,
 }
 
 pub(super) enum Look {
@@ -55,7 +59,8 @@ fn canonical(s: &str, n: usize) -> bool {
 // walk the slow cache, and never prune old entries as a side effect of playing.
 fn account(root: &Path) -> io::Result<Ledger> {
     let mut usage = Ledger {
-        known: HashSet::new(),
+        known: HashMap::new(),
+        pending: 0,
         bytes: 0,
     };
     for d in std::fs::read_dir(root)? {
@@ -80,8 +85,9 @@ fn account(root: &Path) -> io::Result<Ledger> {
                 return Err(io::Error::other("too many local cache files"));
             }
             if let Ok(hash) = blake3::Hash::from_hex(format!("{prefix}{suffix}")) {
-                usage.known.insert(hash);
-                usage.bytes = usage.bytes.saturating_add(f.metadata()?.len());
+                let size = f.metadata()?.len();
+                usage.known.insert(hash, size);
+                usage.bytes = usage.bytes.saturating_add(size);
             }
         }
     }
@@ -97,6 +103,7 @@ impl Front {
             filling: AtomicBool::new(true),
             hits: AtomicU64::new(0),
             fills: AtomicU64::new(0),
+            rescued: AtomicU64::new(0),
         })
     }
 
@@ -135,11 +142,12 @@ impl Front {
             front.filling.store(false, Ordering::Release);
             let ledger = front.ledger.lock().unwrap_or_else(|e| e.into_inner());
             tracing::info!(
-                "Samogon local shaders: hits={} added={} files={} mib={}",
+                "Samogon local shaders: hits={} added={} files={} mib={} rescued={}",
                 front.hits.load(Ordering::Relaxed),
                 front.fills.load(Ordering::Relaxed),
                 ledger.known.len(),
-                ledger.bytes >> 20
+                ledger.bytes >> 20,
+                front.rescued.load(Ordering::Relaxed)
             );
         }
     }
@@ -155,7 +163,7 @@ impl Front {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .known
-            .contains(&key.0);
+            .contains_key(&key.0);
         if !known {
             return Look::Cold;
         }
@@ -186,30 +194,91 @@ impl Front {
         }
         let from = std::fs::File::open(source).ok()?;
         let n = from.metadata().ok()?.len();
-        if n == 0 || n > MAX_FILE {
+        self.fill(key, &dst, n, false, |dst| publish(from, n, dst))
+    }
+
+    pub(super) fn put(&self, key: &CacheKey, bytes: &[u8], rescue: bool) -> Option<PathBuf> {
+        if !rescue && !self.filling.load(Ordering::Acquire) {
             return None;
         }
+        let dst = self.path(key);
+        let flight = Flight::new(&dst);
+        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Look::Hit(path) = self.lookup(key) {
+            return Some(path);
+        }
+        self.fill(key, &dst, bytes.len() as u64, rescue, |to| {
+            write_local(to, bytes)
+        })
+    }
+
+    // One flight per destination. Charge reservations before I/O, including
+    // file count; a decoder repair replaces the old size under the same key.
+    fn admit(
+        &self,
+        key: &CacheKey,
+        n: u64,
+        save: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let old;
+        let extra;
         {
             let mut l = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-            if l.known.len() >= MAX_FILES
-                || l.bytes.saturating_add(n) > MAX_BYTES
-                || l.known.contains(&key.0)
+            old = l.known.get(&key.0).copied();
+            extra = n.saturating_sub(old.unwrap_or(0));
+            if n == 0
+                || n > MAX_FILE
+                || (old.is_none() && l.known.len() + l.pending >= MAX_FILES)
+                || l.bytes.saturating_add(extra) > MAX_BYTES
             {
-                return None;
+                return Err(io::Error::other("local shader budget exhausted"));
             }
-            l.bytes += n;
+            l.bytes += extra;
+            l.pending += usize::from(old.is_none());
         }
-        let copied = publish(from, n, &dst);
+        let saved = save();
         let mut l = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        match copied {
+        l.pending -= usize::from(old.is_none());
+        l.bytes -= extra;
+        if saved.is_ok() {
+            l.bytes = l.bytes - old.unwrap_or(0) + n;
+            l.known.insert(key.0, n);
+        }
+        saved
+    }
+
+    // Caller owns this key's local flight, including during conversion.
+    pub(super) fn repair_locked(&self, key: &CacheKey, dst: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.admit(key, bytes.len() as u64, || write_local(dst, bytes))
+    }
+
+    fn fill(
+        &self,
+        key: &CacheKey,
+        dst: &Path,
+        n: u64,
+        rescue: bool,
+        save: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Option<PathBuf> {
+        if !rescue && !self.filling.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut attempted = false;
+        match self.admit(key, n, || {
+            attempted = true;
+            save(dst)
+        }) {
             Ok(()) => {
-                l.known.insert(key.0);
                 self.fills.fetch_add(1, Ordering::Relaxed);
-                Some(dst.clone())
+                if rescue && self.rescued.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::warn!(
+                        "Samogon: package shader write failed, preserving the translation in the local cache"
+                    );
+                }
+                Some(dst.to_owned())
             }
             Err(e) => {
-                l.bytes -= n;
-                if self.filling.swap(false, Ordering::AcqRel) {
+                if attempted && self.filling.swap(false, Ordering::AcqRel) {
                     tracing::warn!(error=%e,"Samogon: local shader copy failed, staying with the package");
                 }
                 None
@@ -218,12 +287,24 @@ impl Front {
     }
 }
 
-fn publish(from: std::fs::File, n: u64, dst: &Path) -> io::Result<()> {
+fn write_local(dst: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = dst.parent().expect("hashed path");
     std::fs::create_dir_all(dir)?;
-    if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
-        return Err(io::Error::other("local shard is a symlink"));
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(io::Error::other("invalid local shard"));
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("local shard is a reparse point"));
+        }
+    }
+    Cache::publish(dst, bytes)
+}
+
+fn publish(from: std::fs::File, n: u64, dst: &Path) -> io::Result<()> {
     // Read through the open backing file. A concurrent rename cannot
     // substitute a new file under a live handle. No partial publications.
     let mut bytes = Vec::with_capacity(n as usize);
@@ -231,24 +312,13 @@ fn publish(from: std::fs::File, n: u64, dst: &Path) -> io::Result<()> {
     if bytes.len() as u64 != n {
         return Err(io::Error::other("length changed"));
     }
-    let tmp = tempfile_in(dir);
-    let mut out = std::fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    let written = out.write_all(&bytes);
-    drop(out);
-    let done = written.and_then(|_| std::fs::rename(&tmp, dst));
-    if done.is_err() {
-        let _ = std::fs::remove_file(tmp);
-    }
-    done
+    write_local(dst, &bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cache, Converter};
+    use crate::Converter;
     use std::sync::atomic::AtomicUsize;
     struct Folder(PathBuf);
     impl Folder {
@@ -325,6 +395,138 @@ mod tests {
                 .starts_with(&folder.0)
         );
         assert_eq!(cache.get_or_convert(&tr, input).unwrap(), hot);
+    }
+
+    #[test]
+    fn one_conversion_can_survive_a_failed_package_write_during_play() {
+        let slow = Folder::new();
+        let fast = Folder::new();
+        let front = Arc::new(Front::new(fast.0.clone()).unwrap());
+        front.filling.store(false, Ordering::Release);
+        let cache = Cache {
+            root: slow.0.clone(),
+            front: Some(front.clone()),
+        };
+        for id in ["shader.dxil", "shader-quad-mask.dxil"] {
+            let tr = Convert(id, AtomicUsize::new(0));
+            let input = id.as_bytes();
+            let key = CacheKey::new(&tr, input);
+            let dst = cache.path_for(&key);
+            std::fs::write(dst.parent().unwrap(), b"cannot create this shard").unwrap();
+            let served = cache.get_or_convert(&tr, input).unwrap();
+            assert_eq!(served, front.path(&key));
+            assert_eq!(std::fs::read(&served).unwrap(), input);
+            assert!(!dst.exists());
+            assert_eq!(served, cache.get_or_convert(&tr, input).unwrap());
+            assert_eq!(tr.1.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                std::fs::read(dst.parent().unwrap()).unwrap(),
+                b"cannot create this shard"
+            );
+        }
+        assert_eq!(front.rescued.load(Ordering::Relaxed), 2);
+        let tr = Convert("image.bin", AtomicUsize::new(0));
+        let path = cache.path_for(&CacheKey::new(&tr, b"ignored"));
+        std::fs::write(path.parent().unwrap(), b"occupied").unwrap();
+        assert!(cache.get_or_convert(&tr, b"ignored").is_err());
+    }
+
+    #[test]
+    fn failed_repair_reuses_an_already_translated_shader_in_the_package() {
+        let slow = Folder::new();
+        let fast = Folder::new();
+        let front = Arc::new(Front::new(fast.0.clone()).unwrap());
+        let cache = Cache {
+            root: slow.0.clone(),
+            front: Some(front.clone()),
+        };
+        let tr = Convert("shader.dxil", AtomicUsize::new(0));
+        let input = b"repair this shader";
+        let key = CacheKey::new(&tr, input);
+        let hot = cache.get_or_convert(&tr, input).unwrap();
+        assert_eq!(hot, front.path(&key));
+        let dst = cache.path_for(&key);
+        std::fs::remove_file(&dst).unwrap();
+        std::fs::remove_file(&hot).unwrap();
+        std::fs::remove_dir(hot.parent().unwrap()).unwrap();
+        std::fs::write(hot.parent().unwrap(), b"fast store offline").unwrap();
+        assert_eq!(cache.get_or_convert(&tr, input).unwrap(), dst);
+        assert_eq!(std::fs::read(&dst).unwrap(), input);
+        assert_eq!(
+            tr.1.load(Ordering::Relaxed),
+            2,
+            "one translation per request"
+        );
+        let ledger = front.ledger.lock().unwrap();
+        assert_eq!(ledger.pending, 0);
+        assert_eq!(ledger.bytes, input.len() as u64);
+    }
+
+    #[test]
+    fn local_rescue_obeys_all_limits_and_rolls_back_failed_reservations() {
+        let fast = Folder::new();
+        let front = Front::new(fast.0.clone()).unwrap();
+        let key = CacheKey(blake3::hash(b"key"));
+        assert!(
+            front
+                .admit(&key, MAX_FILE + 1, || panic!("oversized"))
+                .is_err()
+        );
+        assert!(front.admit(&key, 0, || panic!("empty")).is_err());
+        front.ledger.lock().unwrap().pending = MAX_FILES;
+        assert!(front.put(&key, b"one", true).is_none());
+        front.ledger.lock().unwrap().pending = 0;
+        front.ledger.lock().unwrap().bytes = MAX_BYTES - 2;
+        assert!(front.put(&key, b"one", true).is_none());
+        front.ledger.lock().unwrap().bytes = 0;
+        assert!(
+            front
+                .admit(&key, 7, || Err(io::Error::other("no space")))
+                .is_err()
+        );
+        assert_eq!(front.ledger.lock().unwrap().bytes, 0);
+        assert_eq!(front.ledger.lock().unwrap().pending, 0);
+        let dst = front.put(&key, b"one", true).unwrap();
+        std::fs::remove_file(&dst).unwrap();
+        front.repair_locked(&key, &dst, b"changed").unwrap();
+        assert_eq!(front.ledger.lock().unwrap().bytes, 7);
+        std::fs::remove_file(&dst).unwrap();
+        front.repair_locked(&key, &dst, b"ab").unwrap();
+        assert_eq!(front.ledger.lock().unwrap().bytes, 2);
+        assert_eq!(front.ledger.lock().unwrap().known.len(), 1);
+    }
+
+    #[test]
+    fn failed_translation_is_not_an_io_fallback() {
+        struct Fail(AtomicUsize);
+        impl Converter for Fail {
+            fn id(&self) -> &'static str {
+                "shader.dxil"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::other("bad translation").into())
+            }
+        }
+        let slow = Folder::new();
+        let fast = Folder::new();
+        let front = Arc::new(Front::new(fast.0.clone()).unwrap());
+        let cache = Cache {
+            root: slow.0.clone(),
+            front: Some(front.clone()),
+        };
+        let tr = Fail(AtomicUsize::new(0));
+        let input = b"bad";
+        let key = CacheKey::new(&tr, input);
+        let path = front.put(&key, b"unreadable", false).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(cache.get_or_convert(&tr, input).is_err());
+        assert_eq!(tr.0.load(Ordering::Relaxed), 1);
+        assert!(!cache.path_for(&key).exists());
+        assert!(!path.exists());
     }
 
     #[test]
