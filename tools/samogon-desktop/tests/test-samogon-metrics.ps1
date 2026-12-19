@@ -51,7 +51,7 @@ pipeline: a draw or dispatch waited for its pipeline in play ms=371 made_by_this
     Assert-Private $r
     foreach ($fragment in @('проход модели 1280x720 → 1920x1080','Таблицы ChanceScale','контекст генерации создан',
         '28,5 кадров/с','частота Present — 56 выз./с','2 из 3','FPS — 25.','интервалам — 60 мс',
-        'худший p99 — 80 мс','кадрами — 140,5 мс','GPU — 97%','в 1 из 2 замеров','медиана 50 МБ, максимум 100 МБ',
+        'худший p99 — 80 мс','кадрами — 140,5 мс','GPU — 97%','в 1 из 2 замеров','медиана 50 МиБ, максимум 100 МиБ',
         'попаданий 43, промахов 4','Пик очереди — 90','6,24 с','не менее 32','823 мс','с компиляцией — 1')) {
         Assert-Metric ($r.Contains($fragment)) "Не найдено «$fragment»."
     }
@@ -149,6 +149,34 @@ pipeline: a draw or dispatch waited for its pipeline in play ms=371 made_by_this
     $r = & $MetricsPath -LogPath $log
     Assert-Private $r
     Assert-Metric ($r.Contains('масштаба 1,0') -and $r.Contains('Показ дополнительных кадров не подтверждён')) 'Отказ и наличие лишь контекста.'
+    $measured = @"
+Samogon local shaders: hits=117 added=5 files=122 mib=2
+Samogon: startup pack released hits=610 added=603 mib=74
+Samogon VRS: shading opaque surfaces at 960x544 viewport targets=6
+ChanceScale: temporal reprojection active
+times between presents over 300 frames: 99th 999.0, longest 9999.0; ge100ms=90 ge250ms=72 ge1000ms=5
+60.0 fps, 16.7 ms/frame, 1999 draws/frame
+Samogon memory: card_mib=1 stream_mib=9123 geometry_mib=9124 free_stream=315 kept_mips=115
+times between presents over 100 frames: 99th 320.0, longest 1021.7; ge100ms=8 ge250ms=3 ge1000ms=1
+20.0 fps, 50.0 ms/frame, 2012 draws/frame
+card memory, the system's count: the card's own in use 4580 MB of a budget of 4975 MB
+Samogon memory: card_mib=4250 stream_mib=602 textures_mib=702 geometry_mib=410 copies_mib=608 framegen_mib=0 free_stream=500 kept_mips=-1
+times between presents over 155 frames: 99th 55.0, longest 201.0; ge100ms=1 ge250ms=0 ge1000ms=0
+30.0 fps, 33.3 ms/frame, 3012 draws/frame
+card memory, the system's count: the card's own in use 4600 MB of a budget of 5025 MB
+Samogon memory: card_mib=4310 stream_mib=604 textures_mib=704 geometry_mib=420 copies_mib=606 framegen_mib=16 free_stream=400 kept_mips=57
+times between presents over 101 frames: 99th 52.0, longest 124.0; ge100ms=3 ge250ms=5 ge1000ms=2
+24.0 fps, 41.7 ms/frame, 2902 draws/frame
+"@
+    [IO.File]::WriteAllText($log, $measured)
+    $r = & $MetricsPath -LogPath $log
+    Assert-Private $r
+    foreach ($fragment in @('Измерено кадров — 255','От 100 мс — 9','от 250 мс — 3','от 1 с — 1','для 2 из 3 интервалов',
+        'От 24 FPS — 2 из 3 интервалов. От 30 FPS — 1 из 3','Подгрузка — 603','Геометрия — 415','Другие текстуры — 703','Копии данных — 607',
+        'Генерация кадров — 8','приходится 57 МиБ','подгрузки — 450 МиБ','видеопамяти — 4590 МиБ','бюджета — 5000 МиБ',
+        'Прочитано шейдеров — 117, добавлено — 5','быстрого старта — 610','VRS применялось','по движению работало')) {
+        Assert-Metric ($r.Contains($fragment)) "Счётчики кадра или памяти. Нет строки «$fragment»."
+    }
     if ($LogDirectory) {
         $files = @(Get-ChildItem -LiteralPath $LogDirectory -File -Filter '*.log')
         Assert-Metric ($files.Count -gt 0) 'Не найдены журналы.'

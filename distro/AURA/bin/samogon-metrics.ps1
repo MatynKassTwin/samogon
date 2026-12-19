@@ -39,6 +39,16 @@ $lines = [Collections.Generic.List[string]]::new()
 $lines.Add('Samogon — отчёт об одном запуске')
 $samples = 0
 $pending = $null
+$late = $stalls = $freezes = $timedFrames = 0L
+$withTiming = $reached24 = $reached30 = 0
+$used = [Collections.Generic.List[double]]::new()
+$budget = [Collections.Generic.List[double]]::new()
+$pools = @{}
+foreach ($key in @('stream_mib','textures_mib','geometry_mib','copies_mib','framegen_mib','free_stream','kept_mips')) {
+    $pools[$key] = [Collections.Generic.List[double]]::new()
+}
+$poolLine = $false
+$psopack = $shaderfront = $vrs = $temporal = ''
 $needMemory = $heavy = $presentWarning = $false
 $worst = $peak99 = $maxOver = $overCount = 0
 $chance = 'применение не подтверждено'
@@ -60,16 +70,30 @@ try {
         # AURA пишет интервалы перед строкой FPS, а память сразу после неё.
         if ($line -match 'times between presents over ') {
             $pending = $null
-            $needMemory = $heavy = $false
+            $poolLine = $needMemory = $heavy = $false
             if ($line -match '99th(?: percentile)? ([0-9.]+), longest ([0-9.]+)') {
                 $pending = @([double]$Matches[1], [double]$Matches[2])
+                if ($line -match 'over (\d{1,9}) frames:.*ge100ms=(\d{1,9}) ge250ms=(\d{1,9}) ge1000ms=(\d{1,9})\b') {
+                    $n, $a, $b, $c = [long]$Matches[1], [long]$Matches[2], [long]$Matches[3], [long]$Matches[4]
+                    if ($n -gt 0 -and $n -ge $a -and $a -ge $b -and $b -ge $c) { $pending += @($n, $a, $b, $c) }
+                }
             }
         } elseif ($line -match '(\d+(?:\.\d+)?) fps, [\d.]+ ms/frame.*?(\d+) draws/frame') {
             $samples++
-            $needMemory = $heavy = [int]$Matches[2] -ge 2000
+            $poolLine = $needMemory = $heavy = [int]$Matches[2] -ge 2000
             if ($needMemory) {
-                $fps.Add([double]$Matches[1])
+                $rate = [double]$Matches[1]
+                $fps.Add($rate)
+                if ($rate -ge 24) { $reached24++ }
+                if ($rate -ge 30) { $reached30++ }
                 if ($null -ne $pending) {
+                    if ($pending.Count -eq 6) {
+                        $withTiming++
+                        $timedFrames += $pending[2]
+                        $late += $pending[3]
+                        $stalls += $pending[4]
+                        $freezes += $pending[5]
+                    }
                     $p99.Add($pending[0])
                     $peak99 = [Math]::Max([double]$peak99, $pending[0])
                     $worst = [Math]::Max([double]$worst, $pending[1])
@@ -80,10 +104,27 @@ try {
             if ($line -match '\((\d+) being made\)') { $maxBuilding = [Math]::Max($maxBuilding, [int]$Matches[1]) }
         } elseif ($needMemory -and $line -match "card's own in use (\d+) MB of a budget of (\d+) MB") {
             $needMemory = $false
+            $used.Add([double]$Matches[1])
+            $budget.Add([double]$Matches[2])
             $excess = [Math]::Max(0, [int]$Matches[1] - [int]$Matches[2])
             $over.Add($excess)
             if ($excess -gt 0) { $overCount++ }
             $maxOver = [Math]::Max($maxOver, $excess)
+        } elseif ($poolLine -and $line.Contains('Samogon memory:')) {
+            $poolLine = $false
+            foreach ($key in $pools.Keys) {
+                if ($line -match ("\b" + $key + '=(\d{1,9})\b')) { $pools[$key].Add([double]$Matches[1]) }
+            }
+        } elseif ($line -match 'ChanceScale: temporal reprojection active') {
+            $temporal = 'Подавление мерцания по движению работало.'
+        } elseif (!$temporal -and $line -match 'ChanceScale: (unmatched history inputs|history disabled|temporal pass unavailable)') {
+            $temporal = 'Движок пропустил фильтр по движению. Используется обычное масштабирование.'
+        } elseif ($line -match 'Samogon VRS: shading opaque surfaces at (\d+x\d+) viewport') {
+            $vrs = "VRS применялось к поверхностям $($Matches[1])."
+        } elseif ($line -match 'Samogon local shaders: hits=(\d+) added=(\d+) files=(\d+) mib=(\d+)') {
+            $shaderfront = "Кэш на системном диске — $($Matches[4]) МиБ. Прочитано шейдеров — $($Matches[1]), добавлено — $($Matches[2])."
+        } elseif ($line -match 'Samogon: startup pack released hits=(\d+) added=(\d+) mib=(\d+)') {
+            $psopack = "Обращений к пакету быстрого старта — $($Matches[1])."
         } elseif ($line -match 'ChanceScale cannot answer|ChanceScale: given up|ChanceScale not there') {
             $failed = $true
             if ($line -match 'render scale 1\.0+\b') { $native = $true }
@@ -193,6 +234,8 @@ elseif ($stretch) { $chance = "зафиксировано растяжение$s
 elseif ($cubicReady) { $chance = 'выбран Catmull-Rom без модели, выполнение прохода не подтверждено' }
 elseif ($model) { $chance = 'модель найдена, запуск прохода не подтверждён' }
 $lines.Add("ChanceScale — $chance.")
+if ($temporal) { $lines.Add($temporal) }
+if ($vrs) { $lines.Add($vrs) }
 if ($tables) { $lines.Add('Таблицы ChanceScale загружены в видеопамять.') }
 if ($stretch -and ($pass -or $cubic -or $failed)) { $lines.Add('Также отмечено простое растяжение кадра.') }
 if ($noFsr) { $lines.Add('FSR недоступен.') }
@@ -243,18 +286,44 @@ $lines.Add('')
 $lines.Add("Тяжёлые сцены — $($fps.Count) из $samples интервалов с замерами FPS (от 2000 вызовов отрисовки на кадр).")
 if ($fps.Count) {
     $lines.Add("Медиана базового FPS — $(Format-Metric (Get-MetricMedian $fps)).")
+    $lines.Add("От 24 FPS — $reached24 из $($fps.Count) интервалов. От 30 FPS — $reached30 из $($fps.Count).")
+    if ($timedFrames) {
+        $lines.Add("Измерено кадров — $timedFrames. От 100 мс — $late, из них от 250 мс — $stalls, от 1 с — $freezes.")
+        if ($withTiming -lt $fps.Count) { $lines.Add("Счётчики задержек доступны для $withTiming из $($fps.Count) интервалов.") }
+    }
     if ($p99.Count) {
         $lines.Add("Медиана p99 по интервалам — $(Format-Metric (Get-MetricMedian $p99)) мс, худший p99 — $(Format-Metric $peak99) мс.")
         $lines.Add("Самый длинный интервал между кадрами — $(Format-Metric $worst) мс.")
     }
     if ($busy.Count) { $lines.Add("Медианная загрузка GPU — $(Format-Metric (Get-MetricMedian $busy))%.") }
     if ($over.Count) {
-        $lines.Add("Бюджет VRAM превышен в $overCount из $($over.Count) замеров. Превышение по всем замерам тяжёлых сцен — медиана $(Format-Metric (Get-MetricMedian $over)) МБ, максимум $maxOver МБ.")
+        $lines.Add("По данным Windows медиана расхода видеопамяти — $(Format-Metric (Get-MetricMedian $used)) МиБ, медиана бюджета — $(Format-Metric (Get-MetricMedian $budget)) МиБ.")
+        if ($overCount -gt 0) {
+            $lines.Add("Бюджет VRAM превышен в $overCount из $($over.Count) замеров. Превышение по всем замерам тяжёлых сцен — медиана $(Format-Metric (Get-MetricMedian $over)) МиБ, максимум $maxOver МиБ.")
+        } else {
+            $lines.Add("Все замеры в пределах бюджета VRAM ($($over.Count) из $($over.Count)).")
+        }
+    }
+    if ($pools.stream_mib.Count) {
+        $lines.Add('')
+        $lines.Add('Видеопамять по категориям AURA · медианы, МиБ')
+        $parts = @()
+        foreach ($pair in @('stream_mib|Подгрузка','textures_mib|Другие текстуры','geometry_mib|Геометрия','copies_mib|Копии данных','framegen_mib|Генерация кадров')) {
+            $key, $label = $pair.Split('|')
+            if ($pools[$key].Count) { $parts += "$label — $(Format-Metric (Get-MetricMedian $pools[$key]))" }
+        }
+        $lines.Add($parts -join '   ·   ')
+        if ($pools.kept_mips.Count) {
+            $lines.Add("Из подгрузки на сохранённые уровни текстур приходится $(Format-Metric (Get-MetricMedian $pools.kept_mips)) МиБ.")
+        }
+        if ($pools.free_stream.Count) {
+            $lines.Add("Свободно внутри выделенных блоков подгрузки — $(Format-Metric (Get-MetricMedian $pools.free_stream)) МиБ. Эти блоки уже занимают память.")
+        }
     }
 } else { $lines.Add('Недостаточно данных для оценки тяжёлых сцен.') }
 $lines.Add('')
 $lines.Add('Прогрев и ожидание пайплайнов')
-foreach ($s in @($manifest, $enqueued, $queue, $hold, $cache)) { if ($s) { $lines.Add($s) } }
+foreach ($s in @($manifest, $enqueued, $queue, $hold, $cache, $shaderfront, $psopack)) { if ($s) { $lines.Add($s) } }
 if (!$queue -and $maxBuilding) { $lines.Add("Пик числа готовящихся пайплайнов по замерам FPS — $maxBuilding.") }
 if (!$cache) { $lines.Add('Статистики кэша шейдеров нет.') }
 if ($own + $other) {
