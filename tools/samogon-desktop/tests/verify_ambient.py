@@ -87,6 +87,44 @@ class Probe(Warp):
         return out
 
 
+def check_guarded(source):
+    defs = ("FIXED_FILL", "NO_AO", "SAMOGON_GUARDED")
+
+    class EdgeProbe(Probe):
+        def buf(self, blob, stride=0):
+            if not stride and len(blob) == 64:
+                blob = blob[:36] + struct.pack("<f", 4.) + blob[40:]
+            return super().buf(blob, stride)
+
+        def tex(self, layers, data=None, fmt=2, staging=False, depth=False):
+            if fmt == 42 and data is not None and not staging:
+                data = b"".join(struct.pack("<I", (14 << 27) | (256 << 18)
+                                | ((363 + (i & 1)) << 9) | 256) for i in range(64))
+            return super().tex(layers, data, fmt, staging, depth)
+
+    d = EdgeProbe()
+    try:
+        black = [(0., 0., 0., 1.)]
+        out = d.apply(source, "raise", defs, black)
+        for i, (word,) in enumerate(out):
+            rgb = [((word >> b) & 511) * 2.**((word >> 27) - 24) for b in (0, 9, 18)]
+            expected = [.25, (363 + (i & 1))/1024, .25]
+            assert max(abs(x-y) for x, y in zip(rgb, expected)) < .002, (i, rgb)
+        keep = source.replace("RWTexture2D<float3> radiance", "RWTexture2D<float4> radiance")
+        keep = keep.replace("float3 c = radiance[min(p, uint2(w, h) - 1)];",
+                            "float3 c = 2*y+x < at.x ? float3(1024,0,1024) : float3(.125,.125,.125);")
+        keep = keep.replace("cells[at.y * CX + at.x] = float4(avg, 1.0);",
+                            "radiance[at.xy] = float4(avg, 1.0);")
+        assert "2*y+x < at.x" in keep and "radiance[at.xy] =" in keep
+        row = d.apply(keep, "keep", defs, black)
+        for color in row[:2]:
+            assert max(abs(x - .12413793) for x in color[:3]) < .0001, color
+        assert row[2][0] > 20 and row[2][2] > 20, row[2]
+        print("PASS guarded ambient colour boundary and isolated radiance spike")
+    finally:
+        d.close()
+
+
 def run(source):
     src = source.read_text(encoding="utf-8").split('const SOURCE: &str = r#"', 1)[1].split('"#;', 1)[0]
     colors = [(float("nan"), 1., 1., .5), (10., 0., 9., .25), (1000., 1000., 1000., .75),
@@ -96,7 +134,9 @@ def run(source):
     compiled, checked = 0, 0
     try:
         for defs in [(), ("SMALL_GRID", "HALF_AO"), ("FIXED_FILL", "HALF_AO"),
-                     ("FIXED_FILL", "NO_AO"), ("SMALL_GRID", "NO_AO"), ("FIXED_FILL",)]:
+                     ("FIXED_FILL", "NO_AO"), ("SMALL_GRID", "NO_AO"), ("FIXED_FILL",),
+                     ("FIXED_FILL", "NO_AO", "SAMOGON_GUARDED"), ("FIXED_FILL", "HALF_AO", "SAMOGON_GUARDED"),
+                     ("FIXED_FILL", "SAMOGON_GUARDED")]:
             for part, entries in ENTRIES.items():
                 if "FIXED_FILL" in defs and part in ("GATHER", "PLACE"):
                     continue
@@ -124,6 +164,7 @@ def run(source):
     finally:
         device.close()
     print(f"PASS {compiled} ambient cs_5_1 builds and {checked} WARP pixel checks")
+    check_guarded(src)
 
 
 if __name__ == "__main__":

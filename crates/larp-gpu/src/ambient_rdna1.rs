@@ -249,18 +249,48 @@ void keep(uint3 at : SV_DispatchThreadID) {
 #else
     const uint taps = 5;
 #endif
+#ifdef SAMOGON_GUARDED
+    // Four taps per cell. Rank raw peaks before Reinhard compresses their
+    // differences, but keep the compressed RGB for the weighted mean.
+    float largest = 0.0, runner = 0.0, valid = 0.0;
+    float3 brightest = 0.0;
+#endif
     for (uint y = 0; y < taps; y++) for (uint x = 0; x < taps; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / taps) * float2(w, h) / float2(CX, CY));
         float3 c = radiance[min(p, uint2(w, h) - 1)];
+#ifdef SAMOGON_GUARDED
+        bool bad = invalid3(c);
+        valid += bad ? 0.0 : 1.0;
+        c = bad ? 0.0 : max(c, 0.0);
+#else
         c = invalid3(c) ? 0.0 : max(c, 0.0);
+#endif
         // Soft Reinhard compression at 18.0 linear HDR: preserves true Miami
         // outdoor daylight HDR (so metallic/white vehicles stay bright white
         // instead of dark charcoal) while keeping sunlit window glints (100+)
         // from blowing out indoor diffuse bounce light.
         float lum = dot(c, LUMA);
+#ifdef SAMOGON_GUARDED
+        float3 mapped = c / (1.0 + lum / 18.0);
+        float peak = max(c.r, max(c.g, c.b));
+        runner = max(runner, min(peak, largest));
+        brightest = peak > largest ? mapped : brightest;
+        largest = max(largest, peak);
+        sum += mapped;
+#else
         sum += c / (1.0 + lum / 18.0);
+#endif
     }
+#ifdef SAMOGON_GUARDED
+    // A second comparable tap supports a real bright surface. Only trim a
+    // lone peak, with at least two other finite taps to estimate the cell.
+    float scale = max(runner, 0.25);
+    float trim = valid >= 3.0 ? smoothstep(8.0 * scale, 16.0 * scale, largest) : 0.0;
+    float3 avg = max(sum - trim * brightest, 0.0) / max(valid - trim, 1.0);
+    cells[at.y * CX + at.x] = float4(avg, 1.0);
+#else
     cells[at.y * CX + at.x] = float4(sum / (taps * taps), 1.0);
+#endif
 }
 groupshared float3 gs_mean[64];
 [RootSignature(RS)]
@@ -357,6 +387,22 @@ void gather(uint3 at : SV_DispatchThreadID, uint gid : SV_GroupIndex) {
 #endif
 
 #if defined(REFLECT) || defined(RAISE) || defined(AIR)
+#ifdef SAMOGON_GUARDED
+// Signed margins of the same five tests. Positive only on the rejected
+// side, so a valid colour (including pure red) keeps its full intensity.
+// One smooth transition after combining the margins, not five per pixel.
+// The caller handles non-finite RGB before passing a nonnegative colour.
+float probe_rejection(float3 c) {
+    float rb = max(c.r, c.b);
+    float violet = min(0.78 * min(c.r, c.b) - c.g, rb - 0.015);
+    float blue = c.b - max(0.015, max(3.5 * c.g, 1.35 * c.r));
+    float green = c.g - max(0.015, 1.42 * rb);
+    float cyan = min(0.30 * min(c.g, c.b) - c.r, min(c.g - 0.85 * c.b, max(c.g, c.b) - 0.015));
+    float lime = min(0.25 * min(c.r, c.g) - c.b, min(c.g - 0.88 * c.r, max(c.r, c.g) - 0.04));
+    float margin = max(max(violet, blue), max(green, max(cyan, lime)));
+    return smoothstep(0.0, 0.0625 * max(0.015, max(rb, c.g)), margin);
+}
+#else
 // 5-rule scrubber for uninitialized/corrupted RT-off screen-probe, reflection,
 // and volumetric air garbage (magenta/violet/neon-green/cyan/lime sparkles)
 // while keeping natural blue skies, foliage bounce, and warm indoor lamps intact.
@@ -368,6 +414,7 @@ bool is_probe_garbage(float3 c) {
         || (c.r < 0.30 * min(c.g, c.b) && c.g > 0.85 * c.b && max(c.g, c.b) > 0.015)
         || (c.b < 0.25 * min(c.r, c.g) && c.g > 0.88 * c.r && max(c.r, c.g) > 0.04);
 }
+#endif
 #endif
 
 #if defined(AIR) || defined(REFLECT)
@@ -395,6 +442,20 @@ float3 room_mean() {
     return invalid3(v) ? 0.0 : max(v, 0.0);
 }
 float finite_alpha(float a) { return invalid1(a) ? 0.0 : a; }
+#ifdef SAMOGON_GUARDED
+// Preserve the no-write path for healthy probes. Bound bright inputs
+// before fading, otherwise the cap can hide most of the transition.
+bool repair_probe(inout float4 raw, float3 fallback, float cap) {
+    bool broken = invalid3(raw.rgb);
+    float3 rgb = broken ? 0.0 : max(raw.rgb, 0.0);
+    float reject = broken ? 1.0 : probe_rejection(rgb);
+    float has = dot(rgb, LUMA);
+    bool write = reject > 0.0 || has > cap || any(raw.rgb < 0.0) || invalid1(raw.a);
+    float3 limited = rgb * min(1.0, cap / max(has, 1e-6));
+    raw = float4(lerp(limited, fallback, reject), finite_alpha(raw.a));
+    return write;
+}
+#endif
 #endif
 
 #ifdef AIR
@@ -420,6 +481,9 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 #endif
     float cap = air * base_luma;
     float4 raw = scattered[at];
+#ifdef SAMOGON_GUARDED
+    if (repair_probe(raw, float3(0, 0, 0), cap)) scattered[at] = raw;
+#else
     float3 c = max(raw.rgb, 0.0);
     if (invalid3(raw.rgb) || is_probe_garbage(c)) {
         scattered[at] = float4(0.0, 0.0, 0.0, finite_alpha(raw.a));
@@ -428,6 +492,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float has = dot(c, LUMA);
     if (has > cap || any(raw.rgb < 0.0) || invalid1(raw.a))
         scattered[at] = float4(c * min(1.0, cap / max(has, 1e-6)), finite_alpha(raw.a));
+#endif
 }
 #endif
 
@@ -458,6 +523,9 @@ void cap_reflect(uint3 at : SV_DispatchThreadID) {
     float cap = max(dot(all, LUMA) * most, 1e-6);
 #endif
     float4 c = mirror[at.xy];
+#ifdef SAMOGON_GUARDED
+    if (repair_probe(c, all, cap)) mirror[at.xy] = c;
+#else
     float3 rgb = max(c.rgb, 0.0);
     if (invalid3(c.rgb) || is_probe_garbage(rgb)) {
         mirror[at.xy] = float4(all, finite_alpha(c.a));
@@ -466,6 +534,7 @@ void cap_reflect(uint3 at : SV_DispatchThreadID) {
     float has = dot(rgb, LUMA);
     if (has > cap || any(c.rgb < 0.0) || invalid1(c.a))
         mirror[at.xy] = float4(rgb * min(1.0, cap / max(has, 1e-6)), finite_alpha(c.a));
+#endif
 }
 #endif
 
@@ -548,11 +617,19 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (constant > 0.0) {
         found = float3(1.0, 0.98, 0.94) * constant * open;
         float3 was = scrub3(unpack(light[p]));
+#ifdef SAMOGON_GUARDED
+        float reject = probe_rejection(was);
+#else
         if (is_probe_garbage(was)) was = 0.0;
+#endif
         float top = max(dot(found, LUMA) * most, 1e-6);
         float has = dot(was, LUMA);
         was *= min(1.0, top / max(has, 1e-6));
+#ifdef SAMOGON_GUARDED
+        light[p] = pack(lerp(max(was, found), found, reject));
+#else
         light[p] = pack(max(was, found));
+#endif
         return;
     }
     // Smooth depth-aware bilinear probe lookup (no random spatial dither noise on glossy car paint).
@@ -641,10 +718,17 @@ impl Quality {
         }
     }
 
-    fn defines(self) -> String {
+    fn defines(self, part: &str) -> String {
         let mut out = String::new();
         if self.fixed {
             out.push_str("#define FIXED_FILL\n");
+            // Only a desktop constant fill can opt into these guards.
+            // Mirrors alone must leave diffuse light and air untouched.
+            if self.guard == Guard::All
+                || (self.guard == Guard::Mirrors && matches!(part, "KEEP" | "REFLECT"))
+            {
+                out.push_str("#define SAMOGON_GUARDED\n");
+            }
         }
         if self.compact {
             out.push_str("#define SMALL_GRID\n");
@@ -655,6 +739,11 @@ impl Quality {
             out.push_str("#define NO_AO\n");
         }
         out
+    }
+
+    fn source(self, part: &str) -> String {
+        let defines = self.defines(part);
+        format!("#define {part}\n{defines}{SOURCE}")
     }
 
     fn points(self) -> (u32, u32) {
@@ -747,10 +836,9 @@ fn make() -> windows::core::Result<Pass> {
     let h = host().ok_or_else(windows::core::Error::empty)?;
     let device = &h.device;
     let q = quality();
-    let defines = q.defines();
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{defines}{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&q.source(part), entry, s!("cs_5_1"))?;
         // SAFETY: root signature is embedded in the compiled shader blob.
         unsafe {
             if root.is_none() {
@@ -979,6 +1067,42 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_ambient_only_changes_selected_desktop_constant_passes() {
+        let fixed = Set::Constant(0.09);
+        let parts = ["KEEP", "REFLECT", "AIR", "RAISE"];
+        for (mode, desktop, guard, expected) in [
+            (fixed, true, "all", [true; 4]),
+            (fixed, true, "reflect", [true, true, false, false]),
+            (fixed, true, "off", [false; 4]),
+            (fixed, true, "", [false; 4]),
+            (fixed, false, "all", [false; 4]),
+            (Set::Estimate(0.85), true, "all", [false; 4]),
+            (Set::Estimate(0.85), false, "all", [false; 4]),
+        ] {
+            let q = Quality::choose(mode, desktop, guard, "small", "half");
+            let actual = parts.map(|part| q.defines(part).contains("#define SAMOGON_GUARDED\n"));
+            assert_eq!(actual, expected, "{mode:?} desktop={desktop} guard={guard}");
+        }
+    }
+
+    #[test]
+    fn guarded_ambient_passes_compile_for_the_engine() {
+        for (part, entry, ao) in [
+            ("KEEP", s!("keep"), "off"),
+            ("KEEP", s!("mean"), "off"),
+            ("REFLECT", s!("cap_reflect"), "off"),
+            ("AIR", s!("clear_air"), "off"),
+            ("RAISE", s!("raise"), "off"),
+            ("RAISE", s!("raise"), "half"),
+            ("RAISE", s!("raise"), "full"),
+        ] {
+            let q = Quality::choose(Set::Constant(0.09), true, "all", "small", ao);
+            let code = crate::host::compile(&q.source(part), entry, s!("cs_5_1"));
+            assert!(code.is_ok(), "{part} ao={ao}: {:?}", code.err());
+        }
+    }
 
     #[test]
     fn parse_ambient_modes() {
