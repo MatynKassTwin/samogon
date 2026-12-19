@@ -527,7 +527,7 @@
     "setting.tree_tessellation_enabled.label": "Тесселяция деревьев",
     "setting.upscaler.about": "Для GTX 1660 выберите ChanceScale. Для генерации кадров оставьте апскейлер включённым. Другие варианты зависят от установленных библиотек.",
     "setting.upscaler.label": "Апскейлер",
-    "setting.upscaler_mode.about": "При выводе в 1080p «Качество» даёт 720p. Для ChanceScale FAST доступно 42–80%. Для 90% выберите кубический фильтр в лаунчере.",
+    "setting.upscaler_mode.about": "Масштаб считается от размера эффектов. Рядом с режимом указан размер рендера. Для ChanceScale FAST доступно 42–80%. Для 90% выберите кубический фильтр в лаунчере.",
     "setting.upscaler_mode.label": "Режим апскейлера",
     "setting.upscaler_sharpening.about": "Резкость после апскейла: встроенная RCAS для FSR, NVIDIA Image Scaling для DLSS, выкл для родного апскейлера. У DittoSR задаётся в dittosr.ini.",
     "setting.upscaler_sharpening.label": "Резкость апскейлера",

@@ -10,6 +10,8 @@ const F1: u8 = 0x70;
 const AUTO_US: u64 = 20_000_000;
 const UPDATE_US: u64 = 80_000;
 const WELCOME_US: u64 = 15_000_000;
+const SETTLE_US: u64 = 2_000_000;
+const NO_RENDER_TIMEOUT_US: u64 = 120_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -113,21 +115,33 @@ struct State {
     until: u64,
     previous: Context,
     shown: Option<(Context, u64, &'static str)>,
+    unblocked_at: Option<u64>,
     welcome: Option<u64>,
     greeting: bool,
 }
 
 impl State {
-    /// Start the one-time reminder after input becomes available. The first
-    /// polls can precede the loading screen and the long PSO warm-up.
-    fn welcome(&mut self, now: u64, interrupt: bool) -> bool {
+    /// Input can resume long before the world appears. On the desktop
+    /// upscaler path, wait for the first 3D dispatch and let the scene
+    /// settle before spending any of the reminder's visible time. A title
+    /// that never dispatches an upscaler still gets one fallback reminder.
+    fn welcome(&mut self, now: u64, interrupt: bool, expect_render: bool, rendered: bool) -> bool {
         if interrupt {
             self.welcome = Some(0);
+        }
+        if let Some(end) = self.welcome {
+            return now >= end.saturating_sub(WELCOME_US) && now < end;
         }
         if now < 10_000_000 {
             return false;
         }
-        now < *self.welcome.get_or_insert_with(|| now.saturating_add(WELCOME_US))
+        let since = *self.unblocked_at.get_or_insert(now);
+        if expect_render && !rendered && now.saturating_sub(since) < NO_RENDER_TIMEOUT_US {
+            return false;
+        }
+        let delay = if expect_render && rendered { SETTLE_US } else { 0 };
+        self.welcome = Some(now.saturating_add(delay).saturating_add(WELCOME_US));
+        delay == 0
     }
 
     fn visible(&mut self, now: u64, seat: Context, pressed: bool, auto: bool) -> bool {
@@ -164,10 +178,18 @@ pub(in crate::modules::gameinput) fn refresh(pressed: bool, mapped: bool, blocke
     let c = context();
     let enabled = super::mnk_enabled();
     let visible = state.visible(now, c, pressed, *MODE == Mode::Pilot && mapped);
-    let welcome = *MODE == Mode::Pilot && state.welcome(now, pressed || visible);
+    let welcome = *MODE == Mode::Pilot
+        && state.welcome(
+            now,
+            pressed || visible,
+            larp_gpu::dlss::wanted(),
+            larp_gpu::dlss::rendering_started(),
+        );
     if welcome {
         if !state.greeting {
-            overlay::keyboard_guide(Some(reminder(enabled && !assigned(&load_config()))));
+            let keyboard = enabled && !assigned(&load_config());
+            overlay::keyboard_guide(Some(reminder(keyboard)));
+            tracing::info!(keyboard, "Samogon: showing F10 menu reminder");
             state.greeting = true;
         }
         return;
@@ -341,17 +363,47 @@ mod tests {
     #[test]
     fn menu_reminder_waits_for_input_and_yields_permanently_to_f1() {
         let mut state = State::default();
-        assert!(!state.welcome(100, false));
+        assert!(!state.welcome(100, false, false, false));
         // No unblocked polls for two minutes during warm-up.
         let now = 120_000_000;
-        assert!(state.welcome(now, false));
-        assert!(state.welcome(now + WELCOME_US - 1, false));
-        assert!(!state.welcome(now + WELCOME_US, false));
-        assert!(!state.welcome(now * 3, false));
+        assert!(state.welcome(now, false, false, false));
+        assert!(state.welcome(now + WELCOME_US - 1, false, false, false));
+        assert!(!state.welcome(now + WELCOME_US, false, false, false));
+        assert!(!state.welcome(now * 3, false, false, false));
         let mut state = State::default();
-        assert!(state.welcome(now, false));
-        assert!(!state.welcome(now + 1, true));
-        assert!(!state.welcome(now + 2, false));
+        assert!(state.welcome(now, false, false, false));
+        assert!(!state.welcome(now + 1, true, false, false));
+        assert!(!state.welcome(now + 2, false, false, false));
+    }
+
+    #[test]
+    fn reminder_appears_after_the_scene_and_waits_out_the_first_hitch() {
+        let start = 35_000_000;
+        let scene = start + 31_000_000;
+        let mut s = State::default();
+        for t in [start, start + WELCOME_US, scene - 1] {
+            assert!(!s.welcome(t, false, true, false));
+        }
+        assert!(!s.welcome(scene, false, true, true));
+        let shown = scene + SETTLE_US;
+        assert!(!s.welcome(shown - 1, false, true, true));
+        assert!(s.welcome(shown, false, true, true));
+        assert!(s.welcome(shown + WELCOME_US - 1, false, true, true));
+        assert!(!s.welcome(shown + WELCOME_US, false, true, true));
+        assert!(!s.welcome(shown * 5, false, true, false));
+    }
+
+    #[test]
+    fn a_missing_dispatch_has_a_fallback_but_help_cancels_even_before_the_scene() {
+        let start = 60_000_000;
+        let mut s = State::default();
+        assert!(!s.welcome(start, false, true, false));
+        assert!(s.welcome(start + NO_RENDER_TIMEOUT_US, false, true, false));
+        assert!(!s.welcome(start + NO_RENDER_TIMEOUT_US + WELCOME_US, false, true, true));
+        let mut s = State::default();
+        assert!(!s.welcome(start, true, true, false));
+        assert!(!s.welcome(start + SETTLE_US, false, true, true));
+        assert!(!s.welcome(start + NO_RENDER_TIMEOUT_US, false, true, true));
     }
 
     #[test]

@@ -530,7 +530,7 @@
         "setting.tree_tessellation_enabled.label": "Tree tessellation",
         "setting.upscaler.about": "Use ChanceScale on the GTX 1660. Frame generation needs an active upscaler. Third-party options require their own runtimes.",
         "setting.upscaler.label": "Upscaler",
-        "setting.upscaler_mode.about": "At 1080p, Quality renders at 720p. ChanceScale FAST supports 42–80%. To use 90%, select the cubic filter in the launcher.",
+        "setting.upscaler_mode.about": "Scale is relative to the effects resolution. Check the render size next to each mode. ChanceScale FAST supports 42–80%. To use 90%, choose cubic in the launcher.",
         "setting.upscaler_mode.label": "Upscaler mode",
         "setting.upscaler_sharpening.about": "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
         "setting.upscaler_sharpening.label": "Upscaler sharpening",
