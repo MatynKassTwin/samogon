@@ -423,6 +423,13 @@ internal static class SessionTests {
                 Check(!Session.SignalMenu(null) && !Session.SignalMenu(other) && !menu.WaitOne(0),"menu launch token");
                 Check(Session.SignalMenu(close) && menu.WaitOne(1000) && !menu.WaitOne(0),"open menu once");
                 Check(!signal.WaitOne(0),"open menu never requests exit");
+                using(var keys=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,@"Local\Samogon.Bindings."+close)) {
+                    Check(!Session.SignalBindings(null) && !Session.SignalBindings(other) && !keys.WaitOne(0),"bindings launch token");
+                    Check(Session.SignalBindings(close) && keys.WaitOne(1000) && !keys.WaitOne(0),"open keyboard page once");
+                    Check(!signal.WaitOne(0)&&!menu.WaitOne(0),"bindings never requests exit or settings");
+                    Check(Session.SignalMenu(close)&&menu.WaitOne(1000)&&!keys.WaitOne(0),"settings leaves bindings alone");
+                }
+                Check(!Session.SignalBindings(close),"old engine without keyboard command");
                 Check(Session.SignalClose(close) && signal.WaitOne(1000) && !menu.WaitOne(0),"exit never opens menu");
             }
             Check(!Session.SignalMenu(close),"menu command unavailable");

@@ -352,6 +352,7 @@ internal sealed class Session {
     }
     internal static bool SignalClose(string id) {return Signal(id,@"Local\Samogon.Close.");}
     internal static bool SignalMenu(string id) {return Signal(id,@"Local\Samogon.Menu.");}
+    internal static bool SignalBindings(string id) {return Signal(id,@"Local\Samogon.Bindings.");}
     static bool Signal(string id,string prefix) {
         Guid guid;
         if(!Guid.TryParseExact(id,"N",out guid))return false;

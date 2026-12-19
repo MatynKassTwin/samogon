@@ -317,6 +317,20 @@ fn tabs(s: &State) -> Vec<Tab> {
     tabs
 }
 
+/// Named targets survive translated headings and changes to tab order.
+/// A launcher request cannot dismiss a confirmation or a value picker.
+pub(super) fn from_launcher(s: &State, page: super::LauncherPage) -> Option<Place> {
+    if menu::is_open() && (s.menu.look.ask_reset || s.menu.look.choosing.is_some()) {
+        return None;
+    }
+    let name = match page {
+        super::LauncherPage::Bindings => KEY_TAB,
+        super::LauncherPage::Quick => "look.tab.samogon",
+    };
+    let tab = tabs(s).iter().position(|t| t.name == name)?;
+    Some(Place { tab, ..Place::default() })
+}
+
 fn rows(tab: &Tab) -> Vec<Item> {
     tab.sections.iter().flat_map(|s| s.items.iter().copied()).collect()
 }
@@ -2007,6 +2021,9 @@ mod tests {
         assert!(input_with_state(CONFIRM, 0, &[0x0d]));
         assert!(input_with_state(0, 0, &[]));
         shot("capture.ppm");
+        // An external menu command must not hijack or outlive a rebind.
+        crate::settings::launcher_menu(crate::settings::LauncherPage::Quick);
+        assert!(input_with_state(0, 0, &[]));
         assert!(input_with_state(BACK, 2, &[]));
         assert!(input_with_state(0, 0, &[]));
         assert_eq!(mouse::format_binding("flight_pitch_up"), old);
@@ -2158,15 +2175,48 @@ mod tests {
             menu::set_value(s, "style", Some("classic"));
             assert!(menu::classic(s));
         }
-        crate::settings::launcher_menu();
+        crate::settings::launcher_menu(crate::settings::LauncherPage::Quick);
         assert!(input_with_state(0, 0, &[]));
         screenshot("launcher.ppm");
         let guard = crate::settings::state();
         assert_eq!(view(guard.as_ref().unwrap()).tab, 0);
         drop(guard);
-        crate::settings::launcher_menu();
+        crate::settings::launcher_menu(crate::settings::LauncherPage::Quick);
         assert!(input_with_state(0, 0, &[]));
         assert!(crate::settings::is_open());
+        press(TOGGLE);
+        assert!(!crate::settings::is_open());
+        assert!(menu::classic(crate::settings::state().as_ref().unwrap()));
+
+        use crate::settings::{launcher_menu, LauncherPage::{Bindings, Quick}};
+        launcher_menu(Bindings);
+        assert!(input_with_state(0, 0, &[]));
+        {
+            let guard = crate::settings::state();
+            let s = guard.as_ref().unwrap();
+            assert!(menu::is_open() && !menu::classic(s));
+            assert_eq!(tabs(s)[view(s).tab].name, KEY_TAB);
+            assert_eq!(s.menu.look.row.get(s.menu.look.tab).copied().unwrap_or(0), 0);
+        }
+        screenshot("flight.ppm");
+        launcher_menu(Quick);
+        assert!(input_with_state(0, 0, &[]));
+        assert_eq!(view(crate::settings::state().as_ref().unwrap()).tab, 0);
+        launcher_menu(Quick);
+        launcher_menu(Bindings);
+        assert!(input_with_state(0, 0, &[]));
+        {
+            let mut guard = crate::settings::state();
+            let s = guard.as_mut().unwrap();
+            assert_eq!(tabs(s)[view(s).tab].name, KEY_TAB);
+            s.menu.look.ask_reset = true;
+            assert!(from_launcher(s, Quick).is_none());
+            s.menu.look.ask_reset = false;
+            s.menu.look.choosing = Some(0);
+            assert!(from_launcher(s, Quick).is_none());
+            s.menu.look.choosing = None;
+        }
+        launcher_menu(Quick);
         press(TOGGLE);
         assert!(!crate::settings::is_open());
         assert!(menu::classic(crate::settings::state().as_ref().unwrap()));

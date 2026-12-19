@@ -559,6 +559,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    // Consume here, before any early return. A command received during
+    // import or key capture is discarded, never replayed after closing.
+    let request = super::take_launcher_menu();
     let now = Instant::now();
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
@@ -675,16 +678,27 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    let launcher = super::LAUNCHER_MENU.load(std::sync::atomic::Ordering::Relaxed)
-        && super::LAUNCHER_MENU.swap(false, std::sync::atomic::Ordering::AcqRel);
-    if launcher && !s.menu.open {
-        // Explicit launcher action always opens the first tab. F10 alone
-        // continues to respect the saved layout and the previous selection.
+    if let Some(page) = request
+        && (!s.menu.open || pressed & TOGGLE == 0)
+        && s.menu.edit.is_none()
+        && let Some(place) = super::look::from_launcher(s, page)
+    {
         s.menu.launcher_tab = true;
-        s.menu.look = Default::default();
-        tracing::info!("Samogon: launcher opened the in-game settings tab");
+        s.menu.look = place;
+        s.menu.repeat = None;
+        s.menu.note = None;
+        s.menu.swallow = None;
+        s.menu.open = true;
+        super::set_menu_open(true);
+        if page == super::LauncherPage::Bindings {
+            tracing::info!("Samogon: launcher opened keyboard bindings");
+        } else {
+            tracing::info!("Samogon: launcher opened the in-game settings tab");
+        }
+        show(s);
+        return true;
     }
-    if pressed & TOGGLE != 0 || (launcher && !s.menu.open) {
+    if pressed & TOGGLE != 0 {
         if s.menu.open {
             close(s);
         } else {

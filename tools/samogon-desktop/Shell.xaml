@@ -252,8 +252,13 @@
       <Border BorderThickness="0,1,0,0" BorderBrush="#343844" Padding="0,14,0,0" Margin="0,1,0,0">
        <StackPanel>
         <CheckBox Name="MenuEdit" Content="Разрешить менять графику в игре"/>
-        <Button Name="KeysOpen" Style="{StaticResource SoftButton}" Padding="12,8" Visibility="Collapsed"
-                HorizontalContentAlignment="Center" Foreground="#FFA581" Content="Открыть настройки в игре     →"/>
+        <Grid>
+         <Grid.ColumnDefinitions><ColumnDefinition Width="1.25*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+         <Button Name="KeysOpen" Style="{StaticResource SoftButton}" Margin="0,0,5,0" Padding="8,8" Visibility="Collapsed"
+                 HorizontalContentAlignment="Center" Foreground="#FFA581" Content="Открыть настройки в игре  →"/>
+         <Button Name="BindingsOpen" Grid.Column="1" Style="{StaticResource SoftButton}" Margin="5,0,0,0" Padding="8,8" Visibility="Collapsed"
+                 ToolTip="Открыть назначения клавиш поверх игры" HorizontalContentAlignment="Center" Content="Клавиши и полёт  →"/>
+        </Grid>
         <TextBlock Margin="0,9,0,0" FontSize="13" Foreground="#AEB7C6" TextWrapping="Wrap" Name="KeyNote"/>
        </StackPanel>
       </Border>

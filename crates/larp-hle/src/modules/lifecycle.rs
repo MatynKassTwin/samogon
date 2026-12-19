@@ -312,11 +312,11 @@ fn detach_ime(hwnd: HWND) {
 // No PID or title matching. The launcher gives only this child an opaque
 // launch ID. Accept a 32-digit hex GUID, never an arbitrary object path.
 #[cfg(windows)]
-fn launcher_events(id: &str) -> Option<[Vec<u16>; 2]> {
+fn launcher_events(id: &str) -> Option<[Vec<u16>; 3]> {
     if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    Some(["Close", "Menu"].map(|action| format!("Local\\Samogon.{action}.{id}\0").encode_utf16().collect()))
+    Some(["Close", "Menu", "Bindings"].map(|action| format!("Local\\Samogon.{action}.{id}\0").encode_utf16().collect()))
 }
 
 /// WM_CLOSE may never reach the main window while it is being recreated
@@ -326,14 +326,14 @@ fn launcher_events(id: &str) -> Option<[Vec<u16>; 2]> {
 pub(crate) fn listen_for_launcher() {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
-    let Some([name, menu_name]) = std::env::var("SAMOGON_CLOSE_ID").ok().and_then(|id| launcher_events(&id)) else {
+    let Some([name, menu_name, bindings_name]) = std::env::var("SAMOGON_CLOSE_ID").ok().and_then(|id| launcher_events(&id)) else {
         return;
     };
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
         let start = std::thread::Builder::new().name("Samogon commands".into()).spawn(move || {
             // SAFETY: local NUL-terminated names, default access, non-inheritable
-            // auto-reset events. The waiter alone owns both handles.
+            // auto-reset events. The waiter alone owns these handles.
             let close = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
             if close.is_null() {
                 tracing::warn!("Samogon: close signal unavailable, use the window");
@@ -341,24 +341,29 @@ pub(crate) fn listen_for_launcher() {
             }
             tracing::info!("Samogon: launcher close signal ready");
             let menu = unsafe { CreateEventW(std::ptr::null(), 0, 0, menu_name.as_ptr()) };
-            let handles = [close, menu];
-            let count = if menu.is_null() { 1 } else { 2 };
+            let bindings = unsafe { CreateEventW(std::ptr::null(), 0, 0, bindings_name.as_ptr()) };
+            // Only pass valid handles. Failure to create either optional
+            // menu command must not take away the exit path.
+            let handles: Vec<_> = [close, menu, bindings].into_iter().filter(|h| !h.is_null()).collect();
             let signalled = loop {
-                // SAFETY: both entries (or just close) are alive. Close wins
-                // if both commands are pending. The waiter never paints a UI.
-                let status = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE) };
-                if count == 2 && status == WAIT_OBJECT_0 + 1 {
-                    crate::settings::launcher_menu();
-                    continue;
+                // SAFETY: all entries remain alive for the duration of this
+                // wait. Index zero (close) wins over pending menu commands.
+                let status = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE) };
+                let Some(&command) = handles.get(status.wrapping_sub(WAIT_OBJECT_0) as usize) else {
+                    break false;
+                };
+                if command == close {
+                    break true;
                 }
-                break status == WAIT_OBJECT_0;
+                crate::settings::launcher_menu(if command == bindings {
+                    crate::settings::LauncherPage::Bindings
+                } else {
+                    crate::settings::LauncherPage::Quick
+                });
             };
-            // SAFETY: the previous wait has returned.
-            unsafe {
-                if !menu.is_null() {
-                    CloseHandle(menu);
-                }
-                CloseHandle(close);
+            for handle in handles {
+                // SAFETY: the previous wait has returned.
+                unsafe { CloseHandle(handle) };
             }
             if signalled {
                 end_title("launcher close request", Box::new(|| {}));
@@ -584,9 +589,10 @@ mod wndproc_tests {
     #[test]
     fn launcher_close_names_are_local_and_per_launch() {
         let token = "baba55aa01ff04dd99999999000111ee";
-        let [close, menu] = launcher_events(token).unwrap();
+        let [close, menu, bindings] = launcher_events(token).unwrap();
         assert_eq!(String::from_utf16(&close).unwrap(), format!("Local\\Samogon.Close.{token}\0"));
         assert_eq!(String::from_utf16(&menu).unwrap(), format!("Local\\Samogon.Menu.{token}\0"));
+        assert_eq!(String::from_utf16(&bindings).unwrap(), format!("Local\\Samogon.Bindings.{token}\0"));
         for bad in ["", "hi", &token[1..], "Global\\C000000000000000000000000", "0000000000000000000000000000000\0"] {
             assert!(launcher_events(bad).is_none());
         }

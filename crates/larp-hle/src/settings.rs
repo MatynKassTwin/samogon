@@ -176,13 +176,30 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
-static LAUNCHER_MENU: AtomicBool = AtomicBool::new(false);
 
-/// One-shot open, never toggle. The input thread handles it in the same
-/// place as a physical F10 press, after any active file dialog or rebind.
-pub(crate) fn launcher_menu() {
-    if !menu_open() {
-        LAUNCHER_MENU.store(true, Ordering::Release);
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum LauncherPage {
+    Quick = 1,
+    Bindings = 2,
+}
+
+static LAUNCHER_MENU: AtomicU8 = AtomicU8::new(0);
+
+/// Only one pending command, handled by the input thread. The waiter
+/// never locks the settings state and cannot block a subsequent exit.
+pub(crate) fn launcher_menu(page: LauncherPage) {
+    LAUNCHER_MENU.store(page as u8, Ordering::Release);
+}
+
+fn take_launcher_menu() -> Option<LauncherPage> {
+    if LAUNCHER_MENU.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    match LAUNCHER_MENU.swap(0, Ordering::AcqRel) {
+        1 => Some(LauncherPage::Quick),
+        2 => Some(LauncherPage::Bindings),
+        _ => None,
     }
 }
 

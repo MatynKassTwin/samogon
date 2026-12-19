@@ -115,7 +115,12 @@ internal sealed class App {
         C("MenuEdit").IsChecked=editable;
         C("MenuEdit").Visibility=running?Visibility.Collapsed:Visibility.Visible;
         C("MenuEdit").IsEnabled=!running;
-        B("KeysOpen").Visibility=running&&!preloading?Visibility.Visible:Visibility.Collapsed;
+        bool available=running&&!preloading&&stop==null;
+        B("KeysOpen").Visibility=B("BindingsOpen").Visibility=available?Visibility.Visible:Visibility.Collapsed;
+        if(running && stop!=null){
+            T("KeyNote").Text="Дождитесь выхода из игры.";
+            return;
+        }
         if(preloading) {
             T("KeyNote").Text="Дождитесь окончания прогрева. Настройки доступны при обычном запуске игры.";
             return;
@@ -127,15 +132,17 @@ internal sealed class App {
         T("KeyNote").Text=(editable?"Если вкладок нет, переключите стиль меню с классического на новый.":"Часть параметров закреплена профилем лаунчера.")+
             " Переключатель действует со следующего запуска.";
     }
-    void OpenGameMenu(){
+    void OpenGameMenu(){OpenGamePage(false);}
+    void OpenGamePage(bool bindings){
         if(!running||preview||preloading||stop!=null)return;
-        if(Session.SignalMenu(closeId)){
+        if(bindings?Session.SignalBindings(closeId):Session.SignalMenu(closeId)){
             KeySheet(false);
             w.WindowState=WindowState.Minimized;
             return;
         }
         KeySheet(true);
-        T("KeyNote").Text="Движок пока не принял команду. После загрузки нажмите F10 в игре или повторите попытку.";
+        T("KeyNote").Text=bindings?"Команда недоступна. После загрузки откройте F10 в игре и перейдите на «Клавиши» с помощью Q или E.":
+            "Движок пока не принял команду. После загрузки нажмите F10 в игре или повторите попытку.";
     }
     void SetupHarbor(){
         harbor=new Harbor(Find<Panel>("Illustration"));
@@ -147,6 +154,7 @@ internal sealed class App {
         Find<StackPanel>("Home").IsVisibleChanged+=delegate{Motion();};
         ActionFor("KeysHelp",()=>KeySheet(true));ActionFor("KeysClose",()=>KeySheet(false));
         ActionFor("KeysOpen",OpenGameMenu);
+        ActionFor("BindingsOpen",()=>OpenGamePage(true));
         w.PreviewKeyDown+=(o,e)=>{
             var key=e.Key==System.Windows.Input.Key.System?e.SystemKey:e.Key;
             if(System.Windows.Input.Keyboard.Modifiers!=System.Windows.Input.ModifierKeys.None)return;
@@ -634,7 +642,7 @@ internal sealed class App {
                     Snapshot(dest,"Post"+j);
                     s.Tune.Pick[post]=savedPost;s.Pick[0]=size;s.Pick[1]=frames;Refresh(false);
                     B("KeysHelp").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    if(!keys || harbor.Active)throw new Exception("Launcher help");
+                    if(!keys || harbor.Active || B("BindingsOpen").IsVisible || B("KeysOpen").IsVisible)throw new Exception("Launcher help");
                     Snapshot(dest,"F10-"+j);
                     bool edit=C("MenuEdit").IsChecked==true;
                     for(int t=0;t<2;t++){
@@ -677,7 +685,7 @@ internal sealed class App {
             live.Feed("Samogon: local PSO copy shards=128 total=256 mib=1221 entries=42000\n",0);
             ShowLive();Snapshot(dest,"LocalCopy"+j);live=prior;
             KeySheet(true);
-            if(B("KeysOpen").IsVisible)throw new Exception("No menu during preload");
+            if(B("KeysOpen").IsVisible || B("BindingsOpen").IsVisible)throw new Exception("No menu during preload");
             KeySheet(false);preloading=false;Refresh(false);ShowLive();
             if(harbor.Active || C("MenuEdit").IsEnabled && keys)throw new Exception("Running state");
             live.Feed("every queued one is made, the title gets its input made=12200\n"+
@@ -690,7 +698,9 @@ internal sealed class App {
             ShowLive();Snapshot(dest,"Game"+j);
             if(!Find<FrameworkElement>("Gauges").IsVisible || T("GPULevel").Text!="99 %" || !T("LagLevel").Text.Contains("×2"))throw new Exception("Live counters");
             B("KeysHelp").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            if(!keys || !B("KeysOpen").IsVisible || C("MenuEdit").IsVisible)throw new Exception("In-game command");
+            if(!keys || !B("KeysOpen").IsVisible || !B("BindingsOpen").IsVisible || C("MenuEdit").IsVisible)throw new Exception("In-game command");
+            B("BindingsOpen").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if(!keys || !running || stop!=null)throw new Exception("Preview must not signal a live command");
             Snapshot(dest,"Open-"+j);KeySheet(false);
             if(!B("Run").IsEnabled||T("PlayLabel").Text!="Закрыть игру")throw new Exception("Close button unavailable");
             running=false;live=null;Refresh(false);
