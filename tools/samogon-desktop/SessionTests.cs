@@ -80,6 +80,22 @@ internal static class SessionTests {
             s.PreloadStatus(0,false,false,out repair);Check(!repair,"no repair for capacity or invalid counters");
         }
         var live=new LiveProgress();
+        live.Feed("Samogon: local PSO scan scanned=1 total=250 entries=3\n",0);
+        Check(!live.Scanning,"reject unexpected total");
+        live.Feed("Samogon: local PSO scan scanned=64 total=256 entr",1);
+        Check(!live.Scanning,"partial scan");
+        live.Feed("ies=720\n",1);
+        Check(live.Scanning && live.Fraction==0.25 && live.Stats(1)[5]=="720" && live.Title=="Проверка кэша","source scan");
+        live.Feed("Samogon: local PSO scan scanned=9 total=256 entries=3\n",1);
+        live.Feed("Samogon: local PSO scan scanned=120 total=256 entries=999999\n",1);
+        Check(live.Fraction==0.25,"reject stale or impossible scan progress");
+        live.Feed("Samogon: local PSO index ready entries=4 recheck=0\n",2);
+        live.Feed("Samogon: local PSO scan scanned=100 total=256 entries=2200\n",3);
+        Check(!live.Scanning && live.Fraction<0,"index ready ends scan");
+        live=new LiveProgress();
+        live.Feed("Samogon: local PSO scan scanned=255 total=256 entries=2540\n",1);
+        live.Feed("Samogon: local PSO scan scanned=256 total=256 entries=2541\n",2);
+        Check(!live.Scanning && live.Fraction<0,"source complete returns to warmup");
         live.Feed("Samogon: local PSO copy shards=0 total=256\n",0);
         Check(live.Fraction==0,"starting copy");
         live.Feed("Samogon: local PSO copy shards=64 total=256 mib=544 entries=14015\n",0);

@@ -367,6 +367,41 @@ mod tests {
     }
 
     #[test]
+    fn packed_hold_hits_check_their_source_and_late_reads_recheck_the_file() {
+        use super::super::{Scope, Store, WarmIndex, WindowsIdentity, path_of, play, write};
+        let identity = WindowsIdentity { adapter: [18; 32], driver: 43, pix: false };
+        let dir = std::env::temp_dir().join(format!(
+            "samogon-startup-check-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut store = Store::new(&dir, Scope::NativeWindows(Some(identity)), 0);
+        let (table, _) = example();
+        let name = "a".repeat(32);
+        let blob = table.entries[&[b'a'; 32]].clone();
+        let pack = Pack::default();
+        assert!(pack.table.set(Mutex::new(Some(table))).is_ok());
+        store.startup = Some(pack);
+        store.play = Some(play::Play::for_preload(false));
+        *store.warm_index.lock().unwrap() = Some(Arc::new(WarmIndex::local(true)));
+        let source = store.entries.as_deref().unwrap();
+        write(source, &name, &blob, false);
+        assert!(store.from_startup(source, &name, || false).is_none());
+        assert_eq!(store.from_startup(source, &name, || true), Some(blob));
+        assert!(store.from_startup(source, &"b".repeat(32), || true).is_none());
+        std::fs::remove_file(path_of(source, &name)).unwrap();
+        // HOLD changed while opening a pack. Its positive snapshot may
+        // no longer be trusted, even if the late-load window is active.
+        let first = std::cell::Cell::new(true);
+        assert!(store.from_startup(source, &name, || first.replace(false)).is_none());
+        store.discard_index();
+        store.startup.as_ref().unwrap().world.store(true, Relaxed);
+        assert!(store.from_startup(source, &name, || false).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn finish_closes_the_late_window_and_cannot_reopen_or_allocate_it() {
         let pack = Pack::default();
         assert!(!pack.include_world());

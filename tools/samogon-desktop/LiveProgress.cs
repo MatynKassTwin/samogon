@@ -12,6 +12,9 @@ internal sealed class LiveProgress {
     internal Stage Phase {get; private set;}
     internal int Remaining=-1, Planned=-1, Completed=-1;
     internal int Blocks=-1, TotalBlocks, LocalMiB;
+    int scanned=-1, sourceEntries;
+    bool scanDone;
+    internal bool Scanning {get {return !scanDone && scanned>=0 && Blocks<0 && (Phase==Stage.Starting || Phase==Stage.Warmup);}}
     internal string Generator="";
     internal double Fps, Calls;
     internal bool Paired;
@@ -42,6 +45,7 @@ internal sealed class LiveProgress {
     long offset;
     readonly byte[] buffer=new byte[65536];
     static readonly Regex Ansi=new Regex(@"\x1b\[[0-?]*[ -/]*[@-~]");
+    static readonly Regex ScanCount=new Regex(@"\bscanned=(\d{1,3})\s+total=256\s+entries=(\d{1,6})\b");
     static readonly Regex BlockCount=new Regex(@"\bshards=(\d+)\s+total=(\d+)(?:\s+mib=(\d+))?");
     static readonly Regex Queue=new Regex(@"in earlier runs are queued .*?\bqueued=(\d+)\s+quad_mask_variants=(\d+)");
     static readonly Regex Done=new Regex(@"\bmade=(\d+)");
@@ -65,6 +69,7 @@ internal sealed class LiveProgress {
                 offset=0; tail=""; Phase=Stage.Starting;
                 ClearMetrics(); DropTiming(); measured=0;
                 Blocks=-1;TotalBlocks=LocalMiB=0;
+                scanned=-1;sourceEntries=0;scanDone=false;
                 Remaining=Planned=Completed=-1; Generator=""; Calls=Fps=0; Paired=skipPair=false;
                 phasesBuilt=upscaled=false; candidate=0;
             }
@@ -97,6 +102,15 @@ internal sealed class LiveProgress {
         if(Phase==Stage.Stopping)return;
         int n,k;
         Match m;
+        if(line.Contains("Samogon: local PSO index ready"))scanDone=true;
+        if(!scanDone && line.Contains("Samogon: local PSO scan ")) {
+            m=ScanCount.Match(line);
+            if(m.Success && int.TryParse(m.Groups[1].Value,out n) && int.TryParse(m.Groups[2].Value,out k) &&
+                n>=scanned && n<=256 && k>=sourceEntries && k<=n*2048) {
+                scanned=n;sourceEntries=k;scanDone=n==256;
+            }
+            return;
+        }
         if(line.Contains("Samogon: local PSO copy ")) {
             m=BlockCount.Match(line);
             if(m.Success && int.TryParse(m.Groups[1].Value,out n) && int.TryParse(m.Groups[2].Value,out k) &&
@@ -115,6 +129,7 @@ internal sealed class LiveProgress {
         }else if(line.Contains("every queued one is made")) {
             m=Done.Match(line);
             Completed=m.Success && int.TryParse(m.Groups[1].Value,out n)?n:-1;
+            scanDone=true;
             Remaining=0; Phase=Stage.Menu; phasesBuilt=upscaled=false; candidate=0;
         }else if(line.Contains("render phases are built")||line.Contains("the world's load is over")) {
             Remaining=0; Phase=Stage.Scene; phasesBuilt=true; candidate=0;
@@ -195,6 +210,7 @@ internal sealed class LiveProgress {
     }
     internal bool IsLive(double now) {return Phase==Stage.Playing && now-measured<=15;}
     internal string Hint(double now) {
+        if(Scanning)return "Сверяем список эффектов с файлами пакета. На жёстком диске это может занять время.";
         switch(Phase) {
             case Stage.Warmup:
                 if(Remaining==0)return "Очередь пуста. Движок ещё не подтвердил завершение.";
@@ -214,6 +230,7 @@ internal sealed class LiveProgress {
     }
     internal string Title {
         get {
+            if(Scanning)return "Проверка кэша";
             switch(Phase) {
                 case Stage.Warmup:return "Подготовка шейдеров";
                 case Stage.Menu:return "Меню игры";
@@ -228,6 +245,7 @@ internal sealed class LiveProgress {
     }
     internal string Summary {
         get {
+            if(Scanning)return "Проверяем файлы эффектов для текущей видеокарты…";
             switch(Phase) {
                 case Stage.Warmup:return Remaining==0?"Проверяем готовность к запуску…":"Игра примет ввод после прогрева.";
                 case Stage.Menu:return "Прогрев завершён. Можно продолжить в окне игры.";
@@ -243,9 +261,10 @@ internal sealed class LiveProgress {
     // The initial queue may grow. Only the final made= field is exact.
     // The world has no known total, so it never gets a percentage.
     internal double Fraction {
-        get {return Blocks>=0?(double)Blocks/TotalBlocks:Phase==Stage.Warmup && Planned>0 && Remaining>0 && Remaining<=Planned?1.0-(double)Remaining/Planned:-1;}
+        get {return Scanning?(double)scanned/256:Blocks>=0?(double)Blocks/TotalBlocks:Phase==Stage.Warmup && Planned>0 && Remaining>0 && Remaining<=Planned?1.0-(double)Remaining/Planned:-1;}
     }
     internal string[] Stats(double now) {
+        if(Scanning)return new[]{"Проверено папок",Count(scanned),"Всего папок","256","Найдено файлов",Count(sourceEntries)};
         if(Blocks>=0)return new[]{"Обработано блоков",Count(Blocks),"Всего блоков",Count(TotalBlocks),"Объём, МиБ",Count(LocalMiB)};
         if(Phase==Stage.Playing || Phase==Stage.Idle) {
             bool fresh=IsLive(now);

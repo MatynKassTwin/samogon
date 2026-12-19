@@ -220,8 +220,27 @@ fn open(path: &Path) -> io::Result<File> {
 pub(super) struct Snapshot {
     dir: OnceLock<PathBuf>,
     shards: [OnceLock<Option<BTreeMap<Key, Stamp>>>; 256],
-    #[cfg(test)]
-    scans: AtomicU64,
+    progress: std::sync::Mutex<ScanProgress>,
+}
+
+struct ScanProgress {
+    last: Instant,
+    scans: usize,
+    entries: usize,
+    reported: bool,
+}
+
+impl ScanProgress {
+    fn record(&mut self, added: usize, now: Instant) -> bool {
+        self.scans += 1;
+        self.entries += added;
+        if now.duration_since(self.last) >= Duration::from_secs(2) || (self.reported && self.scans == 256) {
+            self.last = now;
+            self.reported = true;
+            return true;
+        }
+        false
+    }
 }
 
 impl Snapshot {
@@ -229,8 +248,12 @@ impl Snapshot {
         Self {
             dir: OnceLock::new(),
             shards: [const { OnceLock::new() }; 256],
-            #[cfg(test)]
-            scans: AtomicU64::new(0),
+            progress: std::sync::Mutex::new(ScanProgress {
+                last: Instant::now(),
+                scans: 0,
+                entries: 0,
+                reported: false,
+            }),
         }
     }
 
@@ -241,9 +264,16 @@ impl Snapshot {
         }
         self.shards[id as usize]
             .get_or_init(|| {
-                #[cfg(test)]
-                self.scans.fetch_add(1, Relaxed);
-                sources(dir, &format!("{id:02x}")).ok()
+                let found = sources(dir, &format!("{id:02x}")).ok();
+                // Only once per completed directory, outside filesystem I/O.
+                let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                if p.record(found.as_ref().map_or(0, BTreeMap::len), Instant::now()) {
+                    tracing::info!(
+                        scanned = p.scans, total = 256, entries = p.entries,
+                        "Samogon: local PSO scan"
+                    );
+                }
+                found
             })
             .as_ref()
     }
@@ -672,6 +702,24 @@ mod tests {
     }
 
     #[test]
+    fn scan_progress_is_bounded_and_quiet_on_a_hot_disk() {
+        let t = Instant::now();
+        let mut p = ScanProgress { last: t, scans: 0, entries: 0, reported: false };
+        for _ in 0..256 {
+            assert!(!p.record(2, t));
+        }
+        assert_eq!(p.entries, 512);
+        let mut p = ScanProgress { last: t, scans: 0, entries: 0, reported: false };
+        let end = t + Duration::from_secs(2);
+        assert!(p.record(11, end));
+        for _ in 1..255 {
+            assert!(!p.record(1, end));
+        }
+        assert!(p.record(0, end));
+        assert_eq!((p.scans, p.entries), (256, 265));
+    }
+
+    #[test]
     fn warmup_and_local_lookup_share_one_scan_per_source_directory() {
         let (s, dir, target) = sample();
         let data = super::super::WarmIndex::local(true);
@@ -685,13 +733,13 @@ mod tests {
                 });
             }
         });
-        assert_eq!(index.scans.load(Relaxed), 1);
+        assert_eq!(index.progress.lock().unwrap().scans, 1);
         assert!(!data.contains(&s.0.join("other-scope"), A));
         let p = Reader::from_snapshot(&dir, target.clone(), true, index).unwrap();
-        assert_eq!(index.scans.load(Relaxed), 2);
+        assert_eq!(index.progress.lock().unwrap().scans, 2);
         assert!(data.contains(&dir, OTHER));
         assert_eq!(p.read(key(A).unwrap()).unwrap().as_ref(), b"example a");
-        assert_eq!(index.scans.load(Relaxed), 2);
+        assert_eq!(index.progress.lock().unwrap().scans, 2);
         // Publishing reads fresh source data after warmup and a new
         // engine session takes a new snapshot, not a persistent one.
         super::super::write(&dir, A, b"later replacement", true);

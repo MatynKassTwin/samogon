@@ -489,6 +489,7 @@ internal sealed class App {
     }
     string WarmSummary(){
         if(warmCancel)return "Ожидаем остановки прогрева…";
+        if(live.Scanning)return live.Summary;
         if(live.Blocks>=0)return "Копируем эффекты на системный диск…";
         if(repairing)return "Повторно проверяем пропущенные эффекты…";
         return live.Phase==LiveProgress.Stage.Menu?"Записываем готовые данные в кэш…":"Движок закроется автоматически.";
@@ -510,6 +511,7 @@ internal sealed class App {
         var time=elapsed.Elapsed;
         string title=preloading?(warmCancel?"Завершение":live.Blocks>=0?"Копирование эффектов":live.Phase==LiveProgress.Stage.Menu?"Запись кэша":"Прогрев шейдеров"):live.Title;
         if(preloading&&repairing&&!warmCancel)title="Восстановление кэша";
+        if(preloading&&live.Scanning&&!warmCancel)title=live.Title;
         bool home=Find<StackPanel>("Home").Visibility==Visibility.Visible;
         T("State").Text=preloading?"Прогрев шейдеров":"Движок запущен";
         T("FooterTitle").Text=home&&!preloading?"Текущий сеанс":title;
@@ -528,7 +530,7 @@ internal sealed class App {
         T("MetricA").Text=values[0];T("ValueA").Text=values[1];
         T("MetricB").Text=values[2];T("ValueB").Text=values[3];
         T("MetricC").Text=values[4];T("ValueC").Text=values[5];
-        T("LiveHint").Text=!preloading?live.Hint(time.TotalSeconds):repairing?
+        T("LiveHint").Text=!preloading||live.Scanning?live.Hint(time.TotalSeconds):repairing?
             "Некоторые эффекты не прошли проверку. Движок один раз пересоберёт их и обновит копию.":
             "Идёт подготовка ранее встреченных эффектов. Игра использует отдельную папку данных.";
         bool show=!preloading && stop==null && live.HaveCounters(time.TotalSeconds);

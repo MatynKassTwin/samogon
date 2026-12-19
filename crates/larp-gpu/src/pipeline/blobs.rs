@@ -287,6 +287,23 @@ impl Store {
         std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
     }
 
+    fn prepare_play(&self) {
+        if let (Some(play), Some(dir)) = (&self.play, &self.entries) {
+            play.prepare(self, dir);
+        }
+    }
+
+    fn from_startup(&self, dir: &Path, name: &str, holding: impl Fn() -> bool) -> Option<Arc<[u8]>> {
+        let pack = self.startup.as_ref()?;
+        if !holding() && !pack.world() {
+            return None;
+        }
+        let blob = pack.find(dir, name)?;
+        // Opening the archive can take a while. Check HOLD again after
+        // reading, and preserve the explicit repair veto in has_file().
+        self.has_file(name, holding()).then_some(blob)
+    }
+
     fn discard_index(&self) {
         self.warm_index.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
@@ -295,6 +312,11 @@ impl Store {
 static STORE: OnceLock<Store> = OnceLock::new();
 
 pub(super) fn discard_warm_index(world: bool) -> bool {
+    // All early requests may have hit the pack. Finish the local index
+    // while the snapshot is still live, never on a gameplay frame.
+    if let Some(store) = STORE.get() {
+        store.prepare_play();
+    }
     larp_pipeline::Cache::end_shader_preload();
     if let Some(store) = STORE.get() {
         // Always release the file index. Later lookups check the real
@@ -702,17 +724,14 @@ fn read(store: &Store, name: &str) -> Found {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = &store.entries else { return Found::Absent };
-    if let Some(play) = &store.play
-        && super::make::holding_input()
-    {
-        play.prepare(store, dir);
-    }
-    if let Some(pack) = &store.startup
-        && (super::make::holding_input() || pack.world())
-        && let Some(blob) = pack.find(dir, name)
-        && store.has_file(name, super::make::holding_input())
-    {
+    // A verified startup hit only needs its own source shard. Let other
+    // workers scan their shards and issue driver work without all waiting
+    // for the first worker to reconcile every entry on a slow source disk.
+    if let Some(blob) = store.from_startup(dir, name, super::make::holding_input) {
         return Found::Blob(blob);
+    }
+    if store.play.is_some() && super::make::holding_input() {
+        store.prepare_play();
     }
     if let Some(play) = &store.play
         && let Some(blob) = play.read(name)
