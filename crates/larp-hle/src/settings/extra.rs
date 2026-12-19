@@ -566,6 +566,10 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 /// variables `larp run` set from the menu's file are left out, so the new
 /// run reads that file again. False if the new run could not be started.
 pub(super) fn restart() -> bool {
+    #[cfg(windows)]
+    if let Some(id) = std::env::var_os("SAMOGON_CLOSE_ID") {
+        return id.to_str().is_some_and(crate::modules::lifecycle::desktop_restart);
+    }
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));

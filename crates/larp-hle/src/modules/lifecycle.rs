@@ -319,6 +319,44 @@ fn launcher_events(id: &str) -> Option<[Vec<u16>; 3]> {
     Some(["Close", "Menu", "Bindings"].map(|action| format!("Local\\Samogon.{action}.{id}\0").encode_utf16().collect()))
 }
 
+// The desktop owns the next process and creates a new log, launch token
+// and close listener for it. Never inherit a detached copy of this session.
+#[cfg(windows)]
+fn restart_event(id: &str) -> Option<Vec<u16>> {
+    if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("Local\\Samogon.Restart.{id}\0").encode_utf16().collect())
+}
+
+#[cfg(windows)]
+fn restart_callback(id: &str) -> Option<Box<dyn FnOnce() -> u32 + Send>> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    let name = restart_event(id)?;
+    // SAFETY: NUL-terminated local event. Open only a listener that already
+    // exists. Without one leave the current game running.
+    let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: this is the only owner of the handle returned by OpenEventW.
+    let event = unsafe { OwnedHandle::from_raw_handle(handle) };
+    Some(Box::new(move || {
+        // The launcher needs both this signal and this exit code. Losing
+        // the close race or encountering a crash must not start a new game.
+        // SAFETY: the owned event is held through this call.
+        if unsafe { SetEvent(event.as_raw_handle()) } != 0 { 74 } else { 0 }
+    }))
+}
+
+#[cfg(windows)]
+pub(crate) fn desktop_restart(id: &str) -> bool {
+    let Some(then) = restart_callback(id) else { return false };
+    end_with_status("desktop restart request", then);
+    true
+}
+
 /// WM_CLOSE may never reach the main window while it is being recreated
 /// or blocked by shader work. Use the same one-shot suspend path. Only
 /// desktop launches request this waiter. It consumes no polling time.
@@ -462,6 +500,10 @@ extern "system" fn window_proc(
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
+    end_with_status(why, Box::new(move || { then(); 0 }));
+}
+
+fn end_with_status(why: &'static str, then: Box<dyn FnOnce() -> u32 + Send>) {
     static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
@@ -473,10 +515,8 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     let finish = move |how: &str| {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("title: ending ({how})");
-        if let Some(then) = then.take() {
-            then();
-        }
-        end();
+        let code = then.take().map_or(0, |notify| notify());
+        end(code);
     };
     let late = finish.clone();
     // Not on the calling thread: titles hand the suspend to their window
@@ -549,13 +589,13 @@ pub fn wait_for_previous() {
     }
 }
 
-fn end() {
+fn end(code: u32) {
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }
 
 pub(crate) fn module() -> HleModule {
@@ -596,6 +636,31 @@ mod wndproc_tests {
         for bad in ["", "hi", &token[1..], "Global\\C000000000000000000000000", "0000000000000000000000000000000\0"] {
             assert!(launcher_events(bad).is_none());
         }
+    }
+
+    #[test]
+    fn restart_requires_a_live_ticket_for_this_exact_launch() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        let id = format!("{:032x}", std::process::id());
+        let name = restart_event(&id).unwrap();
+        assert_eq!(String::from_utf16(&name).unwrap(), format!("Local\\Samogon.Restart.{id}\0"));
+        assert!(restart_event("short").is_none() && restart_event(&"Z".repeat(32)).is_none());
+        assert!(restart_callback(&id).is_none());
+        // SAFETY: valid local event name, default security, auto reset.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+        assert!(!handle.is_null());
+        let send = restart_callback(&id).unwrap();
+        assert!(restart_callback(&"a".repeat(32)).is_none());
+        // SAFETY: the test alone owns this listener.
+        unsafe {
+            assert_eq!(WaitForSingleObject(handle, 0), WAIT_TIMEOUT);
+            assert_eq!(send(), 74);
+            assert_eq!(WaitForSingleObject(handle, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(handle, 0), WAIT_TIMEOUT);
+            CloseHandle(handle);
+        }
+        assert!(restart_callback(&id).is_none());
     }
 
     #[test]

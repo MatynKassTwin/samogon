@@ -32,6 +32,7 @@ internal sealed partial class App {
     string closeId;
     int reportGeneration;
     Session.PendingStop stop;
+    Session.RestartTicket restartTicket;
     bool stopMissed;
     readonly DispatcherTimer timer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(1.5)};
     LiveProgress live;
@@ -158,7 +159,7 @@ internal sealed partial class App {
         w.Activated+=delegate{Motion();};w.Deactivated+=delegate{Motion();};
         w.StateChanged+=delegate{Motion();};
         w.SizeChanged+=delegate{Layout();};
-        w.Closed+=delegate{harbor.Dispose();};
+        w.Closed+=delegate{harbor.Dispose();if(restartTicket!=null)restartTicket.Dispose();};
         Find<ScrollViewer>("Scroll").ScrollChanged+=delegate{Motion();};
         Find<StackPanel>("Home").IsVisibleChanged+=delegate{Motion();};
         ActionFor("KeysHelp",()=>KeySheet(true));ActionFor("KeysClose",()=>KeySheet(false));
@@ -492,7 +493,10 @@ internal sealed partial class App {
         if(warm)Directory.CreateDirectory(s.WarmData);
         else s.Save();
         var plan=warm?s.PreloadPlan():s.Plan();
-        proc=s.Launch(plan,warm);
+        var ticket=warm?null:new Session.RestartTicket(plan.EnvironmentVariables[Session.CloseId]);
+        try{proc=s.Launch(plan,warm);}
+        catch{if(ticket!=null)ticket.Dispose();throw;}
+        restartTicket=ticket;
         if(!warm){reportGeneration++;NewLog();}
         preloading=warm;repairing=warm&&repair;warmCancel=false;stop=null;stopMissed=false;
         closeId=plan.EnvironmentVariables[Session.CloseId];
@@ -592,10 +596,24 @@ internal sealed partial class App {
         if(!running)return;
         if(proc.HasExited){
             bool blockRepair=repairing||stop!=null||stopMissed;
-            timer.Stop();int exit=proc.ExitCode;proc.Dispose();proc=null;closeId=null;stop=null;stopMissed=false;
+            timer.Stop();
+            int exit=proc.ExitCode;
+            bool restart=restartTicket!=null&&restartTicket.Take(closeId,exit,blockRepair||preloading);
+            restartTicket=null;
+            proc.Dispose();proc=null;closeId=null;stop=null;stopMissed=false;
             bool warm=preloading;
             if(!warm)KeepGraph();
             running=preloading=false;elapsed.Stop();live=null;Refresh(false);
+            if(restart){
+                // F10 already confirmed the restart. All settings from the previous
+                // launch are read afresh, with a new close token and a new log.
+                try {StartSession(false);}
+                catch{
+                    if(w.WindowState==WindowState.Minimized)w.WindowState=WindowState.Normal;
+                    throw;
+                }
+                return;
+            }
             if(w.WindowState==WindowState.Minimized)w.WindowState=WindowState.Normal;
             if(Find<StackPanel>("Statistics").Visibility==Visibility.Visible)OpenStatistics();
             if(warm){

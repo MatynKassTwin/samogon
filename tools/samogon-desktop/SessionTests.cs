@@ -11,6 +11,11 @@ internal static class SessionTests {
     static void Check(bool ok,string label) { checks++; if(!ok)throw new Exception(label); }
     static readonly string[] keys={"LARP_UPSCALER_SCALE","LARP_FRAME_GENERATOR","LARP_FRAME_GENERATION","LARP_DATA_DIR","LARP_CACHE_DIR","LARP_FRAME_RATE","LARP_GPU_PROFILE","LARP_TEXTURE_DETAIL"};
     static int Probe(string[] args) {
+        if(Environment.GetEnvironmentVariable("SAMOGON_TEST_RESTART")=="yes"){
+            string id=Environment.GetEnvironmentVariable(Session.CloseId);
+            using(var signal=System.Threading.EventWaitHandle.OpenExisting(Session.RestartTicket.Prefix+id))
+                return signal.Set()?Session.RestartTicket.ExitCode:1;
+        }
         string[] lines = new[]{"Тест запуска ОК", Directory.GetCurrentDirectory()}
             .Concat(args).Concat(keys.Select(k=>k+"="+Environment.GetEnvironmentVariable(k))).ToArray();
         var bytes = new UTF8Encoding(false).GetBytes(string.Join("\r\n",lines)+"\r\n");
@@ -32,6 +37,27 @@ internal static class SessionTests {
         string[] actual=File.ReadAllLines(s.Log,new UTF8Encoding(false,true));
         Check(expected.Length==actual.Length,"log length");
         for(int i=0;i<actual.Length;i++)Check(actual[i]==expected[i],"log line "+i);
+    }
+    static void Restart(Session s) {
+        string last=null;
+        foreach(var mode in new[]{"ok","wrong-token","stopping","failure","no-signal"}){
+            var plan=s.Plan();
+            string id=plan.EnvironmentVariables[Session.CloseId];
+            Check(id!=last,"new token");
+            using(var request=new Session.RestartTicket(id)){
+                if(mode!="no-signal"){
+                    plan.EnvironmentVariables["SAMOGON_TEST_RESTART"]="yes";
+                    using(var p=s.Launch(plan,false)){
+                        Check(p.WaitForExit(8000)&&p.ExitCode==74,"restart propagated by the shell");
+                    }
+                }
+                bool accept=request.Take(mode=="wrong-token"?last:id,mode=="failure"?0:74,mode=="stopping");
+                Check(accept==(mode=="ok"),"restart validation "+mode);
+                Check(!request.Take(id,74,false),"consumed exactly once");
+            }
+            last=id;
+        }
+        Console.WriteLine("PASS launch-scoped restart, cancellation and synthetic exit code through cmd");
     }
     static void PinnedSession(Session s,string script) {
         File.Copy(script,Path.Combine(s.Root,@"bin\samogon-metrics.ps1"));
@@ -592,6 +618,7 @@ internal static class SessionTests {
             Environment.SetEnvironmentVariable("LARP_UNEXPECTED_TEST_KEY","sample");
             Environment.SetEnvironmentVariable("SAMOGON_UNEXPECTED_TEST_KEY","sample");
             CheckOutput(s); Matrix(s); Preload(s); CardProfile(s); Files(s); TuningOptions(s); LiveChecks(); LiveProgressSceneTests.Run(); HistoryChecks(s);
+            Restart(s);
             if(args.Length>1)PinnedSession(s,args[1]);
             Console.WriteLine("PASS "+checks+" checks"); return 0;
         }catch(Exception ex){Console.Error.WriteLine(ex.GetType().Name+" "+ex.Message);return 1;}

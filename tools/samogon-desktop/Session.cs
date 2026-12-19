@@ -376,6 +376,29 @@ internal sealed class Session {
     // launcher window. A confirmed stop stays bound to its launch token.
     // Retry from the existing UI timer, even when minimized. Never create
     // the event here: that would look like success on older engines.
+    // A restart is a request from the current game. Neither an exit code
+    // alone nor an event from an earlier process can start a session.
+    internal sealed class RestartTicket : IDisposable {
+        internal const int ExitCode=74;
+        internal const string Prefix=@"Local\Samogon.Restart.";
+        readonly string token;
+        System.Threading.EventWaitHandle signal;
+        internal RestartTicket(string id) {
+            Guid guid;
+            if(!Guid.TryParseExact(id,"N",out guid))throw new ArgumentException("launch ID");
+            token=id;
+            bool made;
+            signal=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,Prefix+guid.ToString("N"),out made);
+            if(!made){Dispose();throw new IOException("Повторный идентификатор запуска.");}
+        }
+        internal bool Take(string id,int exit,bool blocked){
+            try{return !blocked&&id==token&&exit==ExitCode&&signal!=null&&signal.WaitOne(0);}
+            finally{Dispose();}
+        }
+        public void Dispose(){
+            if(signal!=null){signal.Dispose();signal=null;}
+        }
+    }
     internal sealed class PendingStop {
         readonly string token;
         readonly double since;
