@@ -35,5 +35,22 @@ float3 reduceStripes(float3 center, float3 l4, float3 l3, float3 l2, float3 l1,
     // A partially contaminated neighbour still retains useful intensity.
     float gray = dot(nearby, float3(0.26, 0.62, 0.12));
     float3 repaired = lerp(nearby, gray.xxx, smoothstep(0.02, 0.18, stripeChroma(nearby)));
-    return lerp(center, repaired, strength);
+    float3 simple = lerp(center, repaired, strength);
+
+    // In a wide, filtered band the valley between adjacent peaks may
+    // itself still contain magenta. A non-monotone excursion is required
+    // on a varying background to distinguish a comb from a coloured edge.
+    float4 lc = float4(stripeChroma(l4), stripeChroma(l3), stripeChroma(l2), stripeChroma(l1));
+    float4 rc = float4(stripeChroma(r4), stripeChroma(r3), stripeChroma(r2), stripeChroma(r1));
+    float4 stepL = abs(lc - float4(lc.yzw, chroma));
+    float4 stepR = abs(rc - float4(rc.yzw, chroma));
+    float travel = dot(stepL + stepR, float4(1, 1, 1, 1)) - abs(lc.x - rc.x);
+    float spanL = max(max(lc.x, lc.y), max(lc.z, lc.w)) - stripeChroma(l);
+    float spanR = max(max(rc.x, rc.y), max(rc.z, rc.w)) - stripeChroma(r);
+    float comb = smoothstep(0.075, 0.18, travel) * smoothstep(0.012, 0.060, min(spanL, spanR))
+               * smoothstep(0.055, 0.080, chroma);
+    float3 valley = lessMagenta(center, nearby);
+    float3 cleaned = lerp(valley, dot(valley, float3(0.26, 0.62, 0.12)).xxx,
+                          smoothstep(0.0, 0.06, stripeChroma(valley)));
+    return lerp(simple, cleaned, comb);
 }

@@ -40,6 +40,10 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 l4 = src.Load(int3(max(x - 4, 0), y, 0)).rgb;
     float3 r3 = src.Load(int3(min(x + 3, last), y, 0)).rgb;
     float3 r4 = src.Load(int3(min(x + 4, last), y, 0)).rgb;
+    if (stripeChroma(center.rgb) <= 0.055) {
+        dst[id.xy] = center;
+        return;
+    }
     dst[id.xy] = float4(reduceStripes(center.rgb, l4, l3, l2, l1, r1, r2, r3, r4), center.a);
 }
 """
@@ -98,6 +102,8 @@ def verify(shader, probe):
     clean["magenta edge"] = [controls["magenta" if x < W // 2 else "gray"] for x in range(W)]
     clean["alternating orange"] = [controls["orange" if x % 2 else "gray"] for x in range(W)]
     clean["border"] = [controls["purple" if x in (0, W-1) else "gray"] for x in range(W)]
+    clean["broad purple"] = [controls["purple" if 16 <= x < 42 else "gray"] for x in range(W)]
+    clean["gray to purple"] = [(180, 160 - 2*x, 180) for x in range(W)]
     stripes = {}
     for bg in ("gray", "orange", "blue"):
         for width in (1, 2):
@@ -105,7 +111,18 @@ def verify(shader, probe):
             reference = controls[bg]
             row = [(220, 15, 210) if active else reference for active in mask]
             stripes[f"{width}px on {bg}"] = row, mask, reference
-    rows = list(clean.values()) + [v[0] for v in stripes.values()]
+    # A bilinear stretch may turn narrow alternating stripes into rounded
+    # peaks and contaminate even the local minima. Test arbitrary phases.
+    bands = []
+    for period in (5, 6, 7):
+        for phase in (0.0, 0.21, 0.65):
+            colors = []
+            for x in range(W):
+                signal = math.sin(2 * math.pi * (x / period + phase))
+                delta = round(53 + 28 * signal)
+                colors.append((38 + delta, 38, 38 + delta))
+            bands.append(colors)
+    rows = list(clean.values()) + [v[0] for v in stripes.values()] + bands
     if probe:
         if not 5 <= len(probe) <= W:
             raise ValueError(f"--probe must contain 5..{W} colors")
@@ -134,6 +151,13 @@ def verify(shader, probe):
         print(f"{name}: damaged RGB MAE {before:.3f} -> {after:.3f}/255, "
               f"max clean-neighbor change={bleed:.6f}/255")
         assert after < 0.1 * before and bleed < .001, name
+    for y, row in enumerate(bands, start=len(clean) + len(stripes)):
+        after = outputs[y][4:-4]
+        before = mean(excess(px) for px in row[4:-4])
+        residual = mean(excess(px) for px in after)
+        assert residual < .2 * before, (y, before, residual)
+        assert all(35 <= px[1] < 68 for px in after), "avoid black replacement"
+    print(f"PASS {len(bands)} variable-width, tinted valleys")
     if probe:
         filtered = outputs[-1][:len(probe)]
         print(f"Probe n={len(probe)}, changed by >0.5/255: "
