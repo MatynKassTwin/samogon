@@ -15317,8 +15317,8 @@ impl Meter {
                 tracing::info!("Samogon dropped: frames={line_frames} no_pipeline={direct} indirect={indirect}");
                 crate::hostmem::profile();
                 crate::pipeline::profile();
-                crate::dlssfg::report_chance();
             }
+            crate::dlssfg::report_chance();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

@@ -380,11 +380,8 @@ internal sealed class App {
             if(running)B("Backup").IsEnabled=B("Preload").IsEnabled=false;
             else if(Find<StackPanel>("Data").Visibility==Visibility.Visible)FillData();
             string mode=match<0?"Свой профиль":Session.Names[match];
-            string up=s.Cubic?"Catmull–Rom":"ChanceScale";
-            string gen=s.Adaptive?"Авто до "+(s.Pick[1]+1)+"×":Session.Options[1][s.Pick[1]];
-            T("HeroMode").Text=mode.ToUpperInvariant();
-            T("HeroSize").Text=Session.Height[scale]+"p → 1080p";
-            T("HeroSub").Text=up+"  ·  "+gen+(s.LowPost?"  ·  Эффекты 720p":"");
+            string gen=GenerationLabel();
+            ProfileHero(mode,gen,false);
             T("ImageNote").Text=Session.Sizes[scale]+(s.LowPost?" → 1280 × 720":"")+" → 1920 × 1080. "+(s.Cubic?"Кубический фильтр Catmull–Rom. ":"Апскейлер ChanceScale FAST. ")+
                 (s.Adaptive?"ChanceFrame выбирает множитель по базовому FPS. Ориентир можно менять в «Параметрах» и по F10.":
                 s.Pick[1]==1||s.Pick[1]==2?"ChanceFrame экспериментальный. При шлейфах попробуйте MVFG.":"Генерация не повышает частоту расчёта игры.");
@@ -515,6 +512,26 @@ internal sealed class App {
         else if(scale.ScaleX!=fraction)scale.ScaleX=fraction;
         if(fill.Background!=tint)fill.Background=tint;
     }
+    string GenerationLabel(){return s.Adaptive?"Авто до "+(s.Pick[1]+1)+"×":Session.Options[1][s.Pick[1]];}
+    void ProfileHero(string mode,string gen,bool launch){
+        string up=s.Cubic?"Catmull–Rom":"ChanceScale";
+        T("HeroMode").Text=(launch?"ПРИ ЗАПУСКЕ   /   ":"")+mode.ToUpperInvariant();
+        T("HeroSize").Text=Session.Height[s.Pick[0]]+"p → 1080p";
+        T("HeroSub").Text=up+"  ·  "+gen+(s.LowPost?"  ·  Эффекты 720p":"");
+    }
+    void LiveHero(double now){
+        string size=live.InputSize(now);
+        if(size!="") {
+            T("HeroMode").Text="РЕНДЕР В ИГРЕ";
+            T("HeroSize").Text=size;
+            T("HeroSub").Text=live.Method(now);
+        }else{
+            int match=s.Matching;
+            ProfileHero(match<0?"Свой профиль":Session.Names[match],GenerationLabel(),!preloading);
+        }
+        string info=live.Detail(now);
+        T("ValueB").ToolTip=info==""?null:info;
+    }
     void ShowLive(){
         if(!running||w.WindowState==WindowState.Minimized)return;
         var time=elapsed.Elapsed;
@@ -536,6 +553,7 @@ internal sealed class App {
         if(!home)return;
         T("LiveTime").Text=time.ToString(time.TotalHours>=1?@"h\:mm\:ss":@"mm\:ss");
         T("LiveTitle").Text=title;
+        LiveHero(time.TotalSeconds);
         var values=live.Stats(time.TotalSeconds);
         T("MetricA").Text=values[0];T("ValueA").Text=values[1];
         T("MetricB").Text=values[2];T("ValueB").Text=values[3];
@@ -698,11 +716,14 @@ internal sealed class App {
             live.Feed("every queued one is made, the title gets its input made=12200\n"+
                 "host: 30.0 fps, 33.3 ms/frame (copies), 14 draws/frame (2500 being made)\n",0);
             ShowLive();Snapshot(dest,"World"+j);
-            live.Feed("render phases are built\nhost: times between presents over 102 frames: shortest 27.1 ms, longest 132.4; ge100ms=2 ge250ms=0 ge1000ms=0\n"+
+            live.Feed("render phases are built\nChanceScale: pass recorded for these sizes render=960x544 output=1280x720 stretch_only=false path=\"cubic (Catmull-Rom, no model)\"\nhost: times between presents over 102 frames: shortest 27.1 ms, longest 132.4; ge100ms=2 ge250ms=0 ge1000ms=0\n"+
                 "host: 20.0 fps, 50.0 ms/frame (copies), 3000 draws/frame (0 being made), the card about 99% busy\n"+
                 "host:   card memory, the system's count: the card's own in use 4620 MB of a budget of 5006 MB\n"+
-                "host: ChanceFrame: 40.0 Present calls/s, 20.0 title frames/s (all results)\n",0);
+                "host: ChanceFrame: 40.0 Present calls/s, 20.0 title frames/s (all results)\n"+
+                "Samogon ChanceFrame: selected multipliers on input frames single=2 double=95 triple=2 seeded=1 target=30\n",0);
             ShowLive();Snapshot(dest,"Game"+j);
+            if(T("HeroSize").Text!="960 × 544"||!T("HeroSub").Text.Contains("1280 × 720")||T("ValueB").Text!="1× / 2× / 3×"||T("ValueB").ToolTip==null)
+                throw new Exception("Live graphics status");
             if(!Find<FrameworkElement>("Gauges").IsVisible || T("GPULevel").Text!="99 %" || !T("LagLevel").Text.Contains("×2"))throw new Exception("Live counters");
             B("KeysHelp").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             if(!keys || !B("KeysOpen").IsVisible || !B("BindingsOpen").IsVisible || C("MenuEdit").IsVisible)throw new Exception("In-game command");

@@ -19,6 +19,42 @@ internal sealed class LiveProgress {
     bool scanDone;
     internal bool Scanning {get {return !scanDone && scanned>=0 && Blocks<0 && (Phase==Stage.Starting || Phase==Stage.Warmup);}}
     internal string Generator="";
+    string render="", method="", factors="", detail="";
+    // A selected multiplier belongs to one source-frame interval. Present
+    // calls alone cannot establish the choice (resets, drops and capture).
+    internal string InputSize(double now) {return IsLive(now)?render:"";}
+    internal string Method(double now) {return InputSize(now)==""?"":method;}
+    internal string Choice(double now) {return IsLive(now)&&Paired&&Generator=="ChanceFrame"?factors:"";}
+    internal string Detail(double now) {return Choice(now)==""?"":detail;}
+    static readonly Regex PassSize=new Regex(@"\brender=([1-9]\d{1,4})x([1-9]\d{1,4})\s+output=([1-9]\d{1,4})x([1-9]\d{1,4})\b");
+    static readonly Regex Chosen=new Regex(@"\bsingle=([0-9]{1,6}) double=([0-9]{1,6}) triple=([0-9]{1,6}) seeded=([0-9]{1,6}) target=(0|30|40|48|60)\b");
+    void ForgetPass(){upscaled=false;render=method="";}
+    void Pass(string line){
+        ForgetPass();
+        if(!phasesBuilt || !line.Contains("stretch_only=false"))return;
+        upscaled=true;
+        var m=PassSize.Match(line);
+        if(!m.Success)return;
+        for(int i=1;i<=4;i++) {
+            int side;
+            if(!int.TryParse(m.Groups[i].Value,out side)||side>16384||side<64)return;
+        }
+        render=m.Groups[1].Value+" × "+m.Groups[2].Value;
+        string up=line.Contains("path=\"cubic ")?"Catmull–Rom":
+            line.Contains("path=\"fast ")?"ChanceScale FAST":"ChanceScale";
+        method=up+"  ·  Эффекты "+m.Groups[3].Value+" × "+m.Groups[4].Value;
+    }
+    void Factors(string line,double now){
+        if(!Paired || Generator!="ChanceFrame" || !IsLive(now) || now-measured>3)return;
+        var m=Chosen.Match(line);
+        if(!m.Success)return;
+        int a=int.Parse(m.Groups[1].Value), b=int.Parse(m.Groups[2].Value), c=int.Parse(m.Groups[3].Value);
+        if(a+b+c==0)return;
+        factors=(a>0?"1×":"")+(b>0?(a>0?" / ":"")+"2×":"")+(c>0?(a+b>0?" / ":"")+"3×":"");
+        detail="Выбор ChanceFrame по исходным кадрам за интервал\n1× — "+Count(a)+"     2× — "+Count(b)+"     3× — "+Count(c)+
+            "\nОбновлений истории без генерации — "+m.Groups[4].Value+
+            (m.Groups[5].Value=="0"?"":"\nОриентир авто — "+m.Groups[5].Value+" FPS");
+    }
     internal double Fps, Calls;
     internal bool Paired;
     internal int Busy=-1, LocalUsed=-1, Budget=-1, Slow=-1;
@@ -28,7 +64,7 @@ internal sealed class LiveProgress {
     double measured;
     void ClearMetrics() {
         Busy=LocalUsed=Budget=Slow=-1;
-        Longest=-1;
+        Longest=-1; factors=detail="";
     }
     void DropTiming(){
         pendingSlow=-1;pendingLongest=-1;
@@ -76,7 +112,7 @@ internal sealed class LiveProgress {
                 writing=-1;writesTotal=writeErrors=0;
                 scanned=-1;sourceEntries=0;scanDone=false;
                 Remaining=Planned=Completed=-1; Generator=""; Calls=Fps=0; Paired=skipPair=false;
-                phasesBuilt=upscaled=false; candidate=0;
+                phasesBuilt=false; ForgetPass(); candidate=0;
             }
             f.Position=offset;
             // Bound work during a burst to 256 KiB per poll. Only ASCII
@@ -146,26 +182,31 @@ internal sealed class LiveProgress {
             m=Done.Match(line);
             Completed=m.Success && int.TryParse(m.Groups[1].Value,out n)?n:-1;
             scanDone=true;
-            Remaining=0; Phase=Stage.Menu; phasesBuilt=upscaled=false; candidate=0;
+            Remaining=0; Phase=Stage.Menu; phasesBuilt=false; ForgetPass(); candidate=0;
         }else if(line.Contains("render phases are built")||line.Contains("the world's load is over")) {
             Remaining=0; Phase=Stage.Scene; phasesBuilt=true; candidate=0;
         }else if(line.Contains("ChanceScale: pass recorded for these sizes")) {
-            upscaled=phasesBuilt && line.Contains("stretch_only=false");
+            Pass(line);
+        }else if(line.Contains("Samogon ChanceFrame: selected multipliers on input frames ")) {
+            Factors(line,now);
+        }else if(line.Contains("upscaler: the settings' choice taken") ||
+                 (line.Contains("upscaler: the title made its FidelityFX context") && !line.Contains("upscaler=\"ChanceScale\""))) {
+            ForgetPass();
         }else if(line.Contains("ChanceScale: input mode chosen by ")) {
             // Older runs print the pass record only once, while still stretching.
             // chancescale.rs calls input_mode() only on the full model path.
             upscaled=phasesBuilt;
         }else if(line.Contains("ChanceScale: given up") || line.Contains("ChanceScale cannot answer") ||
                  line.Contains("ChanceScale: a dispatch got a plain stretch")) {
-            upscaled=false;
+            ForgetPass();
         }else if(line.Contains("frame generation: on")) {
             m=Mode.Match(line);
             if(m.Success) {
-                skipPair=Generator!="";
+                factors=detail=""; skipPair=Generator!="";
                 Generator=m.Groups[1].Value; Paired=false;
             }
         }else if(line.Contains("frame generation: off")||line.Contains("no frame generation in this run")) {
-            Generator="Выкл."; Paired=false; candidate=0;
+            Generator="Выкл."; Paired=skipPair=false; factors=detail=""; candidate=0;
         }else if(line.Contains("host: times between presents over ")) {
             DropTiming();
             m=Timing.Match(line);
@@ -290,7 +331,9 @@ internal sealed class LiveProgress {
         if(Writing)return new[]{"В очереди записи",Count(writing),"В начале этапа",Count(writesTotal),"Ошибок записи",Count(writeErrors)};
         if(Phase==Stage.Playing || Phase==Stage.Idle) {
             bool fresh=IsLive(now);
-            return new[]{"Базовый FPS",fresh?RateText(Fps):"—","Генератор",Generator==""?"—":Generator,
+            string selected=Choice(now);
+            return new[]{"Базовый FPS",fresh?RateText(Fps):"—",selected==""?"Генератор":"ChanceFrame · выбор",
+                selected!=""?selected:Generator==""||!fresh?"—":Generator,
                 "Вызовов Present/с",fresh&&Paired?RateText(Calls):"—"};
         }
         bool approx=Fraction>=0;

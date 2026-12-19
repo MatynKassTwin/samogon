@@ -2626,12 +2626,16 @@ pub(crate) fn before_resize() {
 static FACTORS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn note_factor(index: usize) {
-    if crate::gpuprofile::enabled() {
+    // The launcher needs the actual choices even without GPU timestamps.
+    if samogon_chance() || crate::gpuprofile::enabled() {
         FACTORS[index].fetch_add(1, Relaxed);
     }
 }
 
 pub(crate) fn report_chance() {
+    if !samogon_chance() && !crate::gpuprofile::enabled() {
+        return;
+    }
     let [single, double, triple, seeded] = FACTORS.each_ref().map(|n| n.swap(0, Relaxed));
     if single | double | triple | seeded != 0 {
         tracing::info!(

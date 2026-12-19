@@ -43,6 +43,34 @@ internal static class LiveProgressSceneTests {
         s.Feed(Shot.Replace("1385","2000"),45);
         Check(s.IsLive(45),"heavy scene without upscaler");
         Console.WriteLine("PASS 14 live scene checks");
+        s=new LiveProgress();
+        const string factors="Samogon ChanceFrame: selected multipliers on input frames single=0 double=91 triple=7 seeded=1 target=30\n";
+        s.Feed(Ready+Scale+Shot+Present+factors.Substring(0,51),1);
+        Check(s.InputSize(1)=="1280 × 720" && s.Method(1).Contains("1920 × 1080") && s.Choice(1)=="","wait for complete factors");
+        s.Feed(factors.Substring(51),2);
+        Check(s.Choice(2)=="2× / 3×" && s.Detail(2).Contains("91") && s.Detail(2).Contains("30 FPS"),"both selected");
+        Check(s.InputSize(17)=="" && s.Choice(17)=="" && s.Detail(17)=="","stale factor and scale");
+        s.Feed(Shot+Present,20);
+        Check(s.Choice(20)=="","clear factors on new frame count");
+        s.Feed(factors,24);
+        Check(s.Choice(24)=="","late factor");
+        s.Feed(Shot+Present+factors.Replace("91","0").Replace("triple=7","triple=0"),26);
+        Check(s.Choice(26)=="","seed alone");
+        s.Feed(Shot+Present+factors.Replace("91","2000000"),30);
+        Check(s.Choice(30)=="","bad counts");
+        s.Feed(Shot+Present+factors.Replace("single=0","single=2"),31);
+        Check(s.Stats(31)[3]=="1× / 2× / 3×","all factors");
+        s.Feed("frame generation: off\n",32);
+        Check(s.Choice(32)=="" && s.Stats(32)[3]=="Выкл.","off");
+        s.Feed(Stretch+Shot+Present+factors,33);
+        Check(s.InputSize(33)=="" && s.Choice(33)=="2× / 3×","stretch only");
+        s.Feed(Scale.Replace("1280","99999")+Shot,34);
+        Check(s.InputSize(34)=="","unsupported sizes");
+        s.Feed(Scale+Shot+"upscaler: the settings' choice taken at the title's frame reset\n",35);
+        Check(s.InputSize(35)=="","upscaler change");
+        s.Feed(Scale+Shot+Present.Replace("ChanceFrame","MVFG")+factors,36);
+        Check(s.Generator=="MVFG" && s.Choice(36)=="","other generator");
+        Console.WriteLine("PASS 13 live render and multiplier checks");
     }
 }
 }
