@@ -3350,6 +3350,25 @@ fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f
     normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
 }
 
+/// In the pilot's seat, a flight binding wins over a puzzle drag on the same
+/// button. Check each alternative separately so the others remain usable.
+fn puzzle_drag_holds(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    flying: bool,
+    captured: bool,
+    map_open: bool,
+) -> (bool, bool) {
+    if !captured || map_open {
+        return (false, false);
+    }
+    let held = |vks: &[u8]| {
+        vks.iter().any(|&vk| bound_vk_held(keys, mb, vk) && !(flying && cfg.flight.claims(vk)))
+    };
+    (held(&cfg.left_drag_vks), held(&cfg.right_drag_vks))
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -3397,9 +3416,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && !key_held(keys, 0x09); // don't collide with Alt+Tab
     // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
     // mouse places that stick, and it stays where the mouse leaves it.
-    let drag_ok = captured && !map_open;
-    let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
-    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    let (left_drag_held, right_drag_held) = puzzle_drag_holds(&cfg, keys, mb, flying, captured, map_open);
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
@@ -4542,6 +4559,45 @@ mod tests {
         // Flying with a fire key: Space does not also jump, and Mouse4 is not LB.
         assert_eq!(fly(&b, &[ks(0x20)], 0).0, RIGHT_SHOULDER);
         assert_eq!(fly(&b, &[], MB_X1).0, RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn pilot_mouse_rebinds_keep_pitch_and_roll_out_of_puzzle_drag() {
+        let mut entries = preset_entries(Profile::Classic);
+        entries.insert("flight_pitch_up".into(), "Mouse4".into());
+        entries.insert("flight_roll_right".into(), "Mouse5".into());
+        let cfg = build_bindings(&entries);
+        let keys = [ks(b'W')];
+        for (mb, expected) in [(MB_X1, (0.0, -1.0)), (MB_X2, (1.0, 0.0)), (MB_X1 | MB_X2, (1.0, -1.0))] {
+            let (left, right) = puzzle_drag_holds(&cfg, &keys, mb, true, true, false);
+            let (buttons, lt, rt, lx, ly) = fly(&cfg, &keys, mb);
+            assert_eq!((buttons, lt, rt), (0, 0.0, 1.0));
+            // Entering the pilot seat releases even a previously displaced stick.
+            let mut slot = Some((-1.0, 0.0));
+            let drag = advance_drag(&mut slot, left, 0.0, 0.0, DEFAULT_DRAG_RANGE, false);
+            assert_eq!(drag.unwrap_or((lx, ly)), expected);
+            assert_eq!(slot, None);
+            assert!(!right, "Mouse5 must leave camera and flight mouse routing alone");
+        }
+    }
+
+    #[test]
+    fn pilot_drag_filter_preserves_free_keys_and_nonpilot_controls() {
+        let mut entries = preset_entries(Profile::Classic);
+        entries.insert("flight_gear".into(), "Mouse5".into());
+        let cfg = build_bindings(&entries);
+        let both = MB_X1 | MB_X2;
+        let r = [ks(b'R')];
+        assert_eq!(fly(&cfg, &[], MB_X2).0, LEFT_STICK);
+        assert_eq!(puzzle_drag_holds(&cfg, &[], both, true, true, false), (true, false));
+        // R remains a valid alternate even while Mouse5 operates the gear.
+        assert_eq!(puzzle_drag_holds(&cfg, &r, MB_X2, true, true, false), (false, true));
+        // Walking, driving and forced on-foot mode all have flying = false.
+        assert_eq!(puzzle_drag_holds(&cfg, &[], both, false, true, false), (true, true));
+        for flying in [false, true] {
+            assert_eq!(puzzle_drag_holds(&cfg, &r, both, flying, false, false), (false, false));
+            assert_eq!(puzzle_drag_holds(&cfg, &r, both, flying, true, true), (false, false));
+        }
     }
 
     #[test]
