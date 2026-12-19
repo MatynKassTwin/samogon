@@ -2205,7 +2205,23 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        // The first pass of the view heap can request thousands of small
+        // objects. Placing these in the existing append-only slabs avoids
+        // a kernel allocation per object. Never use a recycled UAV here:
+        // uploads do not write the alignment tail or always even succeed.
+        let mut slab = None;
+        let placed = if crate::heaps::compact() {
+            crate::ownedslab::place(size).and_then(|(heap, offset, piece)| {
+                let buffer = host.uav_buffer_from(&heap, offset, size)
+                    .filter(|b| crate::poolheap::hold(b, &heap))?;
+                slab = Some(piece);
+                Some(buffer)
+            })
+        } else {
+            None
+        };
+        let buffer = placed.or_else(|| host.uav_buffer(crate::hostmem::Pool::Copies, size))?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2213,6 +2229,14 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        if slab.is_some() {
+            static PLACED: AtomicU64 = AtomicU64::new(0);
+            let total = PLACED.fetch_add(1, Ordering::Relaxed) + 1;
+            if total == 1 || (total >= 1024 && total.is_power_of_two()) {
+                tracing::info!(total, "Samogon: uploaded objects in fresh slab ranges");
+            }
+        }
+        shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)

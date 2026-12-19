@@ -1,5 +1,7 @@
 //! Host copies of memory the GPU owns outside the title's alias pool
 //! (`crate::shadow`'s owned copies), placed in heaps shared by many.
+//! The compact desktop profile also places uploaded buffer objects here.
+//! Both count against the same slack limit, and use only fresh ranges.
 //!
 //! Each such copy was a committed buffer of its own. Making one is a call
 //! into the kernel, 1 to 3 ms on an RTX 5060, on the title's render thread
@@ -231,6 +233,25 @@ mod tests {
     fn the_largest_copy_fits_a_fresh_heap_many_times() {
         const { assert!(LARGEST <= HEAP / 16) };
         assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
+    }
+
+    #[test]
+    fn abandoning_a_placement_never_recycles_the_range_or_its_padding() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        assert!(slabs.place(0, || unreachable!()).is_none());
+        assert!(slabs.place(17, || None).is_none());
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+        let (heap, first, piece) = slabs.place(ALIGN + 1, || Some(7)).unwrap();
+        assert_eq!((heap, first), (7, 0));
+        // Failed placement or failure to retain the heap after allocation.
+        drop(piece);
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, HEAP));
+        let (heap, next, other) = slabs.place(ALIGN, || unreachable!()).unwrap();
+        assert_eq!((heap, next), (7, 2 * ALIGN));
+        assert_eq!(c.live.load(Relaxed), ALIGN);
+        drop((slabs, other));
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
     }
 
     #[test]

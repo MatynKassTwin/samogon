@@ -467,8 +467,12 @@ fn mirror_eligible(size: u64) -> bool {
 
 /// Only the desktop compact plan on native Windows selects these block
 /// sizes. Windows with the classic plan and Wine keep committed copies.
+pub(crate) fn compact() -> bool {
+    blocks() == sizes(true, Some("compact"))
+}
+
 pub(crate) fn mirror(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if blocks() != sizes(true, Some("compact")) || !mirror_eligible(size) {
+    if !compact() || !mirror_eligible(size) {
         return None;
     }
     let made = zeroed_mirror(device, size)?;
