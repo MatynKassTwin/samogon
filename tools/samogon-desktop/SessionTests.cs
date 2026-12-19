@@ -52,7 +52,17 @@ internal static class SessionTests {
         Check(a[Session.CloseId]!=b[Session.CloseId]&&a["SAMOGON_PLAYLOG"]==s.WarmLog&&
             b["SAMOGON_PLAYLOG"]==s.Log&&s.WarmLog!=s.Log,"preload log and cancel token");
         var old=File.ReadAllBytes(s.Log);
-        using(var p=Process.Start(plan))Check(p.WaitForExit(8000)&&p.ExitCode==0,"preload command");
+        File.WriteAllText(s.WarmLog,"older warmup");
+        var bad=s.Hidden(Path.Combine(s.Root,"missing-command.exe"),"");
+        try {s.Launch(bad,false);Check(false,"invalid command");}
+        catch(System.ComponentModel.Win32Exception){}
+        Check(File.ReadAllBytes(s.Log).SequenceEqual(old),"restore on launch failure");
+        using(var p=s.Launch(plan,true))Check(p.WaitForExit(8000)&&p.ExitCode==0,"preload command");
+        string archived=Path.Combine(s.Logs,"old");
+        Check(Directory.GetFiles(archived,"preload-before-*.log").Any(x=>File.ReadAllText(x)=="older warmup"),"separate warmup archive");
+        using(var p=s.Launch(s.Plan(),false))Check(p.WaitForExit(8000)&&p.ExitCode==0,"normal launch");
+        Check(Directory.GetFiles(archived,"play-before-*.log").Any(x=>File.ReadAllBytes(x).SequenceEqual(old)),"game log archived");
+        File.WriteAllBytes(s.Log,old);
         Check(File.ReadAllLines(s.WarmLog).Contains("LARP_DATA_DIR="+s.WarmData)&&
             File.ReadAllBytes(s.Log).SequenceEqual(old),"previous launch log untouched");
         Check(s.PreloadStatus(0,false).Contains("не подтверждено"),"ordinary exit is not success");
@@ -271,7 +281,7 @@ internal static class SessionTests {
             Check(e["LARP_FRAME_RATE"]==(s.Reserve?"30":new[]{"30","40","60"}[(b+c)%3]),"fps");
             Check(e["LARP_SDR_STRIPES"]==(s.Stripes?"1":null),"stripes");
             Check(e["SAMOGON_MENU"]=="1","menu");
-            Check(e["SAMOGON_SHADER_DIR"]==null,"no secondary shader files without opt-in");
+            Check(e["SAMOGON_SHADER_DIR"]==null && e["SAMOGON_PSO_STORE"]==null,"no secondary shader files without opt-in");
             Check(e["LARP_LOG"]=="info","launcher logs frame metrics independently of the parent");
             Check(e["LARP_KEPT_MIPS_MB"]==new[]{null,"128","64"}[b%3],"mips");
             Check(e["LARP_TEXTURE_DETAIL"]==(b%3).ToString(),"texture");

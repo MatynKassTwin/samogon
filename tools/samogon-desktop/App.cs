@@ -346,7 +346,7 @@ internal sealed partial class App {
         bool local=cache.SelectedIndex>0;
         bool full=cache.SelectedIndex==2;
         T("LocalSpace").Text=!local?"Все данные остаются рядом с движком.":
-            s.Plan().EnvironmentVariables["SAMOGON_SHADER_DIR"]==null?"Системный кэш недоступен. Проверьте, есть ли 8 ГиБ свободного места.":
+            s.Plan().EnvironmentVariables["SAMOGON_SHADER_DIR"]==null?"Быстрый кэш недоступен. Используется папка игры. Проверьте, есть ли 8 ГиБ на системном диске.":
             full?"Шейдеры до 2 ГиБ, эффекты до 3 ГиБ. Первое копирование с HDD может занять 15 минут и дольше. Если часть эффектов повреждена, движок откроется повторно.":
             "До 2 ГиБ на системном диске для быстрого чтения шейдеров.";
         B("Preload").IsEnabled=!running&&available&&problem==null;
@@ -476,21 +476,10 @@ internal sealed partial class App {
         string msg=s.Problem();if(msg!=null)throw new IOException(msg);
         if(warm&&!s.CanPreload)throw new IOException("Сначала запустите игру, чтобы собрать список эффектов.");
         if(s.Running())throw new IOException("Игра уже запущена из этого пакета.");
-        Directory.CreateDirectory(s.Logs);
-        if(warm){
-            Directory.CreateDirectory(s.WarmData);
-            if(File.Exists(s.WarmLog)){
-                Directory.CreateDirectory(Path.Combine(s.Logs,"old"));
-                File.Move(s.WarmLog,Path.Combine(s.Logs,"old","preload-before-"+DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+".log"));
-            }
-        }else if(File.Exists(s.Log)) {
-            Directory.CreateDirectory(Path.Combine(s.Logs,"old"));
-            string old=Path.Combine(s.Logs,"old","play-before-"+DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+".log");
-            File.Copy(s.Log,old);
-        }
-        if(!warm)s.Save();
+        if(warm)Directory.CreateDirectory(s.WarmData);
+        else s.Save();
         var plan=warm?s.PreloadPlan():s.Plan();
-        proc=Process.Start(plan);
+        proc=s.Launch(plan,warm);
         if(!warm)NewLog();
         preloading=warm;repairing=warm&&repair;warmCancel=false;stop=null;stopMissed=false;
         closeId=plan.EnvironmentVariables[Session.CloseId];

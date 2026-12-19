@@ -373,6 +373,21 @@ internal sealed class Session {
     internal static string ShaderFolder(string appData,string installation) {
         return Path.Combine(appData,"Samogon","Warm",PackageKey(installation),"shaders");
     }
+    // Never let the first poll of a new child consume the previous game's counters.
+    internal Process Launch(ProcessStartInfo plan,bool warm) {
+        Directory.CreateDirectory(Logs);
+        string log=warm?WarmLog:Log;
+        if(!File.Exists(log))return Process.Start(plan);
+        string dir=Directory.CreateDirectory(Path.Combine(Logs,"old")).FullName;
+        string stem=warm?"preload":"play";
+        string old=Path.Combine(dir,stem+"-before-"+DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+"-"+Guid.NewGuid().ToString("N").Substring(0,8)+".log");
+        File.Move(log,old);
+        try{return Process.Start(plan);}
+        catch{
+            if(!File.Exists(log))File.Move(old,log);
+            throw;
+        }
+    }
     internal ProcessStartInfo PreloadPlan() {
         var ps=Plan();
         var e=ps.EnvironmentVariables;
@@ -435,14 +450,15 @@ internal sealed class Session {
         Tune.Apply(e);
         if(LowPost && Pick[0]==1)e["SAMOGON_CUBIC"]="1";
         bool playCopy=e["SAMOGON_SHADER_CACHE"]=="full";
-        if(playCopy)e["SAMOGON_PSO_STORE"]="local";
         if(playCopy || e["SAMOGON_SHADER_CACHE"]=="local"){
             try {
                 string app=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 if(Path.IsPathRooted(app)) {
                     var drive=new DriveInfo(Path.GetPathRoot(app));
-                    if(drive.DriveType==DriveType.Fixed && drive.AvailableFreeSpace>=8L*1024*1024*1024)
-                        e["SAMOGON_SHADER_DIR"]=ShaderFolder(app, Root);
+                    if(drive.DriveType==DriveType.Fixed && drive.AvailableFreeSpace>=8L*1024*1024*1024) {
+                        e["SAMOGON_SHADER_DIR"]=ShaderFolder(app,Root);
+                        if(playCopy)e["SAMOGON_PSO_STORE"]="local";
+                    }
                 }
             } catch(IOException){} catch(UnauthorizedAccessException){} catch(ArgumentException){}
         }
