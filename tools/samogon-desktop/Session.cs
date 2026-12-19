@@ -198,9 +198,10 @@ internal sealed class Session {
                 stream.Position=Math.Max(0,stream.Length-65536);
                 using(var reader=new StreamReader(stream,Encoding.UTF8)){
                     var text=Regex.Replace(reader.ReadToEnd(),@"\x1b\[[0-?]*[ -/]*[@-~]","");
-                    var row=Regex.Match(text,@"pipelines: preload done, leaving\b[^\r\n]*\bmade=(\d+)\b[^\r\n]*\bblobs_not_written=(\d+)\b");
+                    var row=Regex.Match(text,@"pipelines: preload done, leaving\b[^\r\n]*\bmade=(\d+)\b[^\r\n]*\bblobs_not_written=(\d+)\b[^\r\n]*");
                     if(row.Success){
                         if(row.Groups[2].Value!="0")return "Часть кэша не успела записаться";
+                        if(row.Value.Contains("local_complete=false"))return "Копия на SSD неполная";
                         return row.Groups[1].Value=="0"?"Нет эффектов для прогрева":"Прогрев завершён";
                     }
                 }
@@ -291,7 +292,9 @@ internal sealed class Session {
             e["LARP_FRAME_THREAD_PRIORITY"]="1";e["LARP_WAIT_SPIN_US"]="50";
         }
         Tune.Apply(e);
-        if(e["SAMOGON_SHADER_CACHE"]=="local"){
+        bool playCopy=e["SAMOGON_SHADER_CACHE"]=="full";
+        if(playCopy)e["SAMOGON_PSO_STORE"]="local";
+        if(playCopy || e["SAMOGON_SHADER_CACHE"]=="local"){
             try {
                 string app=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 if(Path.IsPathRooted(app)) {

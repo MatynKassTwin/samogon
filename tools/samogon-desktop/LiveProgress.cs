@@ -11,6 +11,7 @@ internal sealed class LiveProgress {
     internal enum Stage { Starting, Warmup, Menu, World, Scene, Playing, Idle, Stopping }
     internal Stage Phase {get; private set;}
     internal int Remaining=-1, Planned=-1, Completed=-1;
+    internal int Blocks=-1, TotalBlocks, LocalMiB;
     internal string Generator="";
     internal double Fps, Calls;
     internal bool Paired;
@@ -21,6 +22,7 @@ internal sealed class LiveProgress {
     long offset;
     readonly byte[] buffer=new byte[65536];
     static readonly Regex Ansi=new Regex(@"\x1b\[[0-?]*[ -/]*[@-~]");
+    static readonly Regex BlockCount=new Regex(@"\bshards=(\d+)\s+total=(\d+)(?:\s+mib=(\d+))?");
     static readonly Regex Queue=new Regex(@"in earlier runs are queued .*?\bqueued=(\d+)\s+quad_mask_variants=(\d+)");
     static readonly Regex Done=new Regex(@"\bmade=(\d+)");
     static readonly Regex Rate=new Regex(@"host: ([0-9.]+) fps, [0-9.]+ ms/frame.*? (\d+) draws/frame");
@@ -38,6 +40,7 @@ internal sealed class LiveProgress {
             long end=f.Length;
             if(end<offset) {
                 offset=0; tail=""; Phase=Stage.Starting;
+                Blocks=-1;TotalBlocks=LocalMiB=0;
                 Remaining=Planned=Completed=-1; Generator=""; Calls=Fps=0; Paired=skipPair=false;
                 phasesBuilt=upscaled=false; candidate=0;
             }
@@ -70,6 +73,15 @@ internal sealed class LiveProgress {
         if(Phase==Stage.Stopping)return;
         int n,k;
         Match m;
+        if(line.Contains("Samogon: local PSO copy ")) {
+            m=BlockCount.Match(line);
+            if(m.Success && int.TryParse(m.Groups[1].Value,out n) && int.TryParse(m.Groups[2].Value,out k) &&
+                n<=k && k>0 && k<=65536) {
+                Blocks=n;TotalBlocks=k;int.TryParse(m.Groups[3].Value,out LocalMiB);
+            }
+            return;
+        }
+        if(Blocks>=0)return;
         if(line.Contains("in earlier runs are queued")) {
             m=Queue.Match(line);
             if(m.Success && int.TryParse(m.Groups[1].Value,out n) && int.TryParse(m.Groups[2].Value,out k) && n<=int.MaxValue-k) {
@@ -184,9 +196,10 @@ internal sealed class LiveProgress {
     // The initial queue may grow. Only the final made= field is exact.
     // The world has no known total, so it never gets a percentage.
     internal double Fraction {
-        get {return Phase==Stage.Warmup && Planned>0 && Remaining>0 && Remaining<=Planned?1.0-(double)Remaining/Planned:-1;}
+        get {return Blocks>=0?(double)Blocks/TotalBlocks:Phase==Stage.Warmup && Planned>0 && Remaining>0 && Remaining<=Planned?1.0-(double)Remaining/Planned:-1;}
     }
     internal string[] Stats(double now) {
+        if(Blocks>=0)return new[]{"Обработано блоков",Count(Blocks),"Всего блоков",Count(TotalBlocks),"Объём, МиБ",Count(LocalMiB)};
         if(Phase==Stage.Playing || Phase==Stage.Idle) {
             bool fresh=IsLive(now);
             return new[]{"Базовый FPS",fresh?RateText(Fps):"—","Генератор",Generator==""?"—":Generator,

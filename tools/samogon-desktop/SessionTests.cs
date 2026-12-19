@@ -61,6 +61,17 @@ internal static class SessionTests {
         File.WriteAllText(s.WarmLog,new string('X',128000)+end+"0\r\n");
         Check(s.PreloadStatus(0,false)=="Прогрев завершён","checked tail");
         Check(s.PreloadStatus(2,false).Contains("код 2"),"preload failure");
+        File.WriteAllText(s.WarmLog,end+"0 local_complete=false\r\n");
+        Check(s.PreloadStatus(0,false).Contains("неполная"),"partial local copy");
+        var live=new LiveProgress();
+        live.Feed("Samogon: local PSO copy shards=0 total=256\n",0);
+        Check(live.Fraction==0,"starting copy");
+        live.Feed("Samogon: local PSO copy shards=64 total=256 mib=544 entries=14015\n",0);
+        Check(live.Fraction==0.25 && live.Stats(0)[5]=="544","copy size");
+        live.Feed("Samogon: local PSO copy shards=76 total=0 mib=1\n",0);
+        Check(live.Blocks==64 && live.TotalBlocks==256 && live.LocalMiB==544,"reject bad progress");
+        live.Feed("Samogon: local PSO copy shards=256 total=256 mib=2231 entries=76275\n",0);
+        Check(live.Fraction==1,"done copy");
         File.WriteAllText(s.WarmLog,end+"12");
         Check(s.PreloadStatus(0,false).Contains("не успела"),"incomplete writer");
         File.WriteAllText(s.WarmLog,end.Replace("222","0")+"0");

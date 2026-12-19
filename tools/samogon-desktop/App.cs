@@ -78,6 +78,7 @@ internal sealed class App {
     }
     Harbor harbor;
     bool keys;
+    static readonly int CacheIndex=Array.FindIndex(Tuning.All,d=>d.Key=="SAMOGON_SHADER_CACHE");
     static readonly int MenuIndex=Array.FindIndex(Tuning.All,d=>d.Key=="SAMOGON_MENU");
     void Motion(){
         if(harbor==null)return;
@@ -240,6 +241,13 @@ internal sealed class App {
         }
         ActionFor("Edit",()=>Show(1)); ActionFor("Reset",()=>Choose(0));
         ActionFor("Pick",PickGame);ActionFor("Run",Run);
+        var cacheMode=Find<ComboBox>("CacheMode");
+        cacheMode.ItemsSource=Tuning.All[CacheIndex].Items;
+        cacheMode.SelectionChanged+=delegate{
+            if(updating||running||cacheMode.SelectedIndex<0||s.Tune.Pick[CacheIndex]==cacheMode.SelectedIndex)return;
+            s.Tune.Pick[CacheIndex]=cacheMode.SelectedIndex;
+            ShowGroup(category);Refresh(true);
+        };
         ActionFor("Preload",delegate{if(!running&&!preview)StartSession(true);});
         ActionFor("BrowseSaves",()=>Browse(Path.Combine(s.Data,"saves")));
         ActionFor("BrowseCopies",()=>Browse(s.Copies));ActionFor("BrowseLogs",()=>Browse(s.Logs));
@@ -313,6 +321,15 @@ internal sealed class App {
         T("CacheInfo").Text=s.CacheCount();
         bool available=s.CanPreload;
         var problem=s.Problem();
+        var cache=Find<ComboBox>("CacheMode");
+        cache.IsEnabled=!running;
+        cache.SelectedIndex=s.Tune.Pick[CacheIndex];
+        bool local=cache.SelectedIndex>0;
+        bool full=cache.SelectedIndex==2;
+        T("LocalSpace").Text=!local?"Все данные остаются рядом с движком.":
+            s.Plan().EnvironmentVariables["SAMOGON_SHADER_DIR"]==null?"Системный кэш недоступен. Проверьте, есть ли 8 ГиБ свободного места.":
+            full?"Шейдеры до 2 ГиБ, эффекты до 3 ГиБ. Первое копирование с HDD может занять несколько минут.":
+            "До 2 ГиБ на системном диске для быстрого чтения шейдеров.";
         B("Preload").IsEnabled=!running&&available&&problem==null;
         T("WarmNote").Text=running?(preloading?"Ход прогрева виден в разделе «Запуск».":"Сначала закройте игру."):
             problem??(!available?"После первой игры здесь можно будет заранее подготовить встреченные эффекты.":
@@ -441,12 +458,13 @@ internal sealed class App {
     }
     string WarmSummary(){
         if(warmCancel)return "Ожидаем остановки прогрева…";
+        if(live.Blocks>=0)return "Копируем эффекты на системный диск…";
         return live.Phase==LiveProgress.Stage.Menu?"Записываем готовые данные в кэш…":"Движок закроется автоматически.";
     }
     void ShowLive(){
         if(!running||w.WindowState==WindowState.Minimized)return;
         var time=elapsed.Elapsed;
-        string title=preloading?(warmCancel?"Завершение":live.Phase==LiveProgress.Stage.Menu?"Запись кэша":"Прогрев шейдеров"):live.Title;
+        string title=preloading?(warmCancel?"Завершение":live.Blocks>=0?"Копирование эффектов":live.Phase==LiveProgress.Stage.Menu?"Запись кэша":"Прогрев шейдеров"):live.Title;
         bool home=Find<StackPanel>("Home").Visibility==Visibility.Visible;
         T("State").Text=preloading?"Прогрев шейдеров":"Движок запущен";
         T("FooterTitle").Text=home&&!preloading?"Текущий сеанс":title;
@@ -526,6 +544,14 @@ internal sealed class App {
                 if(i==2||i>=pages.Length)ShowGroup(i==2?0:i-pages.Length+1);
                 string page=i<pages.Length?pages[i]:(i==pages.Length?"Memory":"Input");
                 Snapshot(dest,page+j);
+                if(i==3){
+                    var cache=Find<ComboBox>("CacheMode");
+                    int saved=cache.SelectedIndex;
+                    cache.SelectedIndex=2;
+                    if(s.Plan().EnvironmentVariables["SAMOGON_PSO_STORE"]!="local")throw new Exception("Archive option");
+                    Snapshot(dest,"Cache"+j);
+                    cache.SelectedIndex=saved;
+                }
                 if(i==0){
                     harbor.Paint(14.1);Snapshot(dest,"Lights"+j);
                     B("KeysHelp").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -550,6 +576,9 @@ internal sealed class App {
             if(B("Preload").IsEnabled || !B("Run").IsEnabled || T("PlayLabel").Text!="Остановить" || T("LiveTitle").Text!="Прогрев шейдеров")
                 throw new Exception("Preload controls");
             Snapshot(dest,"Preload"+j);
+            var prior=live;live=new LiveProgress();
+            live.Feed("Samogon: local PSO copy shards=128 total=256 mib=1221 entries=42000\n",0);
+            ShowLive();Snapshot(dest,"LocalCopy"+j);live=prior;
             KeySheet(true);
             if(B("KeysOpen").IsVisible)throw new Exception("No menu during preload");
             KeySheet(false);preloading=false;Refresh(false);ShowLive();
