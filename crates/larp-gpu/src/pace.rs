@@ -21,7 +21,7 @@
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Sleep up to this long before a slot, then spin.
@@ -34,15 +34,83 @@ const FAST_US: u64 = 33_334;
 const SLOW_US: u64 = 100_000;
 static DESKTOP_US: AtomicU64 = AtomicU64::new(FAST_US);
 
-fn desktop() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let enabled = std::env::var("LARP_PACE_FPS").is_ok_and(|s| s.trim().eq_ignore_ascii_case("desktop"));
-        if enabled {
-            tracing::info!("frame pacing: desktop, 10 to 30 base fps, aiming at 82% queue occupancy");
+// No environment writes from the in-game menu. Keep the CLI's decimal
+// frame rates, including nonstandard ones, until a manual choice is made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cap {
+    Off,
+    Fixed(Duration),
+    Desktop,
+}
+
+const SELECTABLE: [&str; 7] = ["off", "15", "18", "20", "24", "25", "desktop"];
+static MANUAL: AtomicU8 = AtomicU8::new(u8::MAX);
+
+fn parse_cap(value: &str) -> Cap {
+    if value.trim().eq_ignore_ascii_case("desktop") {
+        return Cap::Desktop;
+    }
+    match value.trim().parse::<f64>() {
+        Ok(fps) if (5.0..=120.0).contains(&fps) => Cap::Fixed(Duration::from_secs_f64(1.0 / fps)),
+        _ => Cap::Off,
+    }
+}
+
+fn slots() -> &'static [Cap; SELECTABLE.len()] {
+    static SLOTS: OnceLock<[Cap; SELECTABLE.len()]> = OnceLock::new();
+    SLOTS.get_or_init(|| SELECTABLE.map(parse_cap))
+}
+
+fn mode() -> Cap {
+    let choice = MANUAL.load(Ordering::Acquire);
+    if choice != u8::MAX {
+        return slots()[choice as usize];
+    }
+    static INITIAL: OnceLock<Cap> = OnceLock::new();
+    *INITIAL.get_or_init(|| {
+        let value = std::env::var("LARP_PACE_FPS").unwrap_or_default();
+        let initial = parse_cap(&value);
+        match initial {
+            Cap::Desktop => tracing::info!("frame pacing: desktop, 10 to 30 base fps, aiming at 82% queue occupancy"),
+            Cap::Fixed(d) => {
+                let fps = 1.0 / d.as_secs_f64();
+                tracing::info!(fps, "frame pacing: the title's presents leave on an even grid (LARP_PACE_FPS)");
+            }
+            Cap::Off if value.trim().parse::<f64>().is_ok() => tracing::warn!("LARP_PACE_FPS: out of 5 to 120; off"),
+            _ => {}
         }
-        enabled
+        initial
     })
+}
+
+pub fn pace_mode() -> &'static str {
+    let current = mode();
+    slots().iter().position(|&s| s == current).map_or("custom", |i| SELECTABLE[i])
+}
+
+pub fn set_pace_mode(value: &str) {
+    if cfg!(windows) && std::env::var("SAMOGON_MENU").as_deref() == Ok("1") && !crate::host::on_wine()
+        && let Some(i) = SELECTABLE.iter().position(|&s| s == value)
+    {
+        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        *next = None;
+        DESKTOP_US.store(FAST_US, Ordering::Relaxed);
+        MANUAL.store(i as u8, Ordering::Release);
+    }
+}
+
+#[test]
+fn desktop_choices_keep_cli_rates_and_reset_cleanly() {
+    assert_eq!(parse_cap(" DESKTOP "), Cap::Desktop);
+    for value in ["off", "", "-18", "NaN", "inf", "4", "121"] {
+        assert_eq!(parse_cap(value), Cap::Off);
+    }
+    for fps in [5.0, 15.0, 18.0, 19.5, 20.0, 24.0, 25.0, 120.0] {
+        assert_eq!(parse_cap(&fps.to_string()), Cap::Fixed(Duration::from_secs_f64(1.0 / fps)));
+    }
+    assert_eq!(slots()[0], Cap::Off);
+    assert_eq!(slots()[4], Cap::Fixed(Duration::from_nanos(41_666_667)));
+    assert_eq!(slots()[6], Cap::Desktop);
 }
 
 fn next_us(current: u64, busy: Option<f64>, fps: f64) -> u64 {
@@ -61,7 +129,7 @@ fn next_us(current: u64, busy: Option<f64>, fps: f64) -> u64 {
 }
 
 pub(crate) fn sample(busy: Option<f64>, fps: f64) {
-    if desktop() {
+    if mode() == Cap::Desktop {
         let current = DESKTOP_US.load(Ordering::Relaxed);
         DESKTOP_US.store(next_us(current, busy, fps), Ordering::Relaxed);
     }
@@ -70,7 +138,7 @@ pub(crate) fn sample(busy: Option<f64>, fps: f64) {
 // Called once per title frame, before the generator can take over. Its
 // own presents must remain free to land between two title frames.
 pub(crate) fn before_generation() {
-    if desktop() {
+    if mode() == Cap::Desktop {
         wait_for_slot(Duration::from_micros(DESKTOP_US.load(Ordering::Relaxed)), Duration::ZERO);
     } else if let Some(duration) = fixed_slot(true) {
         // A sleeping wait avoids occupying a logical CPU for the last
@@ -110,18 +178,11 @@ fn a_fixed_launcher_limit_waits_once_even_when_the_generator_owns_present() {
     }
 }
 
-/// The interval asked for (`LARP_PACE_FPS`, 5 to 120; anything else: off).
 fn interval() -> Option<Duration> {
-    static INTERVAL: OnceLock<Option<Duration>> = OnceLock::new();
-    *INTERVAL.get_or_init(|| {
-        let fps: f64 = std::env::var("LARP_PACE_FPS").ok()?.trim().parse().ok()?;
-        if !(5.0..=120.0).contains(&fps) {
-            tracing::warn!(fps, "LARP_PACE_FPS: out of 5 to 120; off");
-            return None;
-        }
-        tracing::info!(fps, "frame pacing: the title's presents leave on an even grid (LARP_PACE_FPS)");
-        Some(Duration::from_secs_f64(1.0 / fps))
-    })
+    match mode() {
+        Cap::Fixed(d) => Some(d),
+        _ => None,
+    }
 }
 
 /// The next slot on the grid, once the first present set it.

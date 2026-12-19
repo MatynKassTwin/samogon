@@ -135,6 +135,15 @@ pub(super) const STARTS: &[Start] = &[
         first: None,
     },
     Start {
+        key: "samogon_pacing",
+        store: Store::Menu,
+        values: &[
+            ("off", "menu.choice.off"), ("15", "15 FPS"), ("18", "18 FPS"), ("20", "20 FPS"),
+            ("24", "24 FPS"), ("25", "25 FPS"), ("desktop", "look.samogon.reserve"),
+        ],
+        first: None,
+    },
+    Start {
         key: "samogon_vrs",
         store: Store::Menu,
         values: &[("off", "menu.choice.off"), ("2x1", "2×1"), ("2x2", "2×2"), ("wide", "look.samogon.wide")],
@@ -210,11 +219,14 @@ pub(super) const STARTS: &[Start] = &[
 /// Session effects use launcher defaults at every boot. Keep them out
 /// of CLI profiles, exports and locked desktop menus.
 pub(super) fn live_effect(key: &str) -> bool {
-    matches!(key, "samogon_vrs" | "samogon_stability")
+    matches!(key, "samogon_vrs" | "samogon_stability" | "samogon_pacing")
 }
 
 pub(super) fn visible_start(key: &str) -> Option<usize> {
     if live_effect(key) && (!cfg!(windows) || std::env::var("SAMOGON_MENU").as_deref() != Ok("1")) {
+        return None;
+    }
+    if key == "samogon_pacing" && larp_gpu::pace_mode() == "custom" {
         return None;
     }
     start(key)
@@ -312,6 +324,10 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         return usize::from(performance_backup_available(s));
     }
     let o = &STARTS[i];
+    if o.key == "samogon_pacing" {
+        let pace = larp_gpu::pace_mode();
+        return o.values.iter().position(|v| v.0 == pace).unwrap_or(0);
+    }
     if o.key == "samogon_stability" {
         return larp_gpu::stability_mode();
     }
@@ -360,10 +376,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
     if live_effect(o.key) {
-        if o.key == "samogon_vrs" {
-            larp_gpu::set_surface_mode(to);
-        } else {
-            larp_gpu::set_stability_mode(to);
+        match o.key {
+            "samogon_vrs" => larp_gpu::set_surface_mode(to),
+            "samogon_pacing" => larp_gpu::set_pace_mode(value),
+            "samogon_stability" => larp_gpu::set_stability_mode(to),
+            _ => unreachable!(),
         }
         println!("settings       menu: {} -> {value}", o.key);
         return;

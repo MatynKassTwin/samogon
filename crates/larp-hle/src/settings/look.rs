@@ -77,7 +77,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "+samogon_pacing", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
@@ -152,7 +152,7 @@ fn untested_tab(key: &str) -> usize {
 /// shared makes live changes, locks and the reset dialog work identically.
 const QUICK: &[(&str, &[&str])] = &[
     ("look.section.upscaler", &["upscaler_mode", "upscaler", "upscaler_sharpening"]),
-    ("look.section.generation", &["frame_generation", "frame_generator", "frame_rate"]),
+    ("look.section.generation", &["frame_generation", "frame_generator", "frame_rate", "+samogon_pacing"]),
     ("look.section.detail", &["motion_blur", "texture_detail", "+sdr_stripes", "+panel_shown", "+samogon_stability", "+samogon_vrs"]),
 ];
 
@@ -1891,6 +1891,21 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("frame_generator = mvfg"));
         for _ in 0..3 { press(RIGHT); }
         assert!(std::fs::read_to_string(&path).unwrap().contains("frame_generator = chanceframe"));
+        let before = std::fs::read_to_string(&path).unwrap();
+        // The frame generator page also contains backend and compatibility
+        // controls. Pacing is on the launcher tab, just after the game cap.
+        for _ in 0..6 { press(PREV_PAGE); }
+        for _ in 0..6 { press(DOWN); }
+        press(RESET);
+        assert_eq!(larp_gpu::pace_mode(), "off");
+        for cap in ["15", "18", "20", "24", "25", "desktop", "off"] {
+            press(RIGHT);
+            assert_eq!(larp_gpu::pace_mode(), cap);
+            if cap == "24" {
+                screenshot("pace.ppm");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         press(TOGGLE);
         assert!(!crate::settings::is_open());
 

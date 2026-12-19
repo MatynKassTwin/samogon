@@ -23,6 +23,7 @@ mod allocators;
 mod ambient_rdna1;
 mod xefg;
 mod pace;
+pub use pace::{pace_mode, set_pace_mode};
 mod askwhy;
 mod texheap;
 mod barriers;
