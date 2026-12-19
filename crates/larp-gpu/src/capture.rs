@@ -236,6 +236,17 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// Only explicitly selected Samogon diagnostic frames may include the
+/// launcher panels. Automatic samples keep the game-only output.
+pub(crate) fn with_panel(n: u64) -> bool {
+    static PANEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PANEL.get_or_init(|| {
+        cfg!(windows)
+            && std::env::var("SAMOGON_MENU").as_deref() == Ok("1")
+            && larp_core::switch::on("SAMOGON_CAPTURE_PANEL")
+    }) && listed(n)
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too

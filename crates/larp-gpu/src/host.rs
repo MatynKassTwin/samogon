@@ -16036,10 +16036,12 @@ mod meter_tests {
 /// `overlay::record`: `(to_overlay, to_present)`, where `to_overlay` moves
 /// `back` into `COPY_DEST` only when `overlay_shown` is true, and
 /// `to_present` returns `back` to `PRESENT` from `COPY_DEST` (when the
-/// overlay ran) or directly from `state` (otherwise).
+/// overlay ran), from COPY_SOURCE after a panel readback, or directly
+/// from the incoming state otherwise.
 fn present_back_end_transitions(
     state: D3D12_RESOURCE_STATES,
     overlay_shown: bool,
+    capture_panel: bool,
 ) -> (
     Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
     Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
@@ -16048,7 +16050,8 @@ fn present_back_end_transitions(
         let to_overlay =
             (state != D3D12_RESOURCE_STATE_COPY_DEST).then_some((state, D3D12_RESOURCE_STATE_COPY_DEST));
         // `overlay::record` expects `back` in `COPY_DEST` and leaves it there.
-        let to_present = Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT));
+        let last = if capture_panel { D3D12_RESOURCE_STATE_COPY_SOURCE } else { D3D12_RESOURCE_STATE_COPY_DEST };
+        let to_present = Some((last, D3D12_RESOURCE_STATE_PRESENT));
         (to_overlay, to_present)
     } else {
         let to_present =
@@ -16082,7 +16085,7 @@ mod present_back_transitions_tests {
                 for capture in [false, true] {
                     let state = post_frame_back_state(whole, drawn, capture);
 
-                    let hidden = present_back_end_transitions(state, false);
+                    let hidden = present_back_end_transitions(state, false, false);
                     assert_eq!(hidden.0, None, "whole={whole} drawn={drawn} capture={capture}");
                     match (whole, drawn, capture) {
                         (_, true, true) => {
@@ -16099,7 +16102,11 @@ mod present_back_transitions_tests {
                         }
                     }
 
-                    let shown = present_back_end_transitions(state, true);
+                    let shown = present_back_end_transitions(state, true, false);
+                    let panel = present_back_end_transitions(state, true, true);
+                    assert_eq!(panel.0, shown.0);
+                    assert_eq!(panel.1, Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)));
+                    assert_eq!(present_back_end_transitions(state, false, true), hidden);
                     match (whole, drawn, capture) {
                         (true, false, _) => assert_eq!(shown.0, None),
                         _ => assert_eq!(shown.0, Some((state, D3D12_RESOURCE_STATE_COPY_DEST))),
@@ -17500,7 +17507,10 @@ impl Host {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            let wanted = crate::capture::wanted(frame);
+            let overlay_shown = crate::overlay::shown();
+            let capture_panel = wanted && overlay_shown && crate::capture::with_panel(frame);
+            let mut capture = (wanted && !capture_panel)
                 .then(|| {
                     if drawn {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -17510,8 +17520,7 @@ impl Host {
                     }
                 })
                 .flatten();
-            let overlay_shown = crate::overlay::shown();
-            let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
+            let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown, capture_panel);
             if let Some((before, after)) = to_overlay {
                 debug_assert_eq!(before, state);
                 list.ResourceBarrier(&[transition(&back, before, after)]);
@@ -17519,6 +17528,11 @@ impl Host {
             // The layer's panel over the frame, if one shows.
             let overlay =
                 if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            if capture_panel {
+                debug_assert!(slot.is_none());
+                list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                capture = crate::capture::read_back(&self.device, list, &back);
+            }
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
