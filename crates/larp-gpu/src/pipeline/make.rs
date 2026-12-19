@@ -1476,6 +1476,13 @@ fn world_load_admits(p: &Pending) -> bool {
     if p.world.load(Ordering::Relaxed) {
         return true;
     }
+    // A listed pipeline can already be resident. Its OnceLock cannot be
+    // cleared, so this creation will never queue work for it. Keep the
+    // compact plan's limited slots for actual work. A disk-only warmup
+    // leaves made empty and still needs a slot and a live pipeline.
+    if !world_load_needs_slot(crate::heaps::compact(), p.made.get().is_some()) {
+        return false;
+    }
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
     if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
         refresh_drawn_commit_guard();
@@ -1484,6 +1491,20 @@ fn world_load_admits(p: &Pending) -> bool {
         return false;
     }
     WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+}
+
+fn world_load_needs_slot(compact: bool, already_finished: bool) -> bool {
+    !compact || !already_finished
+}
+
+#[test]
+fn desktop_resident_pipelines_leave_slots_for_disk_only_warmups() {
+    assert!(!world_load_needs_slot(true, true));
+    assert!(world_load_needs_slot(true, false));
+    assert!(world_load_needs_slot(false, true));
+    assert!(world_load_needs_slot(false, false));
+    assert!(!world_load_may_mark(0, true));
+    assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
 }
 
 /// [`world_load_admits`] for `marked` creations so far and the commit guard.

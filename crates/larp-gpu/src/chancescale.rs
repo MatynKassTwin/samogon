@@ -792,6 +792,31 @@ pub(crate) fn ready() -> bool {
     MODEL.get().is_some_and(Result::is_ok) && GIVEN_UP.get().is_none()
 }
 
+/// Label the selected implementation in the desktop overlay. The settings
+/// path only observes an already prepared filter, never opening a model file.
+pub(crate) fn desktop_filter() -> Option<&'static str> {
+    if !desktop_fast() || given_up().is_some() {
+        return None;
+    }
+    let (loaded, _) = MODEL.get()?.as_ref().ok()?;
+    Some(match loaded {
+        Loaded::Cubic => "Catmull–Rom",
+        Loaded::Fast(_) => "FAST",
+        Loaded::High(_) => "HIGH",
+    })
+}
+
+#[test]
+#[ignore = "isolated process with desktop cubic selected before model initialization"]
+fn desktop_cubic_status_follows_model_preparation() {
+    assert!(desktop_cubic());
+    assert!(MODEL.get().is_none());
+    assert_eq!(desktop_filter(), None);
+    assert!(MODEL.get().is_none());
+    assert!(prepare().unwrap().contains("Catmull-Rom"));
+    assert_eq!(desktop_filter(), Some("Catmull–Rom"));
+}
+
 /// Reads the model (the line to print: what and where) or says why there is none.
 pub fn prepare() -> Result<String, String> {
     let (m, path) = MODEL.get_or_init(read_model).as_ref().map_err(Clone::clone)?;

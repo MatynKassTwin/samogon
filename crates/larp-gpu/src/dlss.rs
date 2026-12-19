@@ -296,7 +296,13 @@ pub fn status() -> String {
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
             DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
-            CHANCE => said.push(larp_core::i18n::text("status.chancescale_answers").to_owned()),
+            CHANCE => {
+                let active = larp_core::i18n::text("status.chancescale_answers");
+                said.push(match crate::chancescale::desktop_filter() {
+                    Some(filter) => format!("{active} {filter}"),
+                    None => active.to_owned(),
+                });
+            }
             DITTO => said.push(match crate::fsr::version(crate::ffx::Library::Ditto) {
                 Some(v) => larp_core::i18n::format("status.ditto_version_answers", &[&v]),
                 None => larp_core::i18n::text("status.ditto_answers").to_owned(),
