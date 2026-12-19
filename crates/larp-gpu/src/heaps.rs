@@ -19,10 +19,10 @@
 //! buffers whose taker writes every byte it reads later are cut here: upload
 //! memory the CPU fills, read-back buffers a copy fills, ray tracing's
 //! structures, scratch, decoded inputs, instance arrays and compacted sizes
-//! (zeroed by their maker), and a list's indirect arguments. Host copies of
-//! title memory, which are read where nothing was written, stay committed
-//! (the fed graphics heap's is placed over a heap of its own, new and
-//! zeroed: `Host::uav_buffer_in_heap`).
+//! (zeroed by their maker), and a list's indirect arguments. Host copies
+//! can read padding and uninitialized bytes. Small desktop mirrors use
+//! separate CPU heaps and explicitly zero the entire placed buffer before
+//! publication. Other mirrored copies stay committed.
 //!
 //! A piece may also be taken with no buffer in it ([`Tiles`]): the memory
 //! that tiles of a reserved buffer are mapped to, ray tracing's structure
@@ -59,6 +59,8 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
+const MIRROR_HEAP: u64 = 16 << 20;
+const MIRROR_MAX: u64 = 1 << 20;
 const MOST: u64 = 32 << 20;
 
 /// One choice for the lifetime of the pools. The desktop can reduce how
@@ -86,7 +88,11 @@ pub(crate) fn texture_block() -> u64 {
 }
 
 fn capacity(kind: Kind, card: u64) -> u64 {
-    if kind == Kind::Card { card } else { HEAP }
+    match kind {
+        Kind::Card => card,
+        Kind::Mirror => MIRROR_HEAP,
+        _ => HEAP,
+    }
 }
 
 #[test]
@@ -122,6 +128,9 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// CPU-visible title copies live longer than scratch. Keep their
+    /// free space separate and return empty heaps in smaller increments.
+    Mirror = 4,
 }
 
 impl Kind {
@@ -156,7 +165,8 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
+static POOLS: Mutex<[Pool; 5]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
@@ -167,7 +177,7 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -186,6 +196,9 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    if kind == Kind::Mirror && !mirror_eligible(len) {
+        return None;
+    }
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -221,7 +234,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-            Kind::Shared => D3D12_HEAP_PROPERTIES {
+            Kind::Shared | Kind::Mirror => D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_CUSTOM,
                 CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
                 MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
@@ -446,6 +459,94 @@ pub(crate) fn buffer(
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
     Some(buffer)
+}
+
+fn mirror_eligible(size: u64) -> bool {
+    size != 0 && size <= MIRROR_MAX && size.is_multiple_of(STEP)
+}
+
+/// Only the desktop compact plan on native Windows selects these block
+/// sizes. Windows with the classic plan and Wine keep committed copies.
+pub(crate) fn mirror(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if blocks() != sizes(true, Some("compact")) || !mirror_eligible(size) {
+        return None;
+    }
+    let made = zeroed_mirror(device, size)?;
+    static CREATED: AtomicU64 = AtomicU64::new(0);
+    let total = CREATED.fetch_add(1, Ordering::Relaxed) + 1;
+    if total == 1 || (total >= 1024 && total.is_power_of_two()) {
+        tracing::info!(total, "Samogon: small CPU mirrors in reusable heaps");
+    }
+    Some(made)
+}
+
+fn zeroed_mirror(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !mirror_eligible(size) {
+        return None;
+    }
+    let buffer = buffer(
+        device,
+        Kind::Mirror,
+        crate::hostmem::Pool::Copies,
+        size,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )?;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: this resource exclusively holds the entire placed range
+    // until the host releases its last reference (Piece). It is mapped
+    // write-back system RAM. Clear padding too, before any reader can
+    // observe the buffer, including after reuse of another copy's range.
+    unsafe {
+        buffer.Map(0, None, Some(&mut data)).ok()?;
+        let p = std::ptr::NonNull::new(data.cast::<u8>())?;
+        p.as_ptr().write_bytes(0, size as usize);
+        Some((buffer, p.as_ptr()))
+    }
+}
+
+#[test]
+fn mirrored_small_buffers_have_a_bounded_aligned_pool() {
+    assert!(!mirror_eligible(0));
+    assert!(!mirror_eligible(STEP - 1));
+    assert!(mirror_eligible(STEP));
+    assert!(mirror_eligible(MIRROR_MAX));
+    assert!(!mirror_eligible(MIRROR_MAX + STEP));
+    assert!(capacity(Kind::Mirror, HEAP) >= MIRROR_MAX);
+    assert_eq!(capacity(Kind::Shared, MOST), HEAP);
+    assert_ne!(sizes(false, Some("compact")), sizes(true, Some("compact")));
+}
+
+#[test]
+#[ignore = "requires a native Windows D3D12 device and isolated heap state"]
+fn recycled_mirror_is_zero_without_touching_a_live_neighbour() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    assert!(!crate::host::on_wine());
+    // SAFETY: this test runs alone. All mapped resources remain live
+    // throughout the reads, and no command lists use these buffers.
+    unsafe {
+        let mut dev: Option<ID3D12Device> = None;
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).unwrap();
+        let dev = dev.unwrap();
+        let (first, p) = zeroed_mirror(&dev, STEP).unwrap();
+        let va = first.GetGPUVirtualAddress();
+        assert_eq!(first.GetDesc().Width, STEP);
+        assert!(first.GetDesc().Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        p.write_bytes(0xa7, STEP as usize);
+        let held = first.clone();
+        drop(first);
+        let (next, q) = zeroed_mirror(&dev, STEP).unwrap();
+        assert_ne!(next.GetGPUVirtualAddress(), va);
+        q.write_bytes(0x5c, STEP as usize);
+        assert!(std::slice::from_raw_parts(p, STEP as usize).iter().all(|&b| b == 0xa7));
+        drop(held);
+        let (reused, r) = zeroed_mirror(&dev, STEP).unwrap();
+        assert_eq!(reused.GetGPUVirtualAddress(), va);
+        assert!(std::slice::from_raw_parts(r, STEP as usize).iter().all(|&b| b == 0));
+        assert!(std::slice::from_raw_parts(q, STEP as usize).iter().all(|&b| b == 0x5c));
+        drop((next, reused));
+        assert!(zeroed_mirror(&dev, MIRROR_MAX + STEP).is_none());
+    }
 }
 
 /// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved
