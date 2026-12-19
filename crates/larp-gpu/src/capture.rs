@@ -258,30 +258,21 @@ pub(crate) fn wanted(n: u64) -> bool {
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+    // A decimated frame can hide a one-pixel comb or alias the edges of
+    // motion vectors. Preserve only explicitly selected frames at up to
+    // desktop size. Automatic captures and render targets stay small.
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let full = *FULL.get_or_init(|| larp_core::switch::on("SAMOGON_CAPTURE_FULL")) && listed(n);
+    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows, full);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, normally at half size. The rows
 /// are taken here; the picture is compressed and written by a thread of
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], full: bool) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
-    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
-    for y in 0..h as usize {
-        raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
-        for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
-            if bgra {
-                raw.extend([p[2], p[1], p[0]]);
-            } else {
-                raw.extend_from_slice(p);
-            }
-        }
-    }
+    let (w, h, raw) = rgb_rows(width, height, pitch, bgra, rows, full);
     let path = folder.join(format!("{name}.png"));
     let write = move || {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -303,6 +294,50 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
     }
+}
+
+fn rgb_rows(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bgra: bool,
+    rows: &[u8],
+    full: bool,
+) -> (u32, u32, Vec<u8>) {
+    let step = if full && width <= 1920 && height <= 1080 { 1 } else { 2 };
+    let (w, h) = ((width / step).max(1), (height / step).max(1));
+    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0); // PNG row filter
+        let start = step as usize * y * pitch;
+        let row = &rows[start..start + width as usize * 4];
+        for p in row.chunks_exact(4).step_by(step as usize).take(w as usize) {
+            if bgra {
+                raw.extend([p[2], p[1], p[0]]);
+            } else {
+                raw.extend_from_slice(&p[..3]);
+            }
+        }
+    }
+    (w, h, raw)
+}
+
+#[test]
+fn explicit_frame_preserves_samples_and_skips_padding() {
+    // Three RGB pixels plus padding. The second row changes the
+    // magenta/green phase, invisible after normal 2x decimation.
+    let m = [255, 0, 127, 255];
+    let g = [0, 255, 1, 255];
+    let rows = [m, g, m, [99; 4], g, m, g, [88; 4]].concat();
+    let (w, h, all) = rgb_rows(3, 2, 16, false, &rows, true);
+    assert_eq!((w, h), (3, 2));
+    assert_eq!(all, [0, 255, 0, 127, 0, 255, 1, 255, 0, 127, 0, 0, 255, 1, 255, 0, 127, 0, 255, 1]);
+    assert_eq!(rgb_rows(3, 2, 16, true, &rows, false), (1, 1, vec![0, 127, 0, 255]));
+    assert_eq!(rgb_rows(1, 1, 4, true, &m, true), (1, 1, vec![0, 127, 0, 255]));
+    assert_eq!(rgb_rows(1, 1, 4, false, &m, false), (1, 1, vec![0, 255, 0, 127]));
+    let wide = [g; 1922].concat();
+    let (w, h, _) = rgb_rows(1922, 1, 1922 * 4, false, &wide, true);
+    assert_eq!((w, h), (961, 1));
 }
 
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -1201,7 +1236,7 @@ fn dump_one(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
             );
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba, false);
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
         }
