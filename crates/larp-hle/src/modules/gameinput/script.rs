@@ -10,6 +10,7 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!         r<seconds>s after the first upscaler dispatch (requires upscaling)
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -52,6 +53,7 @@ const PRESS: Duration = Duration::from_millis(150);
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum When {
     Seconds(Duration),
+    Render(Duration),
     Frame(u64),
 }
 
@@ -98,15 +100,16 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Frame)
             .map_err(|_| format!("bad frame `{word}`"))
     } else if let Some(seconds) = word.strip_suffix('s') {
-        seconds
+        let render = seconds.strip_prefix('r');
+        render.unwrap_or(seconds)
             .parse::<f64>()
             .ok()
             .filter(|s| *s >= 0.0)
             .and_then(|s| Duration::try_from_secs_f64(s).ok())
-            .map(When::Seconds)
+            .map(|t| if render.is_some() { When::Render(t) } else { When::Seconds(t) })
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!("`{word}` is no time (render-relative r1s, `<seconds>s` or `f<frame>`)"))
     }
 }
 
@@ -191,6 +194,7 @@ mod parse_tests {
 struct Scripted {
     host: Box<dyn Source>,
     started: Instant,
+    first_render: Option<Instant>,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
     buttons: u32,
@@ -204,7 +208,11 @@ impl Scripted {
     /// Brings the script up to now: releases first, so a press made in this
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
-        let now = Instant::now();
+        let rendering = self.first_render.is_none() && !self.pending.is_empty() && larp_gpu::dlss::rendering_started();
+        self.advance_at(Instant::now(), larp_gpu::frame::current(), rendering)
+    }
+
+    fn advance_at(&mut self, now: Instant, frame: u64, rendering: bool) {
         let buttons = &mut self.buttons;
         self.releases.retain(|&(at, bit)| {
             let due = at <= now;
@@ -217,11 +225,21 @@ impl Scripted {
             return;
         }
         let elapsed = now.saturating_duration_since(self.started);
-        let frame = larp_gpu::frame::current();
+        if rendering && self.first_render.is_none() {
+            self.first_render = Some(now);
+            tracing::debug!(frame, "input script: render-relative clock started");
+        }
+        let rendered = self.first_render.map(|t| now.saturating_duration_since(t));
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
+            When::Render(at) => rendered.is_some_and(|delta| delta >= at),
             When::Frame(at) => frame >= at,
         };
+        // Most controller polls fire no steps, especially across a long
+        // shader warm-up. Leave the schedule in place in this common case.
+        if !self.pending.iter().any(due) {
+            return;
+        }
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
         self.pending = left;
@@ -355,6 +373,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             Box::new(Scripted {
                 host,
                 started,
+                first_render: None,
                 pending: steps,
                 buttons: 0,
                 releases: Vec::new(),
@@ -391,11 +410,32 @@ mod tests {
         Scripted {
             host: Box::new(NoPad),
             started: Instant::now(),
+            first_render: None,
             pending: parse(text).unwrap(),
             buttons: 0,
             releases: Vec::new(),
             sticks: [None; 2],
             triggers: [None; 2],
+        }
+    }
+
+    #[test]
+    fn render_relative_steps_ignore_time_spent_warming_and_only_start_once() {
+        let mut s = scripted("r2s trigger r 1\n30s press A 50\nf500 down B\nr2.25s trigger r 0\n");
+        let start = s.started;
+        s.advance_at(start + Duration::from_secs(31), 10, false);
+        assert_eq!(s.buttons, A);
+        let first = start + Duration::from_secs(1000);
+        s.advance_at(first, 505, true);
+        assert_eq!(s.buttons, B);
+        assert_eq!(s.triggers, [None, None]);
+        s.advance_at(first + Duration::from_secs(2), 506, true);
+        assert_eq!(s.triggers, [None, Some(1.0)]);
+        s.advance_at(first + Duration::from_millis(2250), 507, false);
+        assert_eq!(s.triggers, [None, None]);
+        assert!(s.pending.is_empty());
+        for typo in ["r-1s", "rNaNs", "r", "rs", "rf5"] {
+            assert!(when(typo).is_err());
         }
     }
 

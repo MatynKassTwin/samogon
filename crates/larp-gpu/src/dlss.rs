@@ -1246,6 +1246,11 @@ static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 pub(crate) fn last_render_extent() -> [u32; 2] {
     [SIZES[0].load(Relaxed), SIZES[1].load(Relaxed)]
 }
+/// Test route clock origin. This is the first non-empty upscaler
+/// dispatch, not evidence that loading has finished or control is enabled.
+pub fn rendering_started() -> bool {
+    !last_render_extent().contains(&0)
+}
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
