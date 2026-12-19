@@ -2207,12 +2207,12 @@ impl Shadow {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         // The first pass of the view heap can request thousands of small
-        // objects. Placing these in the existing append-only slabs avoids
+        // objects. Placing these in small append-only slabs avoids
         // a kernel allocation per object. Never use a recycled UAV here:
         // uploads do not write the alignment tail or always even succeed.
         let mut slab = None;
         let placed = if crate::heaps::compact() {
-            crate::ownedslab::place(size).and_then(|(heap, offset, piece)| {
+            crate::ownedslab::place_upload(size).and_then(|(heap, offset, piece)| {
                 let buffer = host.uav_buffer_from(&heap, offset, size)
                     .filter(|b| crate::poolheap::hold(b, &heap))?;
                 slab = Some(piece);

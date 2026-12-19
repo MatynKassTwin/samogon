@@ -1,7 +1,9 @@
 //! Host copies of memory the GPU owns outside the title's alias pool
 //! (`crate::shadow`'s owned copies), placed in heaps shared by many.
-//! The compact desktop profile also places uploaded buffer objects here.
-//! Both count against the same slack limit, and use only fresh ranges.
+//! The compact desktop profile uses a separate pool of smaller heaps for
+//! small uploaded buffer objects. Mixing long-lived objects with transient
+//! copies strands empty space in the larger heaps. Both pools place each
+//! range just once, including aligned padding.
 //!
 //! Each such copy was a committed buffer of its own. Making one is a call
 //! into the kernel, 1 to 3 ms on an RTX 5060, on the title's render thread
@@ -26,7 +28,9 @@
 //! within twice the copies alive and [`SLACK`] ([`may_grow`]). Past that a
 //! copy is committed on its own until copies are let go. So the heaps
 //! kept never pass twice the most bytes of copies alive at once, the slack
-//! and the heap being filled; a committed buffer each kept the bytes alive.
+//! and the heap being filled. The desktop upload pool instead limits growth
+//! to 8 MiB beyond the copies alive at allocation time, and 192 MiB total.
+//! A later drop can temporarily leave larger gaps in pinned heaps.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -38,6 +42,10 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// The bytes of a heap.
 const HEAP: u64 = 16 << 20;
+const UPLOAD_HEAP: u64 = 1 << 20;
+const UPLOAD_MAX: u64 = 128 << 10;
+const UPLOAD_SLACK: u64 = 8 << 20;
+const UPLOAD_LIMIT: u64 = 192 << 20;
 /// The largest copy placed: one heap holds 16 of them at least.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
@@ -62,11 +70,12 @@ static COUNTS: Counts = Counts {
 /// and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    capacity: u64,
 }
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(self.capacity, Relaxed);
     }
 }
 
@@ -111,23 +120,35 @@ struct Now<H> {
 
 /// The heaps copies are placed in, of `H` (a host heap; a stand-in in the
 /// tests).
-struct Slabs<H> {
+struct Slabs<H, const UPLOADED: bool = false> {
     counts: &'static Counts,
     now: Option<Now<H>>,
 }
 
-impl<H: Clone> Slabs<H> {
+impl<H: Clone, const UPLOADED: bool> Slabs<H, UPLOADED> {
+    const CAPACITY: u64 = if UPLOADED { UPLOAD_HEAP } else { HEAP };
+    const MAXIMUM: u64 = if UPLOADED { UPLOAD_MAX } else { LARGEST };
+
+    fn grow(live: u64, kept: u64, bytes: u64) -> bool {
+        if !UPLOADED {
+            return may_grow(live, kept, bytes);
+        }
+        let next = kept.saturating_add(Self::CAPACITY);
+        next <= UPLOAD_LIMIT && next <= live.saturating_add(bytes).saturating_add(UPLOAD_SLACK)
+    }
+
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        if size == 0 || size > LARGEST {
+        if size == 0 || size > Self::MAXIMUM {
             return None;
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
             && let Some((at, end)) = fit(n.next, bytes)
+            && end <= Self::CAPACITY
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -139,12 +160,12 @@ impl<H: Clone> Slabs<H> {
         }
         // The last heap is let go here: the copies in it hold it.
         self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !Self::grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
             return None;
         }
         let heap = make()?;
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
+        counts.kept.fetch_add(Self::CAPACITY, Relaxed);
+        let book = Arc::new(Book { counts, capacity: Self::CAPACITY });
         let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
@@ -172,13 +193,33 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place(size, || make(HEAP, &COUNTS))
 }
 
-fn make() -> Option<ID3D12Heap> {
+/// Uploaded copies use the same zero-on-first-allocation guarantee but a
+/// shorter lifetime group and a separate fragmentation and memory budget.
+pub(crate) fn place_upload(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    static UPLOADS: Counts = Counts {
+        live: AtomicU64::new(0),
+        kept: AtomicU64::new(0),
+    };
+    static SMALL: Mutex<Slabs<ID3D12Heap, true>> = Mutex::new(Slabs {
+        counts: &UPLOADS,
+        now: None,
+    });
+    if size == 0 || size > UPLOAD_MAX {
+        return None;
+    }
+    SMALL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place(size, || make(UPLOAD_HEAP, &UPLOADS))
+}
+
+fn make(capacity: u64, counts: &'static Counts) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: capacity,
         Properties: D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -197,10 +238,14 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    if capacity == UPLOAD_HEAP {
+        // Match the dedicated buffers used when the small pool is full.
+        crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
+    }
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
-        live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
+        live_mb = counts.live.load(Relaxed) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + capacity) >> 20,
         "host copies: a heap made for copies of memory the GPU owns"
     );
     Some(heap)
@@ -252,6 +297,62 @@ mod tests {
         assert_eq!(c.live.load(Relaxed), ALIGN);
         drop((slabs, other));
         assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+    }
+
+    #[test]
+    fn uploaded_objects_have_a_separate_budget_and_keep_only_their_own_heaps() {
+        const { assert!(UPLOAD_MAX <= UPLOAD_HEAP && UPLOAD_HEAP < HEAP) };
+        let c = counts();
+        let other = counts();
+        let mut uploads = Slabs::<u32, true> { counts: c, now: None };
+        let mut regular = Slabs::<u32> { counts: other, now: None };
+        let regular_piece = regular.place(ALIGN, || Some(0)).unwrap();
+        assert!(uploads.place(UPLOAD_MAX + 1, || unreachable!()).is_none());
+        let mut held = Vec::new();
+        for n in 0..=UPLOAD_HEAP / ALIGN {
+            let (h, offset, p) = uploads.place(17, || Some(n as u32)).unwrap();
+            assert_eq!(offset, n * ALIGN % UPLOAD_HEAP);
+            assert!(offset + ALIGN <= UPLOAD_HEAP);
+            if n * ALIGN == UPLOAD_HEAP {
+                assert_ne!(h, 0);
+                assert_eq!(c.kept.load(Relaxed), 2 * UPLOAD_HEAP);
+                held.clear();
+                assert_eq!(c.kept.load(Relaxed), UPLOAD_HEAP);
+            } else {
+                assert_eq!(h, 0);
+            }
+            held.push(p);
+        }
+        assert_eq!(other.kept.load(Relaxed), HEAP);
+        drop((regular_piece, regular, uploads));
+        assert_eq!(other.kept.load(Relaxed), 0);
+        assert_eq!(c.live.load(Relaxed), ALIGN);
+        assert_eq!(c.kept.load(Relaxed), UPLOAD_HEAP);
+        drop(held);
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+    }
+
+    #[test]
+    fn small_uploads_stop_growing_on_fragmentation_or_pressure_and_recover() {
+        type Small = Slabs<u32, true>;
+        assert!(Small::grow(UPLOAD_LIMIT - ALIGN, UPLOAD_LIMIT - UPLOAD_HEAP, ALIGN));
+        assert!(!Small::grow(UPLOAD_LIMIT, UPLOAD_LIMIT, ALIGN));
+        assert!(!Small::grow(u64::MAX, u64::MAX, ALIGN));
+        let c = counts();
+        let mut uploads = Small { counts: c, now: None };
+        let mut held = Vec::new();
+        for n in 0..4096 {
+            let Some((_, offset, p)) = uploads.place(ALIGN, || Some(n)) else { break };
+            if offset == 0 {
+                held.push(p);
+            }
+        }
+        assert!(!held.is_empty());
+        assert_eq!(c.kept.load(Relaxed), held.len() as u64 * UPLOAD_HEAP);
+        assert!(uploads.place(ALIGN, || unreachable!()).is_none());
+        drop(held);
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(uploads.place(ALIGN, || Some(99)).unwrap().1, 0);
     }
 
     #[test]
