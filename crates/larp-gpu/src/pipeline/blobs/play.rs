@@ -212,6 +212,48 @@ fn open(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
+// Full mode used to enumerate each HDD directory twice on a cold launch:
+// once for the manifest, then for comparison with the local index. Share
+// per-directory initialization with the worker that gets there first.
+// Owned by Store::warm_index. Never used after HOLD or when publishing a
+// new copy after repairs, where current source stamps must be read again.
+pub(super) struct Snapshot {
+    dir: OnceLock<PathBuf>,
+    shards: [OnceLock<Option<BTreeMap<Key, Stamp>>>; 256],
+    #[cfg(test)]
+    scans: AtomicU64,
+}
+
+impl Snapshot {
+    pub(super) fn new() -> Self {
+        Self {
+            dir: OnceLock::new(),
+            shards: [const { OnceLock::new() }; 256],
+            #[cfg(test)]
+            scans: AtomicU64::new(0),
+        }
+    }
+
+    fn shard(&self, dir: &Path, id: u8) -> Option<&BTreeMap<Key, Stamp>> {
+        let locked = self.dir.get_or_init(|| dir.to_path_buf());
+        if locked.as_os_str() != dir.as_os_str() {
+            return None;
+        }
+        self.shards[id as usize]
+            .get_or_init(|| {
+                #[cfg(test)]
+                self.scans.fetch_add(1, Relaxed);
+                sources(dir, &format!("{id:02x}")).ok()
+            })
+            .as_ref()
+    }
+
+    pub(super) fn contains(&self, dir: &Path, id: u8, name: &str) -> bool {
+        self.shard(dir, id)
+            .is_some_and(|s| s.contains_key(name.as_bytes()))
+    }
+}
+
 struct Reader {
     folder: PathBuf,
     entries: RwLock<HashMap<Key, Entry>>,
@@ -219,7 +261,12 @@ struct Reader {
 }
 
 impl Reader {
+    #[cfg(test)]
     fn open(dir: &Path, folder: PathBuf, repair: bool) -> Option<Self> {
+        Self::from_snapshot(dir, folder, repair, &Snapshot::new())
+    }
+
+    fn from_snapshot(dir: &Path, folder: PathBuf, repair: bool, snapshot: &Snapshot) -> Option<Self> {
         if !directory(dir) || !directory(&folder) {
             return None;
         }
@@ -235,7 +282,7 @@ impl Reader {
             let Ok(index) = index(&mut file, dir, &prefix) else {
                 continue;
             };
-            let Ok(verified) = sources(dir, &prefix) else {
+            let Some(verified) = snapshot.shard(dir, i as u8) else {
                 continue;
             };
             if entries.len() + index.len() > MAX_KEYS {
@@ -310,11 +357,11 @@ impl Play {
         Self { repair, ..Self::default() }
     }
 
-    pub(super) fn needs_read(&self, dir: &Path, name: &str) -> bool {
+    pub(super) fn needs_read(&self, store: &super::Store, dir: &Path, name: &str) -> bool {
         if !self.repair {
             return false;
         }
-        self.prepare(dir);
+        self.prepare(store, dir);
         self.reader.get().is_some_and(|reader| {
             reader.as_ref().is_some_and(|r| {
                 !r.recheck.is_empty() && key(name).is_some_and(|k| r.recheck.contains(&k))
@@ -322,12 +369,15 @@ impl Play {
         })
     }
 
-    pub(super) fn prepare(&self, dir: &Path) {
+    pub(super) fn prepare(&self, store: &super::Store, dir: &Path) {
         if self.reader.get().is_none()
             && let Some(local) = larp_pipeline::Cache::shader_preload_dir()
         {
-            self.reader
-                .get_or_init(|| Reader::open(dir, local.join(FOLDER), self.repair));
+            self.reader.get_or_init(|| {
+                let warm = store.warm_index.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let snapshot = warm.as_ref()?.snapshot()?;
+                Reader::from_snapshot(dir, local.join(FOLDER), self.repair, snapshot)
+            });
         }
     }
     pub(super) fn forget(&self, name: &str) {
@@ -619,6 +669,38 @@ mod tests {
             (3, 0, 2, 0)
         );
         (s, package, dest)
+    }
+
+    #[test]
+    fn warmup_and_local_lookup_share_one_scan_per_source_directory() {
+        let (s, dir, target) = sample();
+        let data = super::super::WarmIndex::local(true);
+        assert!(super::super::WarmIndex::local(false).snapshot().is_none());
+        let index = data.snapshot().unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    assert!(data.contains(&dir, A));
+                    assert!(data.contains(&dir, B));
+                });
+            }
+        });
+        assert_eq!(index.scans.load(Relaxed), 1);
+        assert!(!data.contains(&s.0.join("other-scope"), A));
+        let p = Reader::from_snapshot(&dir, target.clone(), true, index).unwrap();
+        assert_eq!(index.scans.load(Relaxed), 2);
+        assert!(data.contains(&dir, OTHER));
+        assert_eq!(p.read(key(A).unwrap()).unwrap().as_ref(), b"example a");
+        assert_eq!(index.scans.load(Relaxed), 2);
+        // Publishing reads fresh source data after warmup and a new
+        // engine session takes a new snapshot, not a persistent one.
+        super::super::write(&dir, A, b"later replacement", true);
+        let fresh = Reader::open(&dir, target.clone(), false).unwrap();
+        assert!(fresh.read(key(A).unwrap()).is_none());
+        let next = build(&dir, &s.0).unwrap();
+        assert_eq!((next.kept, next.rebuilt), (2, 1));
+        let p = Reader::open(&dir, target, false).unwrap();
+        assert_eq!(p.read(key(A).unwrap()).unwrap().as_ref(), b"later replacement");
     }
 
     #[test]

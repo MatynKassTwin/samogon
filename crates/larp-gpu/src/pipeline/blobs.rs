@@ -101,11 +101,29 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 // and size already, so this enumerates once instead of opening each path.
 type WarmShard = HashSet<[u8; 30]>;
 
-struct WarmIndex([OnceLock<Option<WarmShard>>; 256]);
+enum WarmIndex {
+    Names(Box<[OnceLock<Option<WarmShard>>; 256]>),
+    Stamped(Box<play::Snapshot>),
+}
 
 impl WarmIndex {
     fn new() -> Self {
-        Self([const { OnceLock::new() }; 256])
+        Self::Names(Box::new([const { OnceLock::new() }; 256]))
+    }
+
+    fn local(local: bool) -> Self {
+        if local {
+            Self::Stamped(Box::new(play::Snapshot::new()))
+        } else {
+            Self::new()
+        }
+    }
+
+    fn snapshot(&self) -> Option<&play::Snapshot> {
+        match self {
+            Self::Stamped(data) => Some(data),
+            Self::Names(_) => None,
+        }
     }
 
     fn contains(&self, dir: &Path, name: &str) -> bool {
@@ -113,10 +131,13 @@ impl WarmIndex {
             return false;
         }
         let Ok(shard) = u8::from_str_radix(&name[..2], 16) else { return false };
-        self.0[shard as usize]
-            .get_or_init(|| scan_shard(&dir.join(&name[..2])).ok())
-            .as_ref()
-            .is_some_and(|files| files.contains(&name.as_bytes()[2..]))
+        match self {
+            Self::Names(shards) => shards[shard as usize]
+                .get_or_init(|| scan_shard(&dir.join(&name[..2])).ok())
+                .as_ref()
+                .is_some_and(|files| files.contains(&name.as_bytes()[2..])),
+            Self::Stamped(data) => data.contains(dir, shard, name),
+        }
     }
 }
 
@@ -221,7 +242,6 @@ impl Store {
         let desktop = cfg!(windows)
             && matches!(&scope, Scope::NativeWindows(Some(_)))
             && std::env::var_os("SAMOGON_MENU").is_some();
-        let warm_index = Mutex::new(desktop.then(|| Arc::new(WarmIndex::new())));
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
@@ -239,6 +259,7 @@ impl Store {
             .then(|| play::Play::for_preload(super::make::preload_asked(
                 std::env::var("LARP_PRELOAD").ok().as_deref(),
             )));
+        let warm_index = Mutex::new(desktop.then(|| Arc::new(WarmIndex::local(play.is_some()))));
         Self { warm_index, startup, play, entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
@@ -252,7 +273,7 @@ impl Store {
     fn has_file(&self, name: &str, holding: bool) -> bool {
         let Some(dir) = self.entries.as_deref() else { return false };
         if holding {
-            if self.play.as_ref().is_some_and(|p| p.needs_read(dir, name)) {
+            if self.play.as_ref().is_some_and(|p| p.needs_read(self, dir, name)) {
                 return false;
             }
             // No lock over I/O other than one OnceLock per shard. Only
@@ -684,7 +705,7 @@ fn read(store: &Store, name: &str) -> Found {
     if let Some(play) = &store.play
         && super::make::holding_input()
     {
-        play.prepare(dir);
+        play.prepare(store, dir);
     }
     if let Some(pack) = &store.startup
         && (super::make::holding_input() || pack.world())
