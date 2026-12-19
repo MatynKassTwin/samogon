@@ -499,6 +499,7 @@ internal sealed class App {
         if(warmCancel)return "Ожидаем остановки прогрева…";
         if(live.Scanning)return live.Summary;
         if(live.Blocks>=0)return "Копируем эффекты на системный диск…";
+        if(live.Writing)return live.SavingIndex?"Проверяем завершение записи…":"Дожидаемся записи файлов на диск…";
         if(repairing)return "Повторно проверяем пропущенные эффекты…";
         return live.Phase==LiveProgress.Stage.Menu?"Записываем готовые данные в кэш…":"Движок закроется автоматически.";
     }
@@ -520,6 +521,7 @@ internal sealed class App {
         string title=preloading?(warmCancel?"Завершение":live.Blocks>=0?"Копирование эффектов":live.Phase==LiveProgress.Stage.Menu?"Запись кэша":"Прогрев шейдеров"):live.Title;
         if(preloading&&repairing&&!warmCancel)title="Восстановление кэша";
         if(preloading&&live.Scanning&&!warmCancel)title=live.Title;
+        if(preloading&&live.Writing&&!warmCancel)title=live.SavingIndex?"Завершение записи":"Запись кэша";
         bool home=Find<StackPanel>("Home").Visibility==Visibility.Visible;
         T("State").Text=preloading?"Прогрев шейдеров":"Движок запущен";
         T("FooterTitle").Text=home&&!preloading?"Текущий сеанс":title;
@@ -538,7 +540,8 @@ internal sealed class App {
         T("MetricA").Text=values[0];T("ValueA").Text=values[1];
         T("MetricB").Text=values[2];T("ValueB").Text=values[3];
         T("MetricC").Text=values[4];T("ValueC").Text=values[5];
-        T("LiveHint").Text=!preloading||live.Scanning?live.Hint(time.TotalSeconds):repairing?
+        T("LiveHint").Text=!preloading||live.Scanning?live.Hint(time.TotalSeconds):live.Writing?
+            "Шейдеры подготовлены. Ждём записи файлов и стартового архива. Время зависит от скорости диска.":repairing?
             "Некоторые эффекты не прошли проверку. Движок один раз пересоберёт их и обновит копию.":
             "Идёт подготовка ранее встреченных эффектов. Игра использует отдельную папку данных.";
         bool show=!preloading && stop==null && live.HaveCounters(time.TotalSeconds);
@@ -682,6 +685,10 @@ internal sealed class App {
             Snapshot(dest,"EarlyStop"+j);
             stop=null;Refresh(false);ShowLive();
             var prior=live;live=new LiveProgress();
+            live.Feed("Samogon: PSO writer pending=7311 total=18803 failed=0\n",0);
+            ShowLive();
+            if(T("LiveTitle").Text!="Запись кэша" || !live.Writing || live.Fraction<=0)throw new Exception("Writer progress");
+            Snapshot(dest,"Writer"+j);
             live.Feed("Samogon: local PSO copy shards=128 total=256 mib=1221 entries=42000\n",0);
             ShowLive();Snapshot(dest,"LocalCopy"+j);live=prior;
             KeySheet(true);

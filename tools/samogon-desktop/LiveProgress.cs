@@ -12,6 +12,9 @@ internal sealed class LiveProgress {
     internal Stage Phase {get; private set;}
     internal int Remaining=-1, Planned=-1, Completed=-1;
     internal int Blocks=-1, TotalBlocks, LocalMiB;
+    int writing=-1, writesTotal, writeErrors;
+    internal bool Writing {get {return writing>=0 && Blocks<0;}}
+    internal bool SavingIndex {get {return Writing && writing==0;}}
     int scanned=-1, sourceEntries;
     bool scanDone;
     internal bool Scanning {get {return !scanDone && scanned>=0 && Blocks<0 && (Phase==Stage.Starting || Phase==Stage.Warmup);}}
@@ -46,6 +49,7 @@ internal sealed class LiveProgress {
     readonly byte[] buffer=new byte[65536];
     static readonly Regex Ansi=new Regex(@"\x1b\[[0-?]*[ -/]*[@-~]");
     static readonly Regex ScanCount=new Regex(@"\bscanned=(\d{1,3})\s+total=256\s+entries=(\d{1,6})\b");
+    static readonly Regex WritingCount=new Regex(@"\bpending=(\d{1,8})\s+total=(\d{1,8})\s+failed=(\d{1,8})\b");
     static readonly Regex BlockCount=new Regex(@"\bshards=(\d+)\s+total=(\d+)(?:\s+mib=(\d+))?");
     static readonly Regex Queue=new Regex(@"in earlier runs are queued .*?\bqueued=(\d+)\s+quad_mask_variants=(\d+)");
     static readonly Regex Done=new Regex(@"\bmade=(\d+)");
@@ -69,6 +73,7 @@ internal sealed class LiveProgress {
                 offset=0; tail=""; Phase=Stage.Starting;
                 ClearMetrics(); DropTiming(); measured=0;
                 Blocks=-1;TotalBlocks=LocalMiB=0;
+                writing=-1;writesTotal=writeErrors=0;
                 scanned=-1;sourceEntries=0;scanDone=false;
                 Remaining=Planned=Completed=-1; Generator=""; Calls=Fps=0; Paired=skipPair=false;
                 phasesBuilt=upscaled=false; candidate=0;
@@ -111,6 +116,17 @@ internal sealed class LiveProgress {
             }
             return;
         }
+        if(line.Contains("Samogon: PSO writer ")) {
+            int bad;
+            m=WritingCount.Match(line);
+            if(m.Success && Blocks<0 && int.TryParse(m.Groups[1].Value,out n)
+                && int.TryParse(m.Groups[2].Value,out k) && int.TryParse(m.Groups[3].Value,out bad)
+                && n<=k && k>=writesTotal && bad>=writeErrors) {
+                writing=n;writesTotal=k;writeErrors=bad;scanDone=true;
+            }
+            return;
+        }
+        if(line.Contains("pipelines: preload done, leaving"))writing=-1;
         if(line.Contains("Samogon: local PSO copy ")) {
             m=BlockCount.Match(line);
             if(m.Success && int.TryParse(m.Groups[1].Value,out n) && int.TryParse(m.Groups[2].Value,out k) &&
@@ -261,11 +277,17 @@ internal sealed class LiveProgress {
     // The initial queue may grow. Only the final made= field is exact.
     // The world has no known total, so it never gets a percentage.
     internal double Fraction {
-        get {return Scanning?(double)scanned/256:Blocks>=0?(double)Blocks/TotalBlocks:Phase==Stage.Warmup && Planned>0 && Remaining>0 && Remaining<=Planned?1.0-(double)Remaining/Planned:-1;}
+        get {
+            if(Scanning)return (double)scanned/256;
+            if(Blocks>=0)return (double)Blocks/TotalBlocks;
+            if(Writing)return writing>0 && writesTotal>0 && writeErrors==0 ? 1.0-(double)writing/writesTotal : -1;
+            return Phase==Stage.Warmup && Planned>0 && Remaining>0 && Remaining<=Planned?1.0-(double)Remaining/Planned:-1;
+        }
     }
     internal string[] Stats(double now) {
         if(Scanning)return new[]{"Проверено папок",Count(scanned),"Всего папок","256","Найдено файлов",Count(sourceEntries)};
         if(Blocks>=0)return new[]{"Обработано блоков",Count(Blocks),"Всего блоков",Count(TotalBlocks),"Объём, МиБ",Count(LocalMiB)};
+        if(Writing)return new[]{"В очереди записи",Count(writing),"В начале этапа",Count(writesTotal),"Ошибок записи",Count(writeErrors)};
         if(Phase==Stage.Playing || Phase==Stage.Idle) {
             bool fresh=IsLive(now);
             return new[]{"Базовый FPS",fresh?RateText(Fps):"—","Генератор",Generator==""?"—":Generator,

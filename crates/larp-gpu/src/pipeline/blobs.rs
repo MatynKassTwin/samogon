@@ -355,6 +355,7 @@ pub(super) fn finish_pack() {
             && let Some(snapshot) = pack.finish(dir)
             && !send(Job::Startup(snapshot))
         {
+            PACK_ERRORS.fetch_add(1, Relaxed);
             tracing::warn!("Samogon: no writer for startup pack");
         }
     }
@@ -471,12 +472,18 @@ pub(crate) fn save_created() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
+        Some(Err(e)) => {
+            PACK_ERRORS.fetch_add(1, Relaxed);
+            tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved");
+        }
         _ => {}
     }
     match super::manifest::flush() {
         Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
+        Some(Err(e)) => {
+            PACK_ERRORS.fetch_add(1, Relaxed);
+            tracing::warn!(error = %e, "pipeline warm manifest: not saved");
+        }
         None => {}
     }
 }
@@ -1015,6 +1022,9 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 
 /// What the writer is given.
 enum Job {
+    /// Acknowledge *all* earlier jobs, including the startup pack and
+    /// checkpoint. Neither job is part of the individual blob count.
+    Barrier(Sender<()>),
     Startup(startup::Snapshot),
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
@@ -1047,6 +1057,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         replace,
     }) {
         pending.remove(name);
+        COUNTS.write_failed.fetch_add(1, Relaxed);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
 }
@@ -1071,17 +1082,39 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
+static PACK_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn preload_errors() -> u64 {
+    COUNTS.write_failed.load(Relaxed).saturating_add(PACK_ERRORS.load(Relaxed))
+}
+
+pub(super) fn writer_barrier() -> Option<std::sync::mpsc::Receiver<()>> {
+    let (tx, rx) = channel();
+    send(Job::Barrier(tx)).then_some(rx)
+}
+
+pub(super) fn desktop_preload() -> bool {
+    cfg!(windows)
+        && std::env::var_os("SAMOGON_MENU").is_some()
+        && super::make::preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
+        && !crate::host::on_wine()
+}
+
 /// Sends `job` to the writer, started on first use; whether it went.
 fn send(job: Job) -> bool {
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
         let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            // In play the title takes priority. An explicit desktop
+            // warmup holds input until the queue is empty, so the writer
+            // can compete normally with all the busy compiler threads.
+            if !desktop_preload() {
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
             }
             for job in jobs {
                 match job {
@@ -1089,7 +1122,12 @@ fn send(job: Job) -> bool {
                         write(&dir, &name, &blob, replace);
                         forget(&pending, &name, &blob);
                     }
-                    Job::Startup(snapshot) => snapshot.write(),
+                    Job::Barrier(done) => { let _ = done.send(()); }
+                    Job::Startup(snapshot) => {
+                        if !snapshot.write() {
+                            PACK_ERRORS.fetch_add(1, Relaxed);
+                        }
+                    }
                     Job::Created => {
                         save_created();
                         say("a save of the list");
@@ -1110,6 +1148,16 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
+fn create_entry(tmp: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::File::create(tmp) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(tmp.parent().ok_or(err)?)?;
+            std::fs::File::create(tmp)
+        }
+        other => other,
+    }
+}
+
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
@@ -1120,12 +1168,11 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     }
     let began = Instant::now();
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
+    // Only the first write to a shard normally needs to create it.
+    // Avoid a separate directory operation for every one of ~75k files.
+    let written = create_entry(&tmp)
+        .and_then(|mut file| {
             use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
             file.write_all(&header(blob))?;
             file.write_all(blob)
         })

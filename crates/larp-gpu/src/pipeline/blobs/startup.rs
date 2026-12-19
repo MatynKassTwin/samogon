@@ -319,10 +319,11 @@ pub(super) struct Snapshot {
 impl Snapshot {
     // Runs only on the existing background disk writer. No file opens,
     // hash passes, or flushes on the title thread.
-    pub(super) fn write(self) {
+    pub(super) fn write(self) -> bool {
         let start = Instant::now();
         if let Err(e) = self.publish() {
             tracing::warn!(error = %e, "Samogon: startup pack not saved");
+            false
         } else {
             tracing::info!(
                 entries = self.table.entries.len(),
@@ -330,6 +331,7 @@ impl Snapshot {
                 ms = start.elapsed().as_millis() as u64,
                 "Samogon: startup pack saved"
             );
+            true
         }
     }
 

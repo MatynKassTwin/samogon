@@ -295,7 +295,8 @@ internal sealed class Session {
                     var text=Regex.Replace(reader.ReadToEnd(),@"\x1b\[[0-?]*[ -/]*[@-~]","");
                     var row=Regex.Match(text,@"pipelines: preload done, leaving\b[^\r\n]*\bmade=(\d+)\b[^\r\n]*\bblobs_not_written=(\d+)\b[^\r\n]*");
                     if(row.Success){
-                        if(row.Groups[2].Value!="0")return "Часть кэша не успела записаться";
+                        if(row.Groups[2].Value!="0" || row.Value.Contains("writer_ready=false"))return "Часть кэша не успела записаться";
+                        if(Regex.IsMatch(row.Value,@"\bwrite_errors=[1-9]\d*\b"))return "Ошибки записи кэша · проверьте свободное место и журнал";
                         if(row.Value.Contains("local_complete=false")){
                             // Reopen the engine at most once, after it has published a checked
                             // index. A capacity limit or an unrelated I/O failure is not repairable.

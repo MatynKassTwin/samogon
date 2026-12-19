@@ -559,3 +559,20 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn desktop_writer_barrier_waits_for_cold_entry_and_replacement() {
+    let scratch = Scratch::new();
+    let a = disk(&scratch.0, A);
+    let path = path_of(a.entries.as_ref().unwrap(), PSO);
+    // Cold shard creation and atomic replacement of a rejected blob.
+    for (bytes, replace) in [(BLOB_A, false), (BLOB_B, true)] {
+        keep(&a, PSO, Arc::from(bytes), replace);
+        writer_barrier().unwrap().recv_timeout(Duration::from_secs(8)).unwrap();
+        assert!(!a.pending.lock().unwrap().contains_key(PSO));
+        let found = fs::read(&path).unwrap();
+        assert_eq!(&found[..HEADER], &header(bytes));
+        assert_eq!(&found[HEADER..], bytes);
+    }
+    assert!(create_entry(path.parent().unwrap()).is_err());
+}

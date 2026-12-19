@@ -2707,14 +2707,61 @@ fn preload_done(made: u64) {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
     let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
+    let desktop = super::blobs::desktop_preload();
     let began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
+    let barrier = desktop.then(super::blobs::writer_barrier).flatten();
+    let mut drained = !desktop;
+    let mut next = Duration::from_secs(2);
+    let mut total = super::blobs::queued_writes();
+    loop {
+        let pending = super::blobs::queued_writes();
+        let elapsed = began.elapsed();
+        total = total.max(pending);
+        if !drained {
+            match barrier.as_ref().map(|b| b.try_recv()) {
+                Some(Ok(())) => drained = true,
+                Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {}
+                _ => break, // No writer. A timeout cannot rescue it.
+            }
+        }
+        if done_writing(drained, pending, elapsed, limit) {
+            break;
+        }
+        if desktop && elapsed >= next {
+            let failed = super::blobs::preload_errors();
+            tracing::info!("Samogon: PSO writer pending={pending} total={total} failed={failed}");
+            next = elapsed + Duration::from_secs(2);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
     let not_written = super::blobs::queued_writes();
-    let local_complete = not_written == 0 && super::blobs::preload_local_play();
-    tracing::info!(made, blobs_not_written = not_written, local_complete, "pipelines: preload done, leaving");
+    let failed = super::blobs::preload_errors();
+    let local_complete = drained && not_written == 0 && super::blobs::preload_local_play();
+    if desktop {
+        tracing::info!(made, blobs_not_written = not_written, local_complete, writer_ready = drained, write_errors = failed, "pipelines: preload done, leaving");
+    } else {
+        tracing::info!(made, blobs_not_written = not_written, local_complete, "pipelines: preload done, leaving");
+    }
     std::process::exit(0);
+}
+
+fn done_writing(drained: bool, queued: u64, waited: Duration, limit: Duration) -> bool {
+    waited >= limit || (drained && flushed(queued, waited, limit))
+}
+
+#[test]
+fn desktop_writer_waits_for_the_pack_as_well_as_each_entry_and_respects_the_deadline() {
+    let s = Duration::from_secs;
+    assert!(!done_writing(false, 0, s(2), s(120)));
+    assert!(!done_writing(true, 12, s(7), s(120)));
+    assert!(done_writing(true, 0, s(7), s(120)));
+    assert!(done_writing(false, 17, s(0), s(0)));
+    assert!(done_writing(false, 0, s(120), s(120)));
+    for pending in [0, 5] {
+        for t in [0, 1, 119, 120] {
+            assert_eq!(done_writing(true, pending, s(t), s(120)), flushed(pending, s(t), s(120)));
+        }
+    }
 }
 
 const PRELOAD_FLUSH_S: u64 = 120;
