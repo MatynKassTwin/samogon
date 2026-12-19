@@ -785,10 +785,17 @@ internal sealed partial class App {
             if(T("ActualWait").Text!="2 мс"||!T("EngineAmount").Text.Contains("840")||!T("AboveTarget").Text.Contains("39")||
                 Find<Canvas>("FpsTrace").Children.Count<40||amounts[5].Text!="785 МиБ")throw new Exception("Statistics and resource bar");
             Find<ScrollViewer>("Scroll").ScrollToBottom();
+            if(B("HintLink").IsVisible || T("HintScope").Text.Length==0)throw new Exception("Advice while running");
             Snapshot(dest,"StatsPools"+j);
             savedStats=live.History;running=false;live=null;Refresh(false);
             Show(StatsIndex);Snapshot(dest,"StatsLast"+j);
             if(T("SampleState").Text!="Последний сеанс")throw new Exception("History after closing");
+            savedStats.Latest.Used=5400;savedStats.Latest.Budget=5006;chartVersion=-1;
+            PaintHistory();Find<ScrollViewer>("Scroll").ScrollToBottom();
+            Snapshot(dest,"StatsAdvice"+j);
+            if(!T("HintText").Text.Contains("394")||!B("HintLink").IsVisible)throw new Exception("VRAM advice");
+            B("HintLink").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if(!Find<StackPanel>("Graphics").IsVisible)throw new Exception("Advice navigation");
             NewLog();Show(0);
         }
         for(int i=0;i<profiles.Length;i++) {

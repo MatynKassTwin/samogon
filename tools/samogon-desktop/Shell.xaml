@@ -220,7 +220,7 @@
           </StackPanel>
          </UniformGrid>
          <Canvas Name="FpsTrace" Height="106" Margin="0,13,0,8" ClipToBounds="True" Background="Transparent"
-           ToolTip="Средняя частота кадров самой игры в каждом интервале. Пунктир отмечает 24 FPS. В меню график прерывается."/>
+           ToolTip="Средняя частота кадров самой игры в каждом интервале. Пунктир отмечает 24 FPS. Точки показывают кадры от 100 мс, красные — от 250 мс. В меню график прерывается."/>
          <DockPanel>
           <TextBlock Name="AboveTarget" Foreground="#7FE3BE" FontSize="12.5" DockPanel.Dock="Right"/>
           <TextBlock Name="HistoryCaption" Foreground="#B6C2D3" FontSize="12.5" TextWrapping="Wrap"/>
@@ -247,6 +247,18 @@
         </StackPanel>
        </Border>
        <TextBlock TextWrapping="Wrap" Foreground="#9EABBE" FontSize="12.5" LineHeight="19" Margin="1,11,0,0">Бюджет подгрузки регулирует загрузку ресурсов. Геометрия, освещение и буферы вывода тоже занимают VRAM. Кэш шейдеров на диске сюда не входит.</TextBlock>
+       <Border Background="#191D25" CornerRadius="13" Padding="18,15" Margin="0,14,0,0" Name="HintBlock">
+        <StackPanel>
+         <DockPanel>
+          <Button Name="HintLink" DockPanel.Dock="Right" Style="{StaticResource SoftButton}" Padding="10,5" FontSize="13" Margin="10,0,0,0"/>
+          <StackPanel VerticalAlignment="Center">
+           <TextBlock Name="HintScope" Foreground="#AEBAC9" FontSize="12"/>
+           <TextBlock Name="HintTitle" FontSize="16" FontWeight="SemiBold" Margin="0,3,0,0" TextWrapping="Wrap"/>
+          </StackPanel>
+         </DockPanel>
+         <TextBlock Name="HintText" Foreground="#D2D8E0" TextWrapping="Wrap" FontSize="13.5" LineHeight="20" Margin="0,7,0,0"/>
+        </StackPanel>
+       </Border>
       </StackPanel>
      </StackPanel>
      <StackPanel Name="Data" Visibility="Collapsed">

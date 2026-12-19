@@ -27,6 +27,7 @@ internal sealed partial class App {
     SessionHistory savedStats, displayed;
     int chartVersion=-1, request;
     bool readingStats;
+    int hintPage;
 
     static string Amount(int mib){return mib.ToString("N0",Russian)+" МиБ";}
     static string Rate(double value){return value.ToString("0.#",Russian);}
@@ -37,6 +38,7 @@ internal sealed partial class App {
     void SetupStatistics(){
         ActionFor("StatsHome",()=>Show(0));
         ActionFor("OpenStats",()=>Show(StatsIndex));
+        ActionFor("HintLink",()=>{if(!running)Show(hintPage);});
         var bar=Find<Grid>("PoolBar");
         var keys=Find<Panel>("PoolKeys");
         for(int i=0;i<ResourceNames.Length;i++){
@@ -98,6 +100,7 @@ internal sealed partial class App {
             return;
         }
         T("SampleState").Text=playing?(live.IsLive(elapsed.Elapsed.TotalSeconds)?"Игра запущена":"Ждём кадры игры"):"Последний сеанс";
+        B("HintLink").Visibility=running?Visibility.Collapsed:Visibility.Visible;
         if(displayed==h&&chartVersion==h.Version)return;
         displayed=h;chartVersion=h.Version;
         var a=h.Latest;
@@ -136,7 +139,52 @@ internal sealed partial class App {
                 (a.Kept>0?" В подгружаемых текстурах уже учтено "+Amount(a.Kept)+" кэша.":"")+
                 (a.Generation>0?" В прочих буферах — "+Amount(a.Generation)+" генератора.":"");
         }
+        Hint(h.Inspect());
         DrawRates(h);
+    }
+    void Hint(SessionHistory.Window x){
+        string title, explanation;
+        Brush ink=HighMeter;
+        hintPage=1;
+        switch(x.Reason){
+            case SessionHistory.Signal.OverBudget:
+                title="Выход за бюджет видеопамяти";
+                explanation="В "+x.Over+" из "+x.Count+" замеров процесс превысил бюджет Windows. Максимум за пределами бюджета — "+Amount(x.Excess)+
+                    ". Сначала снизьте детализацию текстур. Если она уже минимальная, попробуйте отключить генерацию кадров.";
+                ink=AlertMeter;break;
+            case SessionHistory.Signal.Pipeline:
+                title="Паузы и ожидание эффектов";
+                explanation="В "+x.WithWait+" из "+x.Count+" замеров совпали кадр от 100 мс и ожидание PSO от 25 мс. Время ожидания суммируется по потокам. Перед следующей игрой прогрейте шейдеры в разделе «Данные».";
+                hintPage=3;break;
+            case SessionHistory.Signal.Spike:
+                title="Длинные кадры на графике";
+                explanation="Самый долгий кадр — "+Millis(x.Worst)+". Наведите мышь на точку, чтобы увидеть загрузку GPU и ожидание эффектов. После выхода откройте отчёт в разделе «Данные».";
+                hintPage=3;break;
+            case SessionHistory.Signal.Graphics:
+                title="Высокая нагрузка на видеокарту";
+                explanation="В "+x.BusySlow+" из "+x.Count+" замеров было меньше 24 FPS при загрузке GPU от 95 %. Чтобы поднять базовую частоту, попробуйте «Турбо». Если он уже выбран, сравните настройки света и отражений.";
+                hintPage=0;break;
+            case SessionHistory.Signal.Low:
+                title="Частота опускалась ниже 24 FPS";
+                explanation="Замеров ниже ориентира — "+x.Below+" из "+x.Count+". Проверьте лимит базового FPS. Для сравнения повторите тот же участок с выключенной генерацией. По одному графику нельзя определить причину просадки.";
+                break;
+            case SessionHistory.Signal.Steady:
+                title="От 24 FPS без длинных кадров";
+                explanation="В этой серии нет кадров от 100 мс. Если нужен более чёткий рендер, сравните соседний масштаб в том же месте.";
+                ink=NormalMeter;break;
+            case SessionHistory.Signal.RateOnly:
+                title="Частота от 24 FPS";
+                explanation=x.Pauses>0?"На графике отмечен интервал с долгим кадром. Наведите на него мышь, чтобы посмотреть детали.":"В журнале не хватает данных, чтобы оценить длительность всех кадров.";
+                ink=Brushes.White;break;
+            default:
+                title="Начало участка";
+                explanation="Для сравнения нужны хотя бы три замера подряд. Загружайте один и тот же участок с разными настройками.";
+                ink=Brushes.White;break;
+        }
+        T("HintScope").Text="Последний участок    ·    Замеров "+x.Count;
+        T("HintTitle").Text=title;T("HintTitle").Foreground=ink;
+        T("HintText").Text=explanation;
+        B("HintLink").Content=labels[hintPage]+"    →";
     }
     static void Rule(Canvas c,double y,string label,bool target){
         var stroke=target?NormalMeter:Color("#394352");
@@ -177,10 +225,18 @@ internal sealed partial class App {
                 Canvas.SetLeft(dot,x-3.5);Canvas.SetTop(dot,y-3.5);canvas.Children.Add(dot);
                 points=new PointCollection();
             }
+            if(p.Longest>=100||p.Slow>0){
+                var bump=new Ellipse{Width=9,Height=9,Fill=p.Longest>=250?AlertMeter:HighMeter,
+                    Stroke=Color("#191D25"),StrokeThickness=1.5,IsHitTestVisible=false};
+                Canvas.SetLeft(bump,x-4.5);Canvas.SetTop(bump,y-4.5);
+                Panel.SetZIndex(bump,2);canvas.Children.Add(bump);
+            }
             var hover=new Border{Background=Brushes.Transparent,Height=height+14,Width=stride,
                 ToolTip="Замер "+(i+1)+"    ·    "+Rate(p.Rate)+" FPS"+
                    (p.Busy<0?"":"    ·    GPU "+p.Busy+" %")+(p.Used<0?"":"\nВидеопамять  "+Amount(p.Used))+
-                   (p.Longest<0?"":"\nХудший кадр  "+Millis(p.Longest))};
+                   (p.Longest<0?"":"\nХудший кадр  "+Millis(p.Longest))+
+                   (p.Slow>0?"\nКадров от 100 мс   "+p.Slow:"")+
+                   (p.Blocked<0?"":"\nОжидание PSO   "+Millis(p.Blocked))};
             Canvas.SetLeft(hover,x-stride/2);
             Canvas.SetTop(hover,3);canvas.Children.Add(hover);
         }

@@ -22,6 +22,40 @@ internal sealed class SessionHistory {
     internal int Version {get;private set;}
     internal Point Latest {get{return Count>0?samples[Count-1]:null;}}
     internal Point this[int i] {get{return samples[i];}}
+    internal enum Signal { Early, OverBudget, Pipeline, Spike, Graphics, Low, Steady, RateOnly }
+    internal sealed class Window {
+        internal Signal Reason;
+        internal int Count, Below, Over, Excess, BusySlow, Pauses, WithWait, Timed;
+        internal double Worst=-1;
+    }
+    // Only the last uninterrupted stretch on the graph. Wait totals are
+    // summed over threads. A coincidence is not proof of the cause.
+    internal Window Inspect(){
+        var x=new Window();
+        for(int i=Count-1;i>=0;i--){
+            var p=samples[i];
+            x.Count++;
+            if(p.Rate<24){x.Below++;if(p.Busy>=95)x.BusySlow++;}
+            if(p.Used>=0&&p.Budget>0&&p.Used>p.Budget){
+                x.Over++;x.Excess=Math.Max(x.Excess,p.Used-p.Budget);
+            }
+            if(p.Longest>=0)x.Timed++;
+            x.Worst=Math.Max(x.Worst,p.Longest);
+            if(p.Longest>=100||p.Slow>0){
+                x.Pauses++;
+                if(p.Blocked>=25)x.WithWait++;
+            }
+            if(p.Gap)break;
+        }
+        x.Reason=x.Over>0?Signal.OverBudget:
+            x.WithWait>0?Signal.Pipeline:
+            x.Worst>=250||x.Pauses>1?Signal.Spike:
+            x.Count<3?Signal.Early:
+            x.BusySlow>=3&&x.BusySlow*2>=x.Count?Signal.Graphics:
+            x.Below>0?Signal.Low:
+            x.Timed==x.Count&&x.Pauses==0?Signal.Steady:Signal.RateOnly;
+        return x;
+    }
     bool pending, gap;
     internal void Next(){
         if(pending)gap=true;
