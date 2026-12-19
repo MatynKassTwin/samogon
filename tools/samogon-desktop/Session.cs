@@ -17,7 +17,8 @@ internal sealed class Session {
     internal bool Effects=true;
     internal readonly Tuning Tune=new Tuning();
     internal int[] Pick = new int[8];
-    internal static readonly string[] Names = {"Баланс", "Качество", "Лёгкий"};
+    internal static readonly string[] Names = {"Баланс", "Качество", "Лёгкий", "GTX 1660"};
+    internal const int GTX=3;
     internal static readonly string[] Sizes = {"960 × 544", "1120 × 624", "1280 × 720", "1472 × 832", "1536 × 864", "1728 × 976", "800 × 448"};
     internal static readonly string[] Scale = {"0.5","0.58","quality","0.77","0.8","0.9","0.42"};
     internal static readonly string[] Height = {"544","624","720","832","864","976","448"};
@@ -36,10 +37,98 @@ internal sealed class Session {
     };
     // These are targets. Frame generation is evaluated independently in the log.
     internal static readonly int[][] Presets = {
-        new [] {2,1,0,0,1,0,0,1}, new [] {4,2,0,0,1,0,0,1}, new [] {1,1,0,0,2,4,0,1}
+        new [] {2,1,0,0,1,0,0,1}, new [] {4,2,0,0,1,0,0,1}, new [] {1,1,0,0,2,4,0,1},
+        new [] {0,1,0,0,2,3,0,1}
     };
-    internal void Preset(int i) { Pick = (int[])Presets[i].Clone(); Reserve = i == 2; Detailed=false; }
-    internal int Matching { get {return Array.FindIndex(Presets, x=>x.SequenceEqual(Pick));} }
+    // These are the only advanced values the card profile owns. Controls,
+    // language, global accessibility options and the chosen game stay put.
+    static readonly Dictionary<int,int> Optimized=VideoOptions(new Dictionary<string,string>{
+        {"SAMOGON_HEAPS","compact"},{"SAMOGON_TERRAIN","low"},{"SAMOGON_SHADOWS","low"},
+        {"SAMOGON_WATER","simple"},{"SAMOGON_TEXTURE_STEPS","5"},{"SAMOGON_TEXTURE_RANGE","low"},
+        {"SAMOGON_SHADER_CACHE","full"},{"SAMOGON_VRS","wide"},{"SAMOGON_PSO_PACK","large"},
+        {"SAMOGON_CUBIC","1"},{"SAMOGON_STABILITY","clean"},{"SAMOGON_FADES","defer"},
+        {"SAMOGON_COMPOSITE","hd"},{"KEPT_MIPS_MB","64"},{"SAMOGON_LIGHT_GUARD","all"},
+        {"SAMOGON_HDR_GUARD","1"},{"DYN_LOD","24,29,0.5,0.5"},{"SAMOGON_AO","half"},
+        {"KEEP_DRAWN_PIPELINES","1"},{"KEEP_WORLD_LOAD","1"},{"WARM_MANIFEST","1"}
+    });
+    static Dictionary<int,int> VideoOptions(Dictionary<string,string> config){
+        var result=new Dictionary<int,int>();
+        foreach(var option in config){
+            int k=Array.FindIndex(Tuning.All,d=>d.Key==option.Key);
+            int i=k<0?-1:Array.IndexOf(Tuning.All[k].Values,option.Value);
+            if(i<0)throw new InvalidOperationException("Неизвестная настройка "+option.Key);
+            result.Add(k,i);
+        }
+        return result;
+    }
+
+    sealed class Previous {
+        internal int[] Main;
+        internal bool Reserve, Detailed, Applied;
+        internal readonly Dictionary<int,int> Options=new Dictionary<int,int>();
+        internal IEnumerable<string> Lines(){
+            yield return "before.applied="+(Applied?"1":"0");
+            yield return "before.profile_v1="+string.Join(",",Main);
+            yield return "before.reserve="+(Reserve?"1":"0");
+            yield return "before.details="+(Detailed?"1":"0");
+            foreach(var pair in Options){
+                var k=Tuning.All[pair.Key];
+                yield return "before.opt."+k.Key+"="+k.Values[pair.Value];
+            }
+        }
+        internal static Previous Parse(Dictionary<string,string> stored) {
+            string value,reserve,details,applied;
+            int[] pick;
+            if(!stored.TryGetValue("applied",out applied) || (applied!="0"&&applied!="1") ||
+               !stored.TryGetValue("profile_v1",out value) || !TryPicks(value,out pick) ||
+               !stored.TryGetValue("reserve",out reserve) || (reserve!="0"&&reserve!="1") ||
+               !stored.TryGetValue("details",out details) || (details!="0"&&details!="1"))return null;
+            var prior=new Previous { Applied=applied=="1", Main=pick, Reserve=reserve=="1", Detailed=details=="1" };
+            foreach(int k in Optimized.Keys){
+                if(!stored.TryGetValue("opt."+Tuning.All[k].Key,out value))return null;
+                int index=Array.IndexOf(Tuning.All[k].Values,value);
+                if(index<0)return null;
+                prior.Options.Add(k,index);
+            }
+            return prior;
+        }
+    }
+    Previous previous;
+    internal bool CanUndo {get {return previous!=null;}}
+    internal void UndoVideo(){
+        if(previous==null)return;
+        Pick=previous.Main;Reserve=previous.Reserve;Detailed=previous.Detailed;
+        foreach(var p in previous.Options)Tune.Pick[p.Key]=p.Value;
+        previous=null;
+    }
+    internal void Preset(int i) {
+        if(i==GTX){
+            if((previous==null||!previous.Applied) && Matching!=GTX){
+                previous=new Previous {Main=(int[])Pick.Clone(),Reserve=Reserve,Detailed=Detailed};
+                foreach(int k in Optimized.Keys)previous.Options.Add(k,Tune.Pick[k]);
+            }
+            if(previous!=null)previous.Applied=true;
+            foreach(var p in Optimized)Tune.Pick[p.Key]=p.Value;
+        }else if(previous!=null&&previous.Applied){
+            previous.Applied=false;
+            // Preserve explicit overrides made since applying the profile.
+            foreach(var p in previous.Options)if(Tune.Pick[p.Key]==Optimized[p.Key])Tune.Pick[p.Key]=p.Value;
+        }
+        Pick=(int[])Presets[i].Clone();Reserve=i==2;Detailed=false;
+    }
+    internal int Matching { get {
+        int match=Array.FindIndex(Presets,x=>x.SequenceEqual(Pick));
+        if(match==GTX && (Reserve||Detailed||Optimized.Any(p=>Tune.Pick[p.Key]!=p.Value)))return -1;
+        return match;
+    } }
+    static bool TryPicks(string text,out int[] pick){
+        pick=new int[Options.Length];
+        string[] fields=text.Split(',');
+        if(fields.Length!=pick.Length)return false;
+        for(int i=0;i<fields.Length;i++)
+            if(!int.TryParse(fields[i],out pick[i])||pick[i]<0||pick[i]>=Options[i].Length)return false;
+        return true;
+    }
     internal static string ReadResource(string name) {
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream(name)) {
             if(stream==null) return "";
@@ -115,7 +204,9 @@ internal sealed class Session {
                 }
             }
         } catch(IOException) {} catch(UnauthorizedAccessException) {} catch(ArgumentException) {}
+        previous=null;
         if(!File.Exists(Config))return;
+        var stored=new Dictionary<string,string>();
         foreach(string l in File.ReadAllLines(Config,Encoding.UTF8)) {
             int p=l.IndexOf('=');
             if(p<0)continue;
@@ -129,24 +220,17 @@ internal sealed class Session {
             if(key=="stripes")Stripes=v=="1";
             if(key=="effects")Effects=v!="0";
             Tune.Read(key,v);
-            if(key=="profile_v1") {
-                string[] vals=v.Split(',');
-                int[] candidate=new int[Options.Length];
-                if(vals.Length!=candidate.Length)continue;
-                bool ok=true;
-                for(int i=0;i<vals.Length;i++) {
-                    int n;
-                    if(!int.TryParse(vals[i],out n) || n<0 || n>=Options[i].Length){ok=false;break;}
-                    candidate[i]=n;
-                }
-                if(ok)Pick=candidate;
-            }
+            int[] candidate;
+            if(key=="profile_v1" && TryPicks(v,out candidate))Pick=candidate;
+            if(key.StartsWith("before.",StringComparison.Ordinal))stored[key.Substring(7)]=v;
         }
+        previous=Previous.Parse(stored);
     }
     internal void Save() {
         string tmp=Config+"."+Guid.NewGuid().ToString("N")+".tmp";
         File.WriteAllLines(tmp,new[]{"profile_v1="+string.Join(",",Pick),"reserve="+(Reserve?"1":"0"),
-            "details="+(Detailed?"1":"0"),"stripes="+(Stripes?"1":"0"),"effects="+(Effects?"1":"0"),"game="+Game}.Concat(Tune.Lines()),Encoding.UTF8);
+            "details="+(Detailed?"1":"0"),"stripes="+(Stripes?"1":"0"),"effects="+(Effects?"1":"0"),"game="+Game}.Concat(Tune.Lines())
+            .Concat(previous==null?Enumerable.Empty<string>():previous.Lines()),Encoding.UTF8);
         if(File.Exists(Config)) File.Replace(tmp,Config,null); else File.Move(tmp,Config);
     }
     static bool ExeName(string file) {

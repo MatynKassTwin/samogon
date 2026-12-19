@@ -24,7 +24,7 @@ internal sealed class App {
     Window w;
     Session s;
     bool updating, preview, running, preloading, warmCancel, repairing;
-    readonly Button[] nav=new Button[5], profiles=new Button[3], tabs=new Button[3];
+    readonly Button[] nav=new Button[5], profiles=new Button[Session.Presets.Length], tabs=new Button[3];
     readonly ComboBox[] fields=new ComboBox[8];
     readonly string[] pages={"Home","Graphics","Advanced","Data","Guide"}, labels={"Запуск","Графика","Параметры","Данные","Справка"};
     int category;
@@ -202,9 +202,10 @@ internal sealed class App {
             nav[i]=new Button {Style=(Style)w.FindResource("NavButton"),Content=row,Height=46,Margin=new Thickness(0,0,0,5)};
             nav[i].Click+=delegate{Show(idx);};Find<StackPanel>("Menu").Children.Add(nav[i]);
         }
-        string[] desc={"720p   ·   ChanceFrame 2×","864p   ·   ChanceFrame 3×","624p   ·   ChanceFrame 2×"};
-        string[] tip={"Масштаб 2/3 и снижение детализации текстур на один уровень.","Масштаб 80% и две промежуточные картинки. Больше нагрузка на GPU.","Масштаб 58%, меньше памяти под текстуры, резерв для системы."};
-        for(int i=0;i<3;i++){
+        string[] desc={"720p   ·   2×","864p   ·   3×","624p   ·   2×","544p   ·   2×"};
+        string[] tip={"Масштаб 2/3 и снижение детализации текстур на один уровень.","Масштаб 80% и две промежуточные картинки. Больше нагрузка на GPU.","Масштаб 58%, меньше памяти под текстуры, резерв для системы.",
+            "544p → эффекты 720p → экран 1080p. Снижает детализацию поверхностей, включает ChanceFrame 2× и быстрый кэш на системном диске. Прежние настройки можно вернуть в разделе «Графика»."};
+        for(int i=0;i<profiles.Length;i++){
             int idx=i;
             var p=new StackPanel();
             var line=new DockPanel();
@@ -212,7 +213,7 @@ internal sealed class App {
             DockPanel.SetDock(mark,Dock.Right);line.Children.Add(mark);
             line.Children.Add(new TextBlock {Text=Session.Names[i],FontSize=17,FontWeight=FontWeights.SemiBold});
             p.Children.Add(line);p.Children.Add(new TextBlock{Text=desc[i],FontSize=12.5,Foreground=Color("#B4BBC7"),Margin=new Thickness(0,7,0,0),TextTrimming=TextTrimming.CharacterEllipsis});
-            var b=profiles[i]=new Button{Style=(Style)w.FindResource("ProfileButton"),Content=p,ToolTip=tip[i],Height=90,Padding=new Thickness(13,10,13,10),Margin=new Thickness(i==0?0:5,0,i==2?0:5,0)};
+            var b=profiles[i]=new Button{Style=(Style)w.FindResource("ProfileButton"),Content=p,ToolTip=tip[i],Height=90,Padding=new Thickness(12,9,12,9),Margin=new Thickness(i==0?0:4,0,i==profiles.Length-1?0:4,0)};
             b.Click+=delegate { Choose(idx); };
             Find<Panel>("Profiles").Children.Add(b);
         }
@@ -242,6 +243,9 @@ internal sealed class App {
             c.Click+=delegate{if(!updating){if(c==C("GpuProfile"))s.Detailed=c.IsChecked==true;else if(c==C("Stripes"))s.Stripes=c.IsChecked==true;else s.Reserve=c.IsChecked==true;Refresh(true);}};
         }
         ActionFor("Edit",()=>Show(1)); ActionFor("Reset",()=>Choose(0));
+        ActionFor("UndoVideo",delegate{
+            if(!running&&s.CanUndo){s.UndoVideo();ShowGroup(category);Refresh(true);}
+        });
         ActionFor("Pick",PickGame);ActionFor("Run",Run);
         var cacheMode=Find<ComboBox>("CacheMode");
         cacheMode.ItemsSource=Tuning.All[CacheIndex].Items;
@@ -348,11 +352,13 @@ internal sealed class App {
         if(!Session.ValidExe(dlg.FileName))throw new IOException("Выберите основной 64-разрядный файл игры.");
         s.Game=dlg.FileName; Refresh(true);
     }
-    void Choose(int n) {if(!running){s.Preset(n);Refresh(true);}}
+    void Choose(int n) {if(!running){s.Preset(n);ShowGroup(category);Refresh(true);}}
     void Refresh(bool persist) {
         updating=true;
         try {
             int match=s.Matching, scale=s.Pick[0];
+            Find<Border>("UndoCard").Visibility=s.CanUndo?Visibility.Visible:Visibility.Collapsed;
+            B("UndoVideo").IsEnabled=!running&&s.CanUndo;
             for(int i=0;i<profiles.Length;i++){
                 profiles[i].Tag=match==i?"active":"";
                 ((DockPanel)((StackPanel)profiles[i].Content).Children[0]).Children[0].Visibility=match==i?Visibility.Visible:Visibility.Hidden;
@@ -595,6 +601,7 @@ internal sealed class App {
     }
     void Preview(string dest){
         Directory.CreateDirectory(dest);
+        s.UndoVideo();
         w.ShowInTaskbar=false;w.ShowActivated=false;w.WindowStartupLocation=WindowStartupLocation.Manual;w.Left=-12000;w.Top=-12000;w.Show();
         for(int i=0;i<128;i++){
             bool active=Harbor.Visible((i&1)!=0,(i&2)!=0,(i&4)!=0,(i&8)!=0,(i&16)!=0,(i&32)!=0,(i&64)!=0);
@@ -637,6 +644,16 @@ internal sealed class App {
                 }
             }
             // Synthetic snapshots exercise both widths without launching the title.
+            // Exercise the new profile and real undo button in both window sizes.
+            var before=s.Pick.ToArray();
+            var advanced=s.Tune.Pick.ToArray();
+            s.Pick[0]=4;var expected=s.Pick.ToArray();
+            Show(0);profiles[Session.GTX].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if(s.Matching!=Session.GTX || !s.CanUndo)throw new Exception("Card profile");
+            Snapshot(dest,"GTX"+j);Show(1);Snapshot(dest,"Undo"+j);
+            B("UndoVideo").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if(s.CanUndo || !s.Pick.SequenceEqual(expected) || !s.Tune.Pick.SequenceEqual(advanced))throw new Exception("Undo card profile");
+            s.Pick=before;
             live=new LiveProgress();running=true;Refresh(false);Show(0);
             live.Feed("in earlier runs are queued listed=12000 queued=12000 quad_mask_variants=200\n"+
                 "host: 30.0 fps, 33.3 ms/frame (copies), 14 draws/frame (4700 being made)\n",0);

@@ -93,6 +93,53 @@ internal static class SessionTests {
         File.WriteAllText(s.WarmLog,end.Replace("222","0")+"0");
         Check(s.PreloadStatus(0,false).Contains("Нет эффектов"),"no work");
     }
+    static void CardProfile(Session s){
+        var test=new Session(s.Root);
+        test.Game=s.Game;
+        test.Preset(2);test.Detailed=true;test.Stripes=true;test.Effects=false;
+        test.Tune.Read("opt.SAMOGON_HEAPS","balanced");
+        test.Tune.Read("opt.MOUSE_SENS","1");
+        var before=test.Pick.ToArray();
+        var advanced=test.Tune.Pick.ToArray();
+        test.Preset(Session.GTX);
+        var env=test.Plan().EnvironmentVariables;
+        Check(test.Matching==Session.GTX&&test.CanUndo&&test.Stripes&&!test.Effects&&!test.Detailed&&!test.Reserve,"GTX mode");
+        Check(test.LowPost && env["SAMOGON_HEAPS"]=="compact"&&env["SAMOGON_STABILITY"]=="clean"&&
+            env["SAMOGON_SHADER_CACHE"]=="full"&&env["SAMOGON_FADES"]=="defer"&&env["LARP_KEPT_MIPS_MB"]=="64","advanced profile");
+        test.Preset(Session.GTX);test.Save();
+        var load=new Session(s.Root);load.Load();
+        Check(load.Matching==Session.GTX&&load.CanUndo,"recover previous options after restart");
+        load.Tune.Read("opt.SAMOGON_HEAPS","classic");
+        Check(load.Matching==-1,"manual change to card mode");
+        load.Tune.Read("opt.LANGUAGE","en");load.Preset(1);
+        Check(load.Plan().EnvironmentVariables["SAMOGON_HEAPS"]=="classic"&&
+            load.Plan().EnvironmentVariables["SAMOGON_SHADER_CACHE"]=="package","don't overwrite manual changes on exit");
+        load.Tune.Read("opt.SAMOGON_HEAPS","compact");
+        load.Preset(0);
+        Check(load.Plan().EnvironmentVariables["SAMOGON_HEAPS"]=="compact","overlay lifted once");
+        load.Save();load=new Session(s.Root);load.Load();load.UndoVideo();
+        int language=Array.FindIndex(Tuning.All,d=>d.Key=="LANGUAGE");
+        advanced[language]=Array.IndexOf(Tuning.All[language].Values,"en");
+        Check(load.Pick.SequenceEqual(before)&&load.Tune.Pick.SequenceEqual(advanced)&&load.Reserve&&
+            load.Detailed&&!load.CanUndo&&load.Stripes&&!load.Effects,"restore only video");
+        load.Save();
+        Check(!File.ReadAllLines(load.Config).Any(line=>line.StartsWith("before.")),"drop saved snapshot after undo");
+        load.Preset(Session.GTX);
+        load.Preset(0);
+        load.Tune.Read("opt.SAMOGON_HEAPS","classic");
+        load.Preset(Session.GTX);
+        load.Preset(Session.GTX);
+        load.UndoVideo();
+        Check(load.Matching==0 && load.Plan().EnvironmentVariables["SAMOGON_HEAPS"]=="classic","restore most recent profile before re-entering");
+        test.Save();
+        File.AppendAllText(test.Config,"before.opt.SAMOGON_HEAPS=invalid\r\n",Encoding.UTF8);
+        load=new Session(s.Root);load.Load();Check(!load.CanUndo&&load.Matching==Session.GTX,"reject damaged snapshot");
+        test.Save();
+        File.WriteAllLines(test.Config,File.ReadAllLines(test.Config).Where(l=>!l.StartsWith("before.profile_v1=")),Encoding.UTF8);
+        load=new Session(s.Root);load.Load();Check(!load.CanUndo,"reject incomplete snapshot");
+        s.Save();
+        Console.WriteLine("PASS GTX 1660, advanced video settings, manual overrides and undo across restarts");
+    }
     static void CheckOutput(Session s) {
         int post=Array.FindIndex(Tuning.All,k=>k.Key=="SAMOGON_COMPOSITE");
         int cubic=Array.FindIndex(Tuning.All,k=>k.Key=="SAMOGON_CUBIC");
@@ -402,7 +449,7 @@ internal static class SessionTests {
             Directory.CreateDirectory(Path.Combine(test,@"bin\shader-replace-softrt"));
             Environment.SetEnvironmentVariable("LARP_UNEXPECTED_TEST_KEY","sample");
             Environment.SetEnvironmentVariable("SAMOGON_UNEXPECTED_TEST_KEY","sample");
-            CheckOutput(s); Matrix(s); Preload(s); Files(s); TuningOptions(s); LiveChecks(); LiveProgressSceneTests.Run();
+            CheckOutput(s); Matrix(s); Preload(s); CardProfile(s); Files(s); TuningOptions(s); LiveChecks(); LiveProgressSceneTests.Run();
             Console.WriteLine("PASS "+checks+" checks"); return 0;
         }catch(Exception ex){Console.Error.WriteLine(ex.GetType().Name+" "+ex.Message);return 1;}
     }
