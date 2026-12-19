@@ -165,12 +165,52 @@ def check_flashes(w):
     print("PASS isolated white/colour flashes, persistent lights, recovery, motion, borders and cuts")
 
 
+def check_blocks(w):
+    base = [gray(.125)] * N
+    still = [(0., 0.)] * N
+    at = W * 9 + 12
+    block = [at, at + 1, at + W, at + W + 1]
+    depth = [.25] * N
+
+    def draw(pix, prev=base, motion=still, zn=depth, reuse=3, inverted=1):
+        return w.apply(pix, zn, motion, prev, reuse=reuse, strength=.44, inverted=inverted)
+
+    for spike in [(0., 8., 0., .5), (8., 0., 8., .5), gray(50.), (7., .6, .1, .5)]:
+        pix = base.copy()
+        for i in block:
+            pix[i] = spike
+        once = draw(pix)
+        assert all(max(abs(c - .125) for c in once[i][:3]) < .033 for i in block), [once[i] for i in block]
+        assert all(p == base[i] for i, p in enumerate(once) if i not in block)
+        assert draw(pix, prev=once) == draw(pix, prev=once, reuse=1)
+        assert all(max(abs(c - .125) for c in draw(base, prev=once)[i][:3]) < .01 for i in block)
+        assert draw(pix, zn=[.75] * N, inverted=0) == once
+        # Reject a camera cut, invalid reprojection, motion or mixed depths.
+        assert draw(pix, reuse=2) == draw(pix, reuse=0)
+        for args in (dict(prev=[gray(.125, .04)] * N), dict(motion=[(7., 0.)] * N)):
+            assert draw(pix, **args) == draw(pix, reuse=1, **args)
+        for bad in [at - W, at + 1, at + W + 2]:
+            z = depth.copy()
+            z[bad] = .03125
+            assert draw(pix, zn=z) == draw(pix, zn=z, reuse=1)
+        # 2x3 neon, 3x2 patch, a line and border blocks must survive.
+        for patch in (block + [at + 2, at + 2 + W], block + [at + 2 * W, at + 2 * W + 1],
+                      [at + j * W for j in range(6)], [at + j for j in range(5)],
+                      [1, 2, W+1, W+2], [i - 8 * W for i in block]):
+            wide = base.copy()
+            for i in patch:
+                wide[i] = spike
+            assert draw(wide) == draw(wide, reuse=1), patch
+    print("PASS 2x2 colour blocks, persistent lights, input depth, broad highlights and edges")
+
+
 def main():
     w = Stabilize()
     try:
         w.setup_filter((ROOT / "samogon_hdr.hlsl").read_text() + "\n" + (ROOT / "stabilize.hlsl").read_text())
         check_filter(w)
         check_flashes(w)
+        check_blocks(w)
     finally:
         w.close()
 

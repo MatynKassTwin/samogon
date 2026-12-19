@@ -69,6 +69,34 @@ def check_corrupt(warp):
                    for p in out for q, a in zip(p, normal)), normal
 
 
+def check_colour(cubic):
+    # Output x=2 samples at 1.375. The outer green samples used to turn
+    # a neutral edge purple. Check both orientations and more than one hue.
+    dark, light = (0.,) * 3, (1.,) * 3
+    for tint in ((0., 8., 0.), (6., 0., 6.), (0., 0., 7.), (16., 16., 0.)):
+        for vertical in [False, True]:
+            for k in (0.25, 1.0, 4.0):
+                src = [tuple(k * v for v in (tint, light, dark, tint)[y if vertical else x])
+                       for y in range(4) for x in range(4)]
+                # Padding the input to six and output to eight keeps 0.75
+                # as the exact step independent of the other dimension.
+                if vertical:
+                    buf = src + [src[-1]] * 8
+                    out = cubic.apply(2, buf, (4, 6, 4, 8))
+                    edge = out[2 * 4 + 1]
+                else:
+                    buf = [sample for j in range(4) for sample in src[j*4:j*4+4] + [src[j*4 + 3]] * 2]
+                    out = cubic.apply(2, buf, (6, 4, 8, 4))
+                    edge = out[8 + 2]
+                assert max(abs(c - k * .625) for c in edge[:3]) < .002, (tint, vertical, k, edge)
+                assert edge[3] == 1.
+    # No desaturation for 1:1, including ramps, coloured signs and black.
+    src = [(i / 16., (i % 3) * .75, (i % 5) * 4.) for i in range(23 * 19)]
+    out = cubic.apply(2, src, (23, 19, 23, 19))
+    assert all(v[:3] == rgb for v, rgb in zip(out, src))
+    print("PASS 24 tinted HDR edges and 437 identity pixels")
+
+
 def check_tiles(cubic):
     def weights(t):
         return [.5 * (2*t*t - t - t**3), .5 * (2 - 5*t*t + 3*t**3),
@@ -107,6 +135,7 @@ if __name__ == "__main__":
     try:
         driver.setup_cubic(common + (base / "chancescale_cubic.hlsl").read_text(encoding="utf-8-sig"))
         check_tiles(driver)
+        check_colour(driver)
         check_corrupt(driver)
     finally:
         driver.close()

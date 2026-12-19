@@ -47,6 +47,9 @@ void CSCubic(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 gr
     int2 base = clamp(int2(floor(p)) - first - 1, 0, int2(span) - 4);
     float4 wx = weights(frac(p.x)), wy = weights(frac(p.y));
     float3 rgb = 0.0, lo = 0.0, hi = 0.0;
+#ifdef SAMOGON_CLEAN_HDR
+    float3 centre[4];
+#endif
     [unroll] for (int y = 0; y < 4; ++y)
     {
         float3 row = 0.0;
@@ -54,10 +57,27 @@ void CSCubic(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 gr
         {
             float3 c = tile[(base.y + y) * 19 + base.x + x];
             row += wx[x] * c;
+#ifdef SAMOGON_CLEAN_HDR
+            if (x >= 1 && x <= 2 && y >= 1 && y <= 2)
+                centre[(y - 1) * 2 + x - 1] = c;
+#endif
             if (x == 1 && y == 1) { lo = c; hi = c; }
             else if (x >= 1 && x <= 2 && y >= 1 && y <= 2) { lo = min(lo, c); hi = max(hi, c); }
         }
         rgb += wy[y] * row;
     }
-    Out[id.xy] = float4(clamp(rgb, lo, hi), 1.0);
+    float3 bounded = clamp(rgb, lo, hi);
+#ifdef SAMOGON_CLEAN_HDR
+    // A very bright colour outside the central box can carve its complement
+    // into an otherwise neutral edge through the negative cubic weights.
+    // Constrain the hue excursion, preserving ordinary luminance sharpening.
+    float2 t = frac(p);
+    float3 linearRgb = lerp(lerp(centre[0], centre[1], t.x), lerp(centre[2], centre[3], t.x), t.y);
+    float3 diff = bounded - linearRgb;
+    float shift = max(diff.r, max(diff.g, diff.b)) - min(diff.r, min(diff.g, diff.b));
+    float3 rangeRgb = max(abs(lo), abs(hi));
+    float level = max(0.06, max(rangeRgb.r, max(rangeRgb.g, rangeRgb.b)));
+    bounded = lerp(bounded, linearRgb, smoothstep(0.10 * level, 0.24 * level, shift));
+#endif
+    Out[id.xy] = float4(bounded, 1.0);
 }

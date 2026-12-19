@@ -22,6 +22,60 @@ float peak3(float3 x)
     return max(x.r, max(x.g, x.b));
 }
 
+// A coarse shading block can flash as a 2x2 square. Look for an exact
+// isolated square only after the history has already ruled out a cut,
+// an unreliable reprojection or a fast pan. Thin edges remain untouched.
+float4 block_outlier(int2 at, float z, float threshold, float3 oldRgb)
+{
+    int2 last = int2(size) - 1;
+    int2 dir = int2(0, 0);
+    bool valid = true;
+    [unroll] for (int k = 0; k < 4; ++k)
+    {
+        int2 off = k < 2 ? int2(k * 2 - 1, 0) : int2(0, k * 2 - 5);
+        float3 v = Scene.Load(int3(at + off, 0)).rgb;
+        valid = valid && !BadHalf(v);
+        if (peak3(v) > threshold) dir += off;
+    }
+    // One bright neighbour on each axis, plus a bright diagonal.
+    int2 origin = at + min(dir, 0);
+    float4 answer = 0.0;
+    [branch] if (valid && all(dir != 0) && all(origin >= 2) && all(origin + 3 <= last))
+    {
+        float3 corner = Scene.Load(int3(at + dir, 0)).rgb;
+        valid = !BadHalf(corner) && peak3(corner) > threshold;
+
+        [loop] for (int j = 1; j < 4; ++j)
+        {
+            float raw = Depth.Load(int3(at + int2(j & 1, j >> 1) * dir, 0));
+            if (!(raw >= 0.0 && raw <= 1.0) ||
+                abs(sqrt(saturate(inverted ? raw : 1.0 - raw)) - z) > max(0.00006, 0.055 * z)) valid = false;
+        }
+
+        // Include all eight surrounding edge neighbours. One extra hot texel
+        // disqualifies a broader light or a line. Reject a foreground step, too.
+        float3 lo = 65504.0, hi = -65504.0;
+        [loop] for (int i = 0; i < 8; ++i)
+        {
+            int side = (i & 2) != 0 ? 2 : -1;
+            int2 off = i < 4 ? int2(i & 1, side) : int2(side, i & 1);
+            int2 pos = at + dir * off;
+            float3 c = Scene.Load(int3(pos, 0)).rgb;
+            float raw = Depth.Load(int3(pos, 0));
+            float altZ = inverted ? raw : 1.0 - raw;
+            if (BadHalf(c) || !(raw >= 0.0 && raw <= 1.0) ||
+                abs(sqrt(saturate(altZ)) - z) > max(0.00006, 0.055 * z)) valid = false;
+            lo = min(lo, c);
+            hi = max(hi, c);
+        }
+        float3 mid = (lo + hi) * 0.5;
+        float ref = max(0.025, peak3(abs(mid)));
+        bool quiet = peak3(hi - lo) < 0.55 * ref && peak3(abs(oldRgb - mid)) < 0.16 * ref;
+        answer = float4(mid, valid && quiet ? 1.0 : 0.0);
+    }
+    return answer;
+}
+
 void stabilize_history(int2 at, inout float3 current, float z)
 {
     if ((flags & 1u) == 0 || z < 0.0) return;
@@ -83,6 +137,19 @@ void stabilize_history(int2 at, inout float3 current, float z)
             float keep = min(0.48, 0.24 * ref / max(isolation, 0.001));
             current = lerp(mid, current, keep);
             return;
+        }
+        float threshold = max(0.35, 3.5 * peak3(abs(oldRgb)));
+        [branch] if (peak > threshold && spread > 0.5 * peak && all(at >= 2) && all(at + 2 <= last))
+        {
+            float4 candidate = block_outlier(at, z, threshold, oldRgb);
+            if (candidate.w > 0.0)
+            {
+                float3 block = candidate.rgb;
+                float blockRef = max(0.025, peak3(abs(block)));
+                float delta = max(0.001, peak3(abs(current - block)));
+                current = lerp(block, current, min(0.48, 0.24 * blockRef / delta));
+                return;
+            }
         }
     }
 
