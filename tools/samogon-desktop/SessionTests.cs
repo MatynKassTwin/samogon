@@ -63,6 +63,22 @@ internal static class SessionTests {
         Check(s.PreloadStatus(2,false).Contains("код 2"),"preload failure");
         File.WriteAllText(s.WarmLog,end+"0 local_complete=false\r\n");
         Check(s.PreloadStatus(0,false).Contains("неполная"),"partial local copy");
+        bool repair;
+        s.PreloadStatus(0,false,false,out repair);Check(!repair,"old logs do not request repair");
+        const string hole="Samogon: local PSO copy finished entries=76221 reused=0 written_shards=256 missing=253 rejected=253 mib=2697 ms=760988\r\n";
+        const string partial=hole+end+"0 local_complete=false\r\n";
+        File.WriteAllText(s.WarmLog,partial);
+        s.PreloadStatus(0,false,false,out repair);Check(repair,"validated index has holes");
+        s.PreloadStatus(0,true,false,out repair);Check(!repair,"never restart after stop");
+        s.PreloadStatus(0,false,true,out repair);Check(!repair,"never repair twice");
+        s.PreloadStatus(2,false,false,out repair);Check(!repair,"skip on failure");
+        foreach(var skip in new[]{
+            partial.Replace("253","0"),partial.Replace("253","4097"),partial.Replace("rejected=253","rejected=252"),
+            partial.Replace("local_complete=false","local_complete=true"),partial.Replace("blobs_not_written=0","blobs_not_written=3"),
+            end+"0 local_complete=false\r\n"+hole}){
+            File.WriteAllText(s.WarmLog,skip);
+            s.PreloadStatus(0,false,false,out repair);Check(!repair,"no repair for capacity or invalid counters");
+        }
         var live=new LiveProgress();
         live.Feed("Samogon: local PSO copy shards=0 total=256\n",0);
         Check(live.Fraction==0,"starting copy");

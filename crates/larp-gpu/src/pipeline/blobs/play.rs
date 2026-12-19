@@ -412,6 +412,7 @@ struct Stats {
     kept: usize,
     rebuilt: usize,
     missing: usize,
+    rejected: usize,
     bytes: u64,
     occupied: u64,
 }
@@ -451,6 +452,7 @@ fn prepare_shard(dir: &Path, folder: &Path, prefix: &str, stats: &mut Stats) -> 
     list.extend_from_slice(&0u32.to_le_bytes());
     let mut blobs = Vec::with_capacity(keys.len());
     let mut fresh = 0usize;
+    let mut rejected = 0usize;
     for (k, current) in keys {
         let same = prior.as_mut().and_then(|(file, old)| {
             let item = *old.get(&k)?;
@@ -471,6 +473,7 @@ fn prepare_shard(dir: &Path, folder: &Path, prefix: &str, stats: &mut Stats) -> 
                 }
                 None => {
                     stats.missing += 1;
+                    rejected += 1;
                     continue;
                 }
             },
@@ -484,6 +487,9 @@ fn prepare_shard(dir: &Path, folder: &Path, prefix: &str, stats: &mut Stats) -> 
     if blobs.is_empty() {
         return Ok(());
     }
+    // Only recommend a second pass for holes the next preload can
+    // actually see in a non-empty index, never for a size/disk limit.
+    stats.rejected += rejected;
     stats.entries += blobs.len();
     stats.bytes += cost;
     if fresh == 0
@@ -557,6 +563,7 @@ pub(super) fn preload(dir: &Path) -> bool {
                 reused = stats.kept,
                 written_shards = stats.rebuilt,
                 missing = stats.missing,
+                rejected = stats.rejected,
                 mib = stats.bytes >> 20,
                 ms = began.elapsed().as_millis() as u64,
                 "Samogon: local PSO copy finished"
@@ -684,7 +691,7 @@ mod tests {
         fs::write(&file, original).unwrap();
         fs::remove_file(target.join("01")).unwrap();
         let first = build(&dir, &s.0).unwrap();
-        assert_eq!((first.entries, first.missing), (2, 1));
+        assert_eq!((first.entries, first.missing, first.rejected), (2, 1, 1));
         let normal = Reader::open(&dir, target.clone(), false).unwrap();
         assert!(normal.recheck.is_empty());
 
@@ -706,10 +713,18 @@ mod tests {
         assert!(matches!(super::super::read(&store, A), super::super::Found::Damaged));
         super::super::write(&dir, A, b"restored", true);
         let retry = build(&dir, &s.0).unwrap();
-        assert_eq!((retry.missing, retry.rebuilt, retry.kept), (0, 1, 2));
+        assert_eq!((retry.missing, retry.rebuilt, retry.kept, retry.rejected), (0, 1, 2, 0));
         let clean = Reader::open(&dir, target, true).unwrap();
         assert!(clean.recheck.is_empty());
         assert_eq!(clean.read(key(A).unwrap()).unwrap().as_ref(), b"restored");
+    }
+
+    #[test]
+    fn a_full_destination_is_not_a_repair_request() {
+        let (_s, dir, target) = sample();
+        let mut stats = Stats { occupied: MAX_ALL + MAX_FILE, ..Stats::default() };
+        prepare_shard(&dir, &target, "01", &mut stats).unwrap();
+        assert_eq!((stats.missing, stats.rejected), (2, 0));
     }
 
     #[test]

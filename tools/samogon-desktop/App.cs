@@ -23,7 +23,7 @@ namespace Samogon {
 internal sealed class App {
     Window w;
     Session s;
-    bool updating, preview, running, preloading, warmCancel;
+    bool updating, preview, running, preloading, warmCancel, repairing;
     readonly Button[] nav=new Button[5], profiles=new Button[3], tabs=new Button[3];
     readonly ComboBox[] fields=new ComboBox[8];
     readonly string[] pages={"Home","Graphics","Advanced","Data","Guide"}, labels={"Запуск","Графика","Параметры","Данные","Справка"};
@@ -330,7 +330,7 @@ internal sealed class App {
         bool full=cache.SelectedIndex==2;
         T("LocalSpace").Text=!local?"Все данные остаются рядом с движком.":
             s.Plan().EnvironmentVariables["SAMOGON_SHADER_DIR"]==null?"Системный кэш недоступен. Проверьте, есть ли 8 ГиБ свободного места.":
-            full?"Шейдеры до 2 ГиБ, эффекты до 3 ГиБ. Первое копирование с HDD может занять несколько минут.":
+            full?"Шейдеры до 2 ГиБ, эффекты до 3 ГиБ. Первое копирование с HDD может занять 15 минут и дольше. Если часть эффектов повреждена, движок откроется повторно.":
             "До 2 ГиБ на системном диске для быстрого чтения шейдеров.";
         B("Preload").IsEnabled=!running&&available&&problem==null;
         T("WarmNote").Text=running?(preloading?"Ход прогрева виден в разделе «Запуск».":"Сначала закройте игру."):
@@ -455,7 +455,7 @@ internal sealed class App {
         }
         StartSession(false);
     }
-    void StartSession(bool warm){
+    void StartSession(bool warm,bool repair=false){
         string msg=s.Problem();if(msg!=null)throw new IOException(msg);
         if(warm&&!s.CanPreload)throw new IOException("Сначала запустите игру, чтобы собрать список эффектов.");
         if(s.Running())throw new IOException("Игра уже запущена из этого пакета.");
@@ -474,7 +474,7 @@ internal sealed class App {
         if(!warm)s.Save();
         var plan=warm?s.PreloadPlan():s.Plan();
         proc=Process.Start(plan);
-        preloading=warm;warmCancel=false;stop=null;stopMissed=false;
+        preloading=warm;repairing=warm&&repair;warmCancel=false;stop=null;stopMissed=false;
         closeId=plan.EnvironmentVariables[Session.CloseId];
         live=new LiveProgress();elapsed.Restart();running=true;
         Refresh(false);Show(0);timer.Start();
@@ -483,6 +483,7 @@ internal sealed class App {
     string WarmSummary(){
         if(warmCancel)return "Ожидаем остановки прогрева…";
         if(live.Blocks>=0)return "Копируем эффекты на системный диск…";
+        if(repairing)return "Повторно проверяем пропущенные эффекты…";
         return live.Phase==LiveProgress.Stage.Menu?"Записываем готовые данные в кэш…":"Движок закроется автоматически.";
     }
     static readonly Brush NormalMeter=Color("#67D7AC");
@@ -501,6 +502,7 @@ internal sealed class App {
         if(!running||w.WindowState==WindowState.Minimized)return;
         var time=elapsed.Elapsed;
         string title=preloading?(warmCancel?"Завершение":live.Blocks>=0?"Копирование эффектов":live.Phase==LiveProgress.Stage.Menu?"Запись кэша":"Прогрев шейдеров"):live.Title;
+        if(preloading&&repairing&&!warmCancel)title="Восстановление кэша";
         bool home=Find<StackPanel>("Home").Visibility==Visibility.Visible;
         T("State").Text=preloading?"Прогрев шейдеров":"Движок запущен";
         T("FooterTitle").Text=home&&!preloading?"Текущий сеанс":title;
@@ -519,7 +521,9 @@ internal sealed class App {
         T("MetricA").Text=values[0];T("ValueA").Text=values[1];
         T("MetricB").Text=values[2];T("ValueB").Text=values[3];
         T("MetricC").Text=values[4];T("ValueC").Text=values[5];
-        T("LiveHint").Text=preloading?"Идёт подготовка ранее встреченных эффектов. Игра использует отдельную папку данных.":live.Hint(time.TotalSeconds);
+        T("LiveHint").Text=!preloading?live.Hint(time.TotalSeconds):repairing?
+            "Некоторые эффекты не прошли проверку. Движок один раз пересоберёт их и обновит копию.":
+            "Идёт подготовка ранее встреченных эффектов. Игра использует отдельную папку данных.";
         bool show=!preloading && stop==null && live.HaveCounters(time.TotalSeconds);
         Find<FrameworkElement>("Gauges").Visibility=show?Visibility.Visible:Visibility.Collapsed;
         if(show){
@@ -540,12 +544,19 @@ internal sealed class App {
     void Poll(){
         if(!running)return;
         if(proc.HasExited){
+            bool blockRepair=repairing||stop!=null||stopMissed;
             timer.Stop();int exit=proc.ExitCode;proc.Dispose();proc=null;closeId=null;stop=null;stopMissed=false;
             bool warm=preloading;
             running=preloading=false;elapsed.Stop();live=null;Refresh(false);
             if(w.WindowState==WindowState.Minimized)w.WindowState=WindowState.Normal;
             if(warm){
-                var result=s.PreloadStatus(exit,warmCancel);
+                bool retry;
+                var result=s.PreloadStatus(exit,warmCancel,blockRepair,out retry);
+                if(retry && s.Tune.Pick[CacheIndex]==2 && s.Plan().EnvironmentVariables["SAMOGON_SHADER_DIR"]!=null){
+                    StartSession(true,true);
+                    ShowLive();
+                    return;
+                }
                 Show(3);
                 T("FooterTitle").Text=result;
                 T("FooterText").Text="Журнал прогрева   ·   preload.log";
@@ -634,6 +645,9 @@ internal sealed class App {
             if(B("Preload").IsEnabled || !B("Run").IsEnabled || T("PlayLabel").Text!="Остановить" || T("LiveTitle").Text!="Прогрев шейдеров")
                 throw new Exception("Preload controls");
             Snapshot(dest,"Preload"+j);
+            repairing=true;ShowLive();
+            if(T("LiveTitle").Text!="Восстановление кэша" || !T("LiveHint").Text.Contains("один раз"))throw new Exception("Recovery status");
+            Snapshot(dest,"Recovery"+j);repairing=false;
             stop=new Session.PendingStop(Guid.NewGuid().ToString("N"),0);
             Refresh(false);ShowLive();
             if(B("Run").IsEnabled || !T("FooterText").Text.Contains("автоматически"))throw new Exception("Stop queued");

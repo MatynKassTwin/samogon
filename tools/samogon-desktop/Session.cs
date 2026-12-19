@@ -195,6 +195,11 @@ internal sealed class Session {
     // A close request also exits cleanly. The success marker from *this*
     // launch, not its exit code alone, tells us the writer really drained.
     internal string PreloadStatus(int code,bool cancelled) {
+        bool repair;
+        return PreloadStatus(code,cancelled,true,out repair);
+    }
+    internal string PreloadStatus(int code,bool cancelled,bool blockRepair,out bool repair) {
+        repair=false;
         if(code!=0)return "Ошибка прогрева · код "+code;
         try {
             using(var stream=File.Open(WarmLog,FileMode.Open,FileAccess.Read,FileShare.ReadWrite)){
@@ -204,7 +209,19 @@ internal sealed class Session {
                     var row=Regex.Match(text,@"pipelines: preload done, leaving\b[^\r\n]*\bmade=(\d+)\b[^\r\n]*\bblobs_not_written=(\d+)\b[^\r\n]*");
                     if(row.Success){
                         if(row.Groups[2].Value!="0")return "Часть кэша не успела записаться";
-                        if(row.Value.Contains("local_complete=false"))return "Копия на SSD неполная";
+                        if(row.Value.Contains("local_complete=false")){
+                            // Reopen the engine at most once, after it has published a checked
+                            // index. A capacity limit or an unrelated I/O failure is not repairable.
+                            if(!cancelled && !blockRepair && row.Groups[1].Value!="0"){
+                                var copy=Regex.Match(text,@"Samogon: local PSO copy finished\b[^\r\n]*\bmissing=(\d+)\b[^\r\n]*\brejected=(\d+)\b");
+                                int missing,rejected;
+                                repair=copy.Success && copy.Index<row.Index &&
+                                    int.TryParse(copy.Groups[1].Value,out missing) &&
+                                    int.TryParse(copy.Groups[2].Value,out rejected) &&
+                                    rejected>0 && missing==rejected && rejected<=4096;
+                            }
+                            return "Копия на SSD неполная";
+                        }
                         return row.Groups[1].Value=="0"?"Нет эффектов для прогрева":"Прогрев завершён";
                     }
                 }
