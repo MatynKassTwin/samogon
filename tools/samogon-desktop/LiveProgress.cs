@@ -15,7 +15,27 @@ internal sealed class LiveProgress {
     internal string Generator="";
     internal double Fps, Calls;
     internal bool Paired;
+    internal int Busy=-1, LocalUsed=-1, Budget=-1, Slow=-1;
+    internal double Longest=-1;
+    int pendingSlow=-1;
+    double pendingLongest=-1, pendingTime;
     double measured;
+    void ClearMetrics() {
+        Busy=LocalUsed=Budget=Slow=-1;
+        Longest=-1;
+    }
+    void DropTiming(){
+        pendingSlow=-1;pendingLongest=-1;
+    }
+    internal bool HaveCounters(double now){
+        return IsLive(now) && (Busy>=0 || Budget>0 || Longest>=0);
+    }
+    internal string VramText { get {
+        return Budget>0?Count(LocalUsed)+" / "+Count(Budget):"—";
+    }}
+    internal string StallText { get {
+        return Longest>=0?RateText(Longest)+" мс"+(Slow>0?"  ·  ×"+Slow:""):"—";
+    }}
     bool skipPair, phasesBuilt, upscaled;
     double candidate;
     string tail="";
@@ -26,6 +46,9 @@ internal sealed class LiveProgress {
     static readonly Regex Queue=new Regex(@"in earlier runs are queued .*?\bqueued=(\d+)\s+quad_mask_variants=(\d+)");
     static readonly Regex Done=new Regex(@"\bmade=(\d+)");
     static readonly Regex Rate=new Regex(@"host: ([0-9.]+) fps, [0-9.]+ ms/frame.*? (\d+) draws/frame");
+    static readonly Regex Occupied=new Regex(@"the card about (\d{1,3})% busy\b");
+    static readonly Regex Card=new Regex(@"host:\s+card memory, the system's count: the card's own in use (\d{1,7}) MB of a budget of (\d{1,7}) MB\b");
+    static readonly Regex Timing=new Regex(@"host: times between presents over \d+ frames: .*?\blongest ([\d.]{1,10});.*?\bge100ms=(\d{1,6})\b");
     static readonly Regex Left=new Regex(@"\((\d+) being made\)");
     static readonly Regex Mode=new Regex(@"\b(ChanceFrame|MVFG|DLSS|FSR|DittoSR|XeSS) frame generation: on\b");
     static readonly Regex Present=new Regex(@"host: (ChanceFrame|MVFG): ([0-9.]+) Present calls/s, ([0-9.]+) title frames/s");
@@ -40,6 +63,7 @@ internal sealed class LiveProgress {
             long end=f.Length;
             if(end<offset) {
                 offset=0; tail=""; Phase=Stage.Starting;
+                ClearMetrics(); DropTiming(); measured=0;
                 Blocks=-1;TotalBlocks=LocalMiB=0;
                 Remaining=Planned=Completed=-1; Generator=""; Calls=Fps=0; Paired=skipPair=false;
                 phasesBuilt=upscaled=false; candidate=0;
@@ -111,10 +135,33 @@ internal sealed class LiveProgress {
             }
         }else if(line.Contains("frame generation: off")||line.Contains("no frame generation in this run")) {
             Generator="Выкл."; Paired=false; candidate=0;
+        }else if(line.Contains("host: times between presents over ")) {
+            DropTiming();
+            m=Timing.Match(line);
+            double ms;
+            if(m.Success && Number(m.Groups[1].Value,out ms) && int.TryParse(m.Groups[2].Value,out n)){
+                pendingTime=now;pendingLongest=ms;pendingSlow=n;
+            }
+        }else if(line.Contains("card memory, the system's count")) {
+            if((Phase!=Stage.Playing && candidate<=0) || now-measured>3)return;
+            m=Card.Match(line);
+            if(m.Success && int.TryParse(m.Groups[1].Value,out n) && int.TryParse(m.Groups[2].Value,out k) && k>0){
+                LocalUsed=n;Budget=k;
+            }
         }else if(line.Contains(" fps, ")) {
             m=Rate.Match(line);
             double fps;
-            if(!m.Success || !Number(m.Groups[1].Value,out fps) || !int.TryParse(m.Groups[2].Value,out k))return;
+            if(!m.Success || !Number(m.Groups[1].Value,out fps) || !int.TryParse(m.Groups[2].Value,out k)){
+                if(line.Contains("host: "))DropTiming();
+                return;
+            }
+            ClearMetrics();
+            if(pendingLongest>=0 && now-pendingTime<=3){
+                Longest=pendingLongest;Slow=pendingSlow;
+            }
+            DropTiming();
+            m=Occupied.Match(line);
+            if(m.Success && int.TryParse(m.Groups[1].Value,out n) && n<=100)Busy=n;
             m=Left.Match(line); Remaining=m.Success && int.TryParse(m.Groups[1].Value,out n)?n:-1;
             Paired=false; Calls=Fps=candidate=0;
             // Keep the 2,000-draw heavy gate. For the live panel only, also

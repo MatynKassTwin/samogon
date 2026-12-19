@@ -46,8 +46,8 @@
        <Border CornerRadius="14">
         <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
            <GradientStop Color="#EE151920" Offset="0"/>
-           <GradientStop Color="#C7151920" Offset=".31"/>
-           <GradientStop Color="#00151920" Offset=".6"/>
+           <GradientStop Color="#D7151920" Offset=".42"/>
+           <GradientStop Color="#00151920" Offset=".72"/>
         </LinearGradientBrush></Border.Background>
         <StackPanel Margin="26,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left">
          <StackPanel Orientation="Horizontal"><Rectangle Fill="#FF9068" Width="23" Height="2" Margin="0,2,9,0"/><TextBlock Name="HeroMode" Text="БАЛАНС" Foreground="#FF986F" FontSize="12" FontWeight="Bold"/></StackPanel>
@@ -79,6 +79,32 @@
          <StackPanel>
           <TextBlock Name="MetricC" Foreground="#ADB7C8" FontSize="13"/>
           <TextBlock Name="ValueC" FontSize="23" FontWeight="SemiBold" Margin="0,2,0,0"/>
+         </StackPanel>
+        </UniformGrid>
+        <UniformGrid Name="Gauges" Columns="3" Margin="0,13,0,0" Visibility="Collapsed">
+         <StackPanel Margin="0,0,14,0" ToolTip="Доля времени, когда видеокарта была занята.">
+          <TextBlock Text="Загрузка GPU" Foreground="#ADB7C8" FontSize="13"/>
+          <TextBlock Name="GPULevel" FontSize="16" FontWeight="SemiBold" Margin="0,2,0,5"/>
+          <Grid Height="3">
+           <Border Background="#373E4B" CornerRadius="1.5"/>
+           <Border Name="GPUFill" Background="#67D7AC" CornerRadius="1.5"/>
+          </Grid>
+         </StackPanel>
+         <StackPanel Margin="0,0,14,0" ToolTip="Занято видеопамяти процессом игры и доступный ему бюджет Windows. Бюджет меняется во время игры.">
+          <TextBlock Text="VRAM / бюджет, МиБ" Foreground="#ADB7C8" FontSize="13"/>
+          <TextBlock Name="VRAMLevel" FontSize="16" FontWeight="SemiBold" Margin="0,2,0,5"/>
+          <Grid Height="3">
+           <Border Background="#373E4B" CornerRadius="1.5"/>
+           <Border Name="VRAMFill" Background="#67D7AC" CornerRadius="1.5"/>
+          </Grid>
+         </StackPanel>
+         <StackPanel Margin="0,0,14,0" ToolTip="Максимальный интервал между кадрами игры. После знака × указано общее число интервалов от 100 мс в последнем замере. Полная шкала соответствует 100 мс.">
+          <TextBlock Text="Худший кадр" Foreground="#ADB7C8" FontSize="13"/>
+          <TextBlock Name="LagLevel" FontSize="16" FontWeight="SemiBold" Margin="0,2,0,5"/>
+          <Grid Height="3">
+           <Border Background="#373E4B" CornerRadius="1.5"/>
+           <Border Name="LagFill" Background="#67D7AC" CornerRadius="1.5"/>
+          </Grid>
          </StackPanel>
         </UniformGrid>
         <TextBlock Name="LiveHint" Foreground="#BAC2D0" FontSize="13" TextWrapping="Wrap" Margin="0,12,0,0"/>

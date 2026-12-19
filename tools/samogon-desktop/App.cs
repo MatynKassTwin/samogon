@@ -370,7 +370,7 @@ internal sealed class App {
             string gen=Session.Options[1][s.Pick[1]];
             T("HeroMode").Text=mode.ToUpperInvariant();
             T("HeroSize").Text=Session.Height[scale]+"p → 1080p";
-            T("HeroSub").Text=up+"   /   "+gen+(s.LowPost?"   /   Эффекты 720p":"");
+            T("HeroSub").Text=up+"  ·  "+gen+(s.LowPost?"  ·  Эффекты 720p":"");
             T("ImageNote").Text=Session.Sizes[scale]+(s.LowPost?" → 1280 × 720":"")+" → 1920 × 1080. "+(s.Cubic?"Кубический фильтр Catmull–Rom. ":"Апскейлер ChanceScale FAST. ")+
                 (s.Pick[1]==1||s.Pick[1]==2?"ChanceFrame экспериментальный. При шлейфах попробуйте MVFG.":"Генерация не повышает частоту расчёта игры.");
             T("GamePath").Text=preview?"Выбран 64-разрядный файл игры":(String.IsNullOrWhiteSpace(s.Game)?"Укажите основной EXE-файл":s.Game);
@@ -485,6 +485,18 @@ internal sealed class App {
         if(live.Blocks>=0)return "Копируем эффекты на системный диск…";
         return live.Phase==LiveProgress.Stage.Menu?"Записываем готовые данные в кэш…":"Движок закроется автоматически.";
     }
+    static readonly Brush NormalMeter=Color("#67D7AC");
+    static readonly Brush HighMeter=Color("#FF986F");
+    static readonly Brush AlertMeter=Color("#FF737E");
+    void Gauge(string name,string value,double fraction,Brush tint) {
+        T(name+"Level").Text=value;
+        var fill=Find<Border>(name+"Fill");
+        fraction=Math.Max(0,Math.Min(1,fraction));
+        var scale=fill.RenderTransform as ScaleTransform;
+        if(scale==null || scale.IsFrozen)fill.RenderTransform=new ScaleTransform(fraction,1);
+        else if(scale.ScaleX!=fraction)scale.ScaleX=fraction;
+        if(fill.Background!=tint)fill.Background=tint;
+    }
     void ShowLive(){
         if(!running||w.WindowState==WindowState.Minimized)return;
         var time=elapsed.Elapsed;
@@ -508,6 +520,14 @@ internal sealed class App {
         T("MetricB").Text=values[2];T("ValueB").Text=values[3];
         T("MetricC").Text=values[4];T("ValueC").Text=values[5];
         T("LiveHint").Text=preloading?"Идёт подготовка ранее встреченных эффектов. Игра использует отдельную папку данных.":live.Hint(time.TotalSeconds);
+        bool show=!preloading && stop==null && live.HaveCounters(time.TotalSeconds);
+        Find<FrameworkElement>("Gauges").Visibility=show?Visibility.Visible:Visibility.Collapsed;
+        if(show){
+            double vram=live.Budget>0?(double)live.LocalUsed/live.Budget:0;
+            Gauge("GPU",live.Busy>=0?live.Busy+" %":"—",live.Busy/100.0,live.Busy>=97?HighMeter:NormalMeter);
+            Gauge("VRAM",live.VramText,vram,vram>1?AlertMeter:vram>=.95?HighMeter:NormalMeter);
+            Gauge("Lag",live.StallText,live.Longest/100.0,live.Longest>=250?AlertMeter:live.Longest>=100?HighMeter:NormalMeter);
+        }
         var track=Find<Grid>("LiveTrack");
         track.Visibility=live.Fraction>=0?Visibility.Visible:Visibility.Collapsed;
         if(live.Fraction>=0){
@@ -629,9 +649,12 @@ internal sealed class App {
             live.Feed("every queued one is made, the title gets its input made=12200\n"+
                 "host: 30.0 fps, 33.3 ms/frame (copies), 14 draws/frame (2500 being made)\n",0);
             ShowLive();Snapshot(dest,"World"+j);
-            live.Feed("render phases are built\nhost: 20.0 fps, 50.0 ms/frame (copies), 3000 draws/frame (0 being made)\n"+
+            live.Feed("render phases are built\nhost: times between presents over 102 frames: shortest 27.1 ms, longest 132.4; ge100ms=2 ge250ms=0 ge1000ms=0\n"+
+                "host: 20.0 fps, 50.0 ms/frame (copies), 3000 draws/frame (0 being made), the card about 99% busy\n"+
+                "host:   card memory, the system's count: the card's own in use 4620 MB of a budget of 5006 MB\n"+
                 "host: ChanceFrame: 40.0 Present calls/s, 20.0 title frames/s (all results)\n",0);
             ShowLive();Snapshot(dest,"Game"+j);
+            if(!Find<FrameworkElement>("Gauges").IsVisible || T("GPULevel").Text!="99 %" || !T("LagLevel").Text.Contains("×2"))throw new Exception("Live counters");
             B("KeysHelp").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             if(!keys || !B("KeysOpen").IsVisible || C("MenuEdit").IsVisible)throw new Exception("In-game command");
             Snapshot(dest,"Open-"+j);KeySheet(false);
