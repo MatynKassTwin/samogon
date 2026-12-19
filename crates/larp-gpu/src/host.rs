@@ -14801,6 +14801,13 @@ impl Headline {
         }
     }
 
+    /// Per-frame averages may hide one skipped draw in hundreds of frames.
+    /// Return the totals from the same five-second interval, rounded only
+    /// after restoring the counts from each one-second sample.
+    fn dropped_counts(&self) -> [u64; 2] {
+        [self.sums[7].round() as u64, self.sums[8].round() as u64]
+    }
+
     /// Count calls over the same interval as the title frame rate.
     fn present_rate(&self, before: u64, after: u64) -> f64 {
         if self.secs > 0.0 { after.saturating_sub(before) as f64 / self.secs } else { 0.0 }
@@ -14815,6 +14822,37 @@ impl Headline {
         let busy = (self.busy_secs > 0.0).then(|| self.busy / self.busy_secs);
         (fps, ms, self.sums.map(|sum| sum / frames), busy)
     }
+}
+
+/// Extra context for long title frames when the GPU profiler is on.
+/// Submissions and pipeline waits can overlap and are not percentages
+/// of wall time. The two wall intervals, in contrast, are disjoint.
+#[derive(Clone, Copy, Default)]
+struct FrameWork {
+    submit_us: [u64; 2],
+    pso: (f64, u64, u64),
+}
+
+impl FrameWork {
+    fn since(self, before: Self) -> Self {
+        Self {
+            submit_us: [0, 1].map(|i| self.submit_us[i].saturating_sub(before.submit_us[i])),
+            pso: (
+                (self.pso.0 - before.pso.0).max(0.0),
+                self.pso.1.saturating_sub(before.pso.1),
+                self.pso.2.saturating_sub(before.pso.2),
+            ),
+        }
+    }
+}
+
+fn late_split(gap: std::time::Duration, host: std::time::Duration) -> Option<(u64, u64)> {
+    if gap < std::time::Duration::from_millis(100) {
+        return None;
+    }
+    let whole = gap.as_micros().min(u128::from(u64::MAX)) as u64;
+    let host = host.as_micros().min(u128::from(whole)) as u64;
+    Some((whole - host, host))
 }
 
 /// The report already sorts its title-frame intervals (in microseconds).
@@ -14848,6 +14886,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    last_work: FrameWork,
+    long_reports: u8,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -14866,6 +14906,8 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            last_work: FrameWork::default(),
+            long_reports: 0,
             caption: None,
             plots: Plots::new(),
         }
@@ -14907,8 +14949,32 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
-        self.frame_at(hwnd, std::time::Instant::now());
+    fn frame(&mut self, hwnd: HWND, frame: u64, entered: Option<std::time::Instant>, read_now: bool, generated_path: bool) {
+        let now = std::time::Instant::now();
+        if let Some(start) = entered {
+            let current = FrameWork {
+                submit_us: [0, 1].map(|i| SUBMISSION_US[i].load(Ordering::Relaxed)),
+                pso: crate::pipeline::waits_in_play(),
+            };
+            // Bound output during loading or on a particularly slow machine.
+            // The interval counts still cover every frame.
+            if self.long_reports < 6
+                && let Some(previous) = self.presented
+                && let Some((before, host)) = late_split(now.saturating_duration_since(previous), now.saturating_duration_since(start))
+            {
+                let delta = current.since(self.last_work);
+                let [prepare, wait] = delta.submit_us;
+                let (pso, reused, compiled) = delta.pso;
+                tracing::info!(
+                    "Samogon long frame: frame={frame} before_present_us={before} host_present_us={host} \
+                     preparation_us={prepare} gpu_wait_us={wait} pso_wait_ms={pso:.3} \
+                     in_play_reuse={reused} in_play_compile={compiled} capture={read_now} generator_path={generated_path}"
+                );
+                self.long_reports += 1;
+            }
+            self.last_work = current;
+        }
+        self.frame_at(hwnd, now);
     }
 
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
@@ -14940,6 +15006,8 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        // Only the submission counters reset here. Pipeline totals span the run.
+        self.last_work.submit_us = [0, 0];
         let [copy_ms, copy_mb] = [0, 1].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
@@ -15219,8 +15287,10 @@ impl Meter {
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
             // Of every second since the last line, not the last one alone.
+            let totals = std::mem::take(&mut self.headline);
+            self.long_reports = 0;
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
-                std::mem::take(&mut self.headline).figures();
+                totals.figures();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
@@ -15243,6 +15313,8 @@ impl Meter {
             crate::cardzones::report();
             crate::surface_rate::report();
             if crate::gpuprofile::enabled() {
+                let [direct, indirect] = totals.dropped_counts();
+                tracing::info!("Samogon dropped: frames={line_frames} no_pipeline={direct} indirect={indirect}");
                 crate::hostmem::profile();
                 crate::pipeline::profile();
                 crate::dlssfg::report_chance();
@@ -15372,6 +15444,34 @@ mod headline_tests {
         let name = super::build_name();
         assert!(!name.is_empty());
         assert_eq!(name, name.trim());
+    }
+
+    #[test]
+    fn late_frames_split_at_the_start_of_host_presentation() {
+        use std::time::Duration as D;
+        assert_eq!(late_split(D::from_micros(99_999), D::from_millis(11)), None);
+        assert_eq!(late_split(D::from_millis(100), D::from_millis(11)), Some((89_000, 11_000)));
+        assert_eq!(late_split(D::from_millis(329), D::from_millis(330)), Some((0, 329_000)));
+        let mut a = FrameWork { submit_us: [4000, 2100], pso: (50.0, 5000, 3) };
+        let b = FrameWork { submit_us: [3000, 4100], pso: (51.25, 5003, 4) };
+        assert_eq!(b.since(a).submit_us, [0, 2000]);
+        a.submit_us = [0, 0];
+        assert_eq!(b.since(a).submit_us, [3000, 4100]);
+        assert_eq!(b.since(a).pso, (1.25, 3, 1));
+    }
+
+    #[test]
+    fn a_single_skipped_draw_is_counted_even_if_the_average_prints_zero() {
+        let mut h = Headline::default();
+        for n in [37.0, 45.0, 22.0, 11.0] {
+            let mut figures = [0.; HEADLINE_FIGURES];
+            figures[7] = if n == 37.0 { 1.0 / n } else { 0.0 };
+            figures[8] = 2.0 / n;
+            h.add(1.0, n, figures, None);
+        }
+        assert_eq!(h.figures().2[7].round(), 0.0);
+        assert_eq!(h.dropped_counts(), [1, 8]);
+        assert_eq!(Headline::default().dropped_counts(), [0, 0]);
     }
 
     #[test]
@@ -17317,6 +17417,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        let entered = crate::gpuprofile::enabled().then(std::time::Instant::now);
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -17440,7 +17541,7 @@ impl Host {
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, frame, entered, read_now, true);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -17584,7 +17685,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, frame, entered, read_now, false);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]

@@ -978,6 +978,13 @@ pub(crate) fn save_lists_soon() {
     blobs::save_soon();
 }
 
+/// Monotonic totals sampled by the per-present profiler. No locks, disk
+/// reads or resets. The blocked time is a sum across submitting threads.
+pub(crate) fn waits_in_play() -> (f64, u64, u64) {
+    let (cached, compiled) = blobs::in_play_counts();
+    (make::blocked_ms(), cached.n, compiled.n)
+}
+
 /// Snapshot disk, driver and waiting counters alongside the GPU profile.
 pub(crate) fn profile() {
     blobs::profile(make::blocked_ms());
