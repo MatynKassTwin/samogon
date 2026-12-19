@@ -167,7 +167,10 @@ internal sealed class Session {
             }
         }catch{return false;}
     }
-    internal bool Cubic {get {return Pick[0]==5 || Tune.Pick[Array.FindIndex(Tuning.All,k=>k.Key=="SAMOGON_CUBIC")]==1;}}
+    internal bool LowPost {get {return (Pick[0]==0||Pick[0]==1||Pick[0]==6)
+        && Tune.Pick[Array.FindIndex(Tuning.All,k=>k.Key=="SAMOGON_COMPOSITE")]==1;}}
+    internal string RenderScale {get {return !LowPost?Scale[Pick[0]]:Pick[0]==6?"0.625":Pick[0]==0?"0.75":"0.875";}}
+    internal bool Cubic {get {return Pick[0]==5 || (LowPost&&Pick[0]==1) || Tune.Pick[Array.FindIndex(Tuning.All,k=>k.Key=="SAMOGON_CUBIC")]==1;}}
     internal string Problem() {
         if(!ValidExe(Engine))return "Не найден движок Samogon";
         if(!Cubic && !File.Exists(Path.Combine(Root,@"bin\chancescale\chancescale_fast.csfr")))return "Нет модели ChanceScale FAST";
@@ -254,8 +257,8 @@ internal sealed class Session {
         e["SAMOGON_AURA"]=Engine;e["SAMOGON_GAME"]=Game;e["SAMOGON_PLAYLOG"]=Log;
         e["LARP_CACHE_DIR"]=Path.Combine(Root,"cache");e["LARP_DATA_DIR"]=Path.Combine(Root,"data");
         e["LARP_CHANCESCALE_PATH"]=Path.Combine(Root,@"bin\chancescale");
-        e["LARP_UPSCALER"]="chancescale";e["LARP_UPSCALER_SCALE"]=Scale[Pick[0]];
-        e["LARP_RESOLUTION"]="1080p";e["LARP_DISPLAY_MODE"]="borderless";
+        e["LARP_UPSCALER"]="chancescale";e["LARP_UPSCALER_SCALE"]=RenderScale;
+        e["LARP_RESOLUTION"]=LowPost?"720p":"1080p";e["LARP_DISPLAY_MODE"]="borderless";
         // The game clock only accepts 30, 40 or 60. Apply the lower caps to
         // real frames in AURA, before any extra presents from the generator.
         bool paced=!Reserve && Pick[6]>=3;
@@ -292,6 +295,7 @@ internal sealed class Session {
             e["LARP_FRAME_THREAD_PRIORITY"]="1";e["LARP_WAIT_SPIN_US"]="50";
         }
         Tune.Apply(e);
+        if(LowPost && Pick[0]==1)e["SAMOGON_CUBIC"]="1";
         bool playCopy=e["SAMOGON_SHADER_CACHE"]=="full";
         if(playCopy)e["SAMOGON_PSO_STORE"]="local";
         if(playCopy || e["SAMOGON_SHADER_CACHE"]=="local"){

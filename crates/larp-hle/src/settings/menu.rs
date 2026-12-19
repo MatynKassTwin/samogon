@@ -360,12 +360,12 @@ pub(super) fn next_option(s: &State, o: usize, from: usize, back: bool, picker: 
     let opt = &s.opts[o];
     let limits = offers(s, o);
     let keep = picker.then_some((opt.wanted, opt.running));
-    advance(opt.def, limits.as_ref(), from, back, keep)
+    advance(opt.def, limits.as_ref(), from, back, keep, s.menu.desktop)
 }
 
 fn advance(
     def: &larp_game::settings::Setting, limits: Option<&larp_gpu::dlssfg::MenuOffers>,
-    from: usize, back: bool, keep: Option<(Pick, Pick)>,
+    from: usize, back: bool, keep: Option<(Pick, Pick)>, desktop: bool,
 ) -> usize {
     let allowed = |i: usize| {
         let Some(caps) = limits else { return true };
@@ -383,7 +383,9 @@ fn advance(
     let n = def.choices.len() + 1;
     // The ini/translated choices keep their indices. On the quick panel
     // cycle scales by size. Leave the full list and all CLI callers alone.
-    if def.target == Target::UpscalerScale && limits.is_some_and(|caps| caps.fast) && keep.is_none() {
+    // Also sort the cubic and pre-device paths. Neither requires FAST,
+    // but their numeric choices are appended after the old profile IDs.
+    if desktop && def.target == Target::UpscalerScale && keep.is_none() {
         let mut order: Vec<_> = (0..n).collect();
         order[1..].sort_by(|&a, &b| def.choices[b-1].value.total_cmp(&def.choices[a-1].value));
         if let Some(at) = order.iter().position(|&i| i == from) {
@@ -433,7 +435,7 @@ fn desktop_pickers_skip_missing_runtimes_and_keep_original_indices() {
     let next = |target, from: f64, back| {
         let def = larp_game::settings::SETTINGS.iter().find(|d| d.target == target).unwrap();
         let at = def.choices.iter().position(|c| c.value == from).unwrap();
-        pick(advance(def, Some(&caps), at + 1, back, None)).map(|k| def.choices[k].value)
+        pick(advance(def, Some(&caps), at + 1, back, None, true)).map(|k| def.choices[k].value)
     };
     assert_eq!(next(Target::FrameGenerator, 6.0, true), Some(3.0));
     assert_eq!(next(Target::FrameGenerator, 3.0, false), Some(6.0));
@@ -449,7 +451,10 @@ fn desktop_pickers_skip_missing_runtimes_and_keep_original_indices() {
     assert!(!permits(&caps, Target::UpscalerScale, Some(0.9)));
     assert!(!permits(&caps, Target::UpscalerScale, Some(1.0/3.0)));
     assert_eq!(next(Target::UpscalerScale, 0.8, false), Some(0.77));
-    assert_eq!(next(Target::UpscalerScale, 0.77, false), Some(2.0 / 3.0));
+    assert_eq!(next(Target::UpscalerScale, 0.77, false), Some(0.75));
+    assert_eq!(next(Target::UpscalerScale, 0.75, false), Some(2.0 / 3.0));
+    assert_eq!(next(Target::UpscalerScale, 2.0 / 3.0, false), Some(0.625));
+    assert!(!permits(&caps, Target::UpscalerScale, Some(0.875)));
     assert_eq!(step(3, 7, false, |_| false), 3);
     assert_eq!(step(0, 7, true, |_| true), 6);
     let all = larp_gpu::dlssfg::MenuOffers { upscalers: [true; 5], generators: [true; 7], most: 5, fast: false };
@@ -458,14 +463,27 @@ fn desktop_pickers_skip_missing_runtimes_and_keep_original_indices() {
     assert!(permits(&all, Target::FrameGeneration, Some(5.0)));
     let def = larp_game::settings::SETTINGS.iter().find(|d| d.target == Target::UpscalerScale).unwrap();
     // In a picker a saved native setting and reset are still reachable.
-    assert_eq!(advance(def, Some(&caps), 0, false, Some((Some(0), None))), 1);
-    assert_eq!(advance(def, Some(&caps), 1, true, Some((Some(0), None))), 0);
-    // Different model or an ordinary CLI run: the original options return.
+    assert_eq!(advance(def, Some(&caps), 0, false, Some((Some(0), None)), true), 1);
+    assert_eq!(advance(def, Some(&caps), 1, true, Some((Some(0), None)), true), 0);
+    // Cubic and pre-device navigation are in descending numeric order.
     assert!(permits(&all, Target::UpscalerScale, Some(0.9)));
     for limits in [Some(&all), None] {
-        assert_eq!(advance(def, limits, 0, false, None), 1);
-        assert_eq!(advance(def, limits, 5, false, None), 6);
+        let mut at = 0;
+        let mut prev = f64::INFINITY;
+        for _ in def.choices {
+            let next = advance(def, limits, at, false, None, true);
+            let value = def.choices[pick(next).unwrap()].value;
+            assert!(value < prev);
+            assert_eq!(advance(def, limits, next, true, None, true), at);
+            prev = value;
+            at = next;
+        }
+        assert_eq!(advance(def, limits, at, false, None, true), 0);
     }
+    // Ordinary CLI and the full picker keep their original indices.
+    assert_eq!(advance(def, None, 0, false, None, false), 1);
+    assert_eq!(advance(def, None, 5, false, None, false), 6);
+    assert_eq!(advance(def, Some(&all), 5, false, Some((None, None)), true), 6);
 }
 
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).

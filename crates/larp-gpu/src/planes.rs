@@ -62,6 +62,18 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
+    // Give the existing single bilinear lookup a slightly steeper central
+    // slope on the 720p -> 1080p path. No negative lobes or extra reads.
+    // UI, stripe repair and HDR keep their own exact coordinates.
+    [branch] if ((flags & 8u) != 0u) {
+        uint w, h;
+        plane.GetDimensions(w, h);
+        if (w == 1280u && h == 720u) {
+            float2 scale = float2(1280.0,720.0);
+            float2 f = frac(c.uv * scale - 0.5);
+            c.uv += 0.48 * (f * f * (3.0 - 2.0 * f) - f) / scale;
+        }
+    }
     float4 col = plane.Sample(stretch, c.uv);
     // Restrict the optional filter to the base SDR plane. Offsets are
     // input texels, even when the presentation viewport is stretched.
@@ -414,7 +426,10 @@ pub(crate) fn record(
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags = display_flags(hdr, blend, repair_requested());
+        let mut flags = display_flags(hdr, blend, repair_requested());
+        if !blend && flags == 0 && size == [1920, 1080] && crate::output_mode::split_output() {
+            flags = 8;
+        }
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
@@ -450,6 +465,14 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presentation_shaders_with_split_output_compile() {
+        use windows::core::s;
+        for (entry, model) in [(s!("corner"), s!("vs_5_1")), (s!("texel"), s!("ps_5_1"))] {
+            assert!(!crate::host::compile(SOURCE, entry, model).unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn stripe_repair_is_opt_in_and_only_touches_the_base_sdr_plane() {

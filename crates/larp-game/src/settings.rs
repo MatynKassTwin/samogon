@@ -333,6 +333,11 @@ pub const SETTINGS: &[Setting] = &[
             c("80%", 0.8),
             c("42%", 0.42),
             c("90%", 0.9),
+            // Preserve all existing profile indices. On a 720p compositor
+            // these round to the same 448p, 544p and 624p input extents.
+            c("62.5%", 0.625),
+            c("75%", 0.75),
+            c("87.5%", 0.875),
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),

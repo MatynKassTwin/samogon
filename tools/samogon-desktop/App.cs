@@ -368,8 +368,8 @@ internal sealed class App {
             string gen=Session.Options[1][s.Pick[1]];
             T("HeroMode").Text=mode.ToUpperInvariant();
             T("HeroSize").Text=Session.Height[scale]+"p → 1080p";
-            T("HeroSub").Text=up+"   /   "+gen;
-            T("ImageNote").Text=Session.Sizes[scale]+" → 1920 × 1080. "+(s.Cubic?"Кубический фильтр Catmull–Rom. ":"Апскейлер ChanceScale FAST. ")+
+            T("HeroSub").Text=up+"   /   "+gen+(s.LowPost?"   /   Эффекты 720p":"");
+            T("ImageNote").Text=Session.Sizes[scale]+(s.LowPost?" → 1280 × 720":"")+" → 1920 × 1080. "+(s.Cubic?"Кубический фильтр Catmull–Rom. ":"Апскейлер ChanceScale FAST. ")+
                 (s.Pick[1]==1||s.Pick[1]==2?"ChanceFrame экспериментальный. При шлейфах попробуйте MVFG.":"Генерация не повышает частоту расчёта игры.");
             T("GamePath").Text=preview?"Выбран 64-разрядный файл игры":(String.IsNullOrWhiteSpace(s.Game)?"Укажите основной EXE-файл":s.Game);
             T("GamePath").ToolTip=preview?null:s.Game;
@@ -554,6 +554,12 @@ internal sealed class App {
                 }
                 if(i==0){
                     harbor.Paint(14.1);Snapshot(dest,"Lights"+j);
+                    int post=Array.FindIndex(Tuning.All,k=>k.Key=="SAMOGON_COMPOSITE");
+                    int savedPost=s.Tune.Pick[post], size=s.Pick[0], frames=s.Pick[1];
+                    s.Tune.Pick[post]=1;s.Pick[0]=0;s.Pick[1]=1;Refresh(false);
+                    if(!s.LowPost || !T("HeroSub").Text.Contains("720p"))throw new Exception("Post-processing summary");
+                    Snapshot(dest,"Post"+j);
+                    s.Tune.Pick[post]=savedPost;s.Pick[0]=size;s.Pick[1]=frames;Refresh(false);
                     B("KeysHelp").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     if(!keys || harbor.Active)throw new Exception("Launcher help");
                     Snapshot(dest,"F10-"+j);
@@ -598,7 +604,7 @@ internal sealed class App {
         for(int i=0;i<3;i++) {
             profiles[i].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             if(s.Matching!=i)throw new Exception("Profile mismatch");
-            if(s.Plan().EnvironmentVariables["LARP_UPSCALER_SCALE"]!=Session.Scale[s.Pick[0]])throw new Exception("Scale mismatch");
+            if(s.Plan().EnvironmentVariables["LARP_UPSCALER_SCALE"]!=s.RenderScale)throw new Exception("Scale mismatch");
         }
         nav[2].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         foreach(var tab in tabs){

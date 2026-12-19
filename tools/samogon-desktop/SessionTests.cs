@@ -77,6 +77,27 @@ internal static class SessionTests {
         File.WriteAllText(s.WarmLog,end.Replace("222","0")+"0");
         Check(s.PreloadStatus(0,false).Contains("Нет эффектов"),"no work");
     }
+    static void CheckOutput(Session s) {
+        int post=Array.FindIndex(Tuning.All,k=>k.Key=="SAMOGON_COMPOSITE");
+        int cubic=Array.FindIndex(Tuning.All,k=>k.Key=="SAMOGON_CUBIC");
+        int oldSize=s.Pick[0],old=s.Tune.Pick[post],filter=s.Tune.Pick[cubic];
+        for(int i=0;i<Session.Sizes.Length;i++)
+        for(int p=0;p<2;p++)
+        for(int c=0;c<2;c++){
+            s.Pick[0]=i;s.Tune.Pick[post]=p;s.Tune.Pick[cubic]=c;
+            bool hd=p==1&&(i==0||i==1||i==6);
+            var e=s.Plan().EnvironmentVariables;
+            Check(e["LARP_RESOLUTION"]==(hd?"720p":"1080p")&&s.LowPost==hd,"post-processing resolution");
+            if(hd){
+                double scale=double.Parse(e["LARP_UPSCALER_SCALE"],System.Globalization.CultureInfo.InvariantCulture);
+                int w=(int)Math.Floor(1280.0*scale/16+0.5)*16;
+                int h=(int)Math.Floor(720.0*scale/16+0.5)*16;
+                Check(Session.Sizes[i]==w+" × "+h,"identical render grid");
+                Check(e["SAMOGON_CUBIC"]==(i==1||c==1?"1":"0")&&s.Cubic==(scale>0.8||c==1),"model bounds");
+            }else Check(e["LARP_UPSCALER_SCALE"]==Session.Scale[i],"normal render grid");
+        }
+        s.Pick[0]=oldSize;s.Tune.Pick[post]=old;s.Tune.Pick[cubic]=filter;
+    }
     static void Matrix(Session s) {
         string shaders=Session.ShaderFolder(s.Root, s.Root);
         Check(shaders==Session.ShaderFolder(s.Root,s.Root.ToLowerInvariant()+Path.DirectorySeparatorChar),"shader root canonical");
@@ -326,7 +347,7 @@ internal static class SessionTests {
             Directory.CreateDirectory(Path.Combine(test,@"bin\shader-replace-softrt"));
             Environment.SetEnvironmentVariable("LARP_UNEXPECTED_TEST_KEY","sample");
             Environment.SetEnvironmentVariable("SAMOGON_UNEXPECTED_TEST_KEY","sample");
-            Matrix(s); Preload(s); Files(s); TuningOptions(s); LiveChecks(); LiveProgressSceneTests.Run();
+            CheckOutput(s); Matrix(s); Preload(s); Files(s); TuningOptions(s); LiveChecks(); LiveProgressSceneTests.Run();
             Console.WriteLine("PASS "+checks+" checks"); return 0;
         }catch(Exception ex){Console.Error.WriteLine(ex.GetType().Name+" "+ex.Message);return 1;}
     }

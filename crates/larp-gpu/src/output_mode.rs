@@ -3,13 +3,34 @@
 use std::sync::OnceLock;
 
 type Size = (u32, u32);
-static SELECTED: OnceLock<Size> = OnceLock::new();
+static SELECTED: OnceLock<(Size, bool)> = OnceLock::new();
+
+fn output_for(scene: Size, split: bool) -> (Size, bool) {
+    if split && scene == (1280, 720) {
+        ((1920, 1080), true)
+    } else {
+        (scene, false)
+    }
+}
+
+/// A low-resolution title compositor can feed a fixed 1080p host surface.
+/// The title, upscaler and generator keep their original, matching extents.
+pub fn split_output() -> bool {
+    SELECTED.get().is_some_and(|&(_, split)| split)
+}
 static MAX_IMPLICIT: OnceLock<Size> = OnceLock::new();
 
 /// Set at launch only; the title's resolution setting requires a restart.
 pub fn set_present_size(width: u32, height: u32) {
     if width != 0 && height != 0 {
-        let _ = SELECTED.set((width, height));
+        let asked = cfg!(windows)
+            && std::env::var("SAMOGON_COMPOSITE").as_deref() == Ok("hd")
+            && std::env::var_os("SAMOGON_MENU").is_some()
+            && !crate::host::on_wine();
+        let choice = output_for((width, height), asked);
+        if SELECTED.set(choice).is_ok() && choice.1 {
+            tracing::info!("Samogon: title post-processing 1280x720, desktop presentation 1920x1080");
+        }
     }
 }
 
@@ -22,7 +43,7 @@ pub fn set_default_present_cap(width: u32, height: u32) {
 }
 
 pub(crate) fn for_planes(scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
-    resolve(SELECTED.get().copied(), MAX_IMPLICIT.get().copied(), scene, overlays)
+    resolve(SELECTED.get().map(|v| v.0), MAX_IMPLICIT.get().copied(), scene, overlays)
 }
 
 fn resolve(selected: Option<Size>, cap: Option<Size>, scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
@@ -38,6 +59,16 @@ fn resolve(selected: Option<Size>, cap: Option<Size>, scene: Size, overlays: imp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_output_is_explicit_and_never_resizes_higher_modes() {
+        let hd = (1280, 720);
+        assert_eq!(output_for(hd, false), (hd, false));
+        assert_eq!(output_for(hd, true), ((1920, 1080), true));
+        for scene in [(1280, 800), (1440, 720), (1920, 1080), (3840, 2160)] {
+            assert_eq!(output_for(scene, true), (scene, false));
+        }
+    }
 
     #[test]
     fn menus_gameplay_and_hud_toggles_do_not_resize_an_explicit_output() {

@@ -105,6 +105,7 @@ mod loopreport;
 pub mod object;
 pub mod overlay;
 mod output_mode;
+pub use output_mode::split_output;
 pub mod pipeline;
 mod primitive;
 pub mod query;

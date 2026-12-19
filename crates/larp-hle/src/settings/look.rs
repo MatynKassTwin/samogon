@@ -848,7 +848,12 @@ fn view(s: &State) -> View {
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
-                notes.push(larp_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
+                let size = if larp_gpu::split_output() {
+                    format!("{w} × {h} → 1920 × 1080")
+                } else {
+                    format!("{w} × {h}")
+                };
+                notes.push(larp_core::i18n::format("look.res.output", &[&size]));
                 if unused(s, opt) {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
@@ -1852,13 +1857,13 @@ mod tests {
         press(TOGGLE);
         screenshot("samogon.ppm");
         press(LEFT);
-        assert!(std::fs::read_to_string(&path).unwrap().contains("upscaler_mode = ultra quality"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("upscaler_mode = 75%"));
         press(RIGHT);
         for _ in 0..5 { press(NEXT_PAGE); }
         press(DOWN);
         press(DOWN);
         press(LEFT);
-        assert!(std::fs::read_to_string(&path).unwrap().contains("upscaler_mode = ultra quality"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("upscaler_mode = 75%"));
         press(RIGHT);
         for _ in 0..4 { press(DOWN); }
         press(RIGHT);
