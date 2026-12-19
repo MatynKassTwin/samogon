@@ -118,7 +118,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "+samogon_frame_floor", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
@@ -152,7 +152,7 @@ fn untested_tab(key: &str) -> usize {
 /// shared makes live changes, locks and the reset dialog work identically.
 const QUICK: &[(&str, &[&str])] = &[
     ("look.section.upscaler", &["upscaler_mode", "upscaler", "upscaler_sharpening"]),
-    ("look.section.generation", &["frame_generation", "frame_generator", "frame_rate", "+samogon_pacing"]),
+    ("look.section.generation", &["frame_generation", "frame_generator", "frame_rate", "+samogon_pacing", "+samogon_frame_floor"]),
     ("look.section.detail", &["motion_blur", "texture_detail", "+sdr_stripes", "+panel_shown", "+samogon_stability", "+samogon_vrs"]),
 ];
 
@@ -1875,10 +1875,17 @@ mod tests {
         press(DOWN);
         let stability = larp_gpu::stability_mode();
         press(RIGHT);
-        assert_eq!(larp_gpu::stability_mode(), (stability + 1) % 3);
+        assert_eq!(larp_gpu::stability_mode(), (stability + 1) % 4);
         screenshot("stability.ppm");
         press(LEFT);
         assert_eq!(larp_gpu::stability_mode(), stability);
+        for n in 1..=4 {
+            press(RIGHT);
+            assert_eq!(larp_gpu::stability_mode(), (stability + n) % 4);
+            if larp_gpu::stability_mode() == 3 {
+                screenshot("flashes.ppm");
+            }
+        }
         press(DOWN);
         let rate = larp_gpu::surface_mode();
         press(RIGHT);
@@ -1908,6 +1915,16 @@ mod tests {
             assert_eq!(larp_gpu::pace_mode(), cap);
             if cap == "24" {
                 screenshot("pace.ppm");
+            }
+        }
+        press(DOWN);
+        press(RESET);
+        assert_eq!(larp_gpu::dlssfg::chance_target_mode(), 0);
+        for i in [1, 2, 3, 4, 0] {
+            press(RIGHT);
+            assert_eq!(larp_gpu::dlssfg::chance_target_mode(), i);
+            if i == 1 {
+                screenshot("chance-auto.ppm");
             }
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
