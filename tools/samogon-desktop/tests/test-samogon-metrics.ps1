@@ -177,6 +177,47 @@ times between presents over 101 frames: 99th 52.0, longest 124.0; ge100ms=3 ge25
         'Прочитано шейдеров — 117, добавлено — 5','быстрого старта — 610','VRS применялось','по движению работало')) {
         Assert-Metric ($r.Contains($fragment)) "Счётчики кадра или памяти. Нет строки «$fragment»."
     }
+    $modern = @"
+settings    C:\secretFixture\example.exe frame_generation=off, upscaler=chancescale
+Samogon: title post-processing 1280x720, desktop presentation 1920x1080
+Samogon: local PSO index ready entries=76321 recheck=2 mib=2703 ms=123
+Samogon PSO: wait_ms=700.00
+times between presents over 110 frames: 99th 22.1, longest 2400.7; ge100ms=1 ge250ms=1 ge1000ms=1
+30.0 fps, 33.3 ms/frame, 28 draws/frame
+Samogon dropped: frames=110 no_pipeline=201 indirect=3
+Samogon PSO: wait_ms=810.00
+ChanceScale: pass recorded for these sizes render=800x448 output=1280x720 stretch_only=false
+times between presents over 110 frames: 99th 52.0, longest 1803.9; ge100ms=1 ge250ms=1 ge1000ms=1
+22.0 fps, 45.4 ms/frame, 1400 draws/frame
+Samogon dropped: frames=110 no_pipeline=24 indirect=5
+Samogon PSO: wait_ms=812.40
+times between presents over 125 frames: 99th 48.0, longest 66.0; ge100ms=0 ge250ms=0 ge1000ms=0
+25.0 fps, 40.0 ms/frame, 3240 draws/frame
+Samogon dropped: frames=125 no_pipeline=2 indirect=1
+Samogon PSO: wait_ms=812.80
+Samogon PSO: wait_ms=799
+times between presents over 90 frames: 99th 47.4, longest 61.0; ge100ms=0 ge250ms=0 ge1000ms=0
+30.0 fps, 33.3 ms/frame, 2100 draws/frame
+Samogon dropped: frames=90 no_pipeline=1 indirect=0
+Samogon dropped: frames=90 no_pipeline=1 indirect=0
+Samogon PSO: reads=2 read_ms=60 read_worst_ms=45.01 cached=98 compiled=0 wait_ms=814.20 local=19 local_ms=25 local_worst_ms=1.25
+"@
+    [IO.File]::WriteAllText($log, $modern)
+    $r = & $MetricsPath -LogPath $log
+    Assert-Private $r
+    foreach ($fragment in @('Эффекты — 1280x720. Вывод окна — 1920x1080','генерация кадров отключена',
+        'после запуска апскейлера — 1803,9 мс','По 215 кадрам пропущено вызовов без пайплайна — 3, косвенных вызовов — 1',
+        'длины интервалов — около 26,88','в тяжёлых сценах — 1,8 мс за 2 из 2 интервалов',
+        'индексе — 76321, на перепроверку — 2','из отдельных файлов за сеанс — 2, самое долгое — 45,01 мс',
+        'из системной копии за сеанс — 19, самое долгое — 1,25 мс')) {
+        Assert-Metric ($r.Contains($fragment)) "Сеанс с раздельной обработкой. Нет строки «$fragment»."
+    }
+    [IO.File]::WriteAllText($log, $modern.Replace('wait_ms=812.80','wait_ms=0.3').Replace('wait_ms=814.20','wait_ms=1.20'))
+    $r = & $MetricsPath -LogPath $log
+    Assert-Metric ($r.Contains('в тяжёлых сценах — 0,9 мс за 1 из 2 интервалов')) 'Отбросить интервал со сбросом накопительного счётчика.'
+    [IO.File]::WriteAllText($log, $modern.Replace('Samogon PSO: wait_ms=812.80','').Replace('Samogon PSO: wait_ms=799',''))
+    $r = & $MetricsPath -LogPath $log
+    Assert-Metric (!$r.Contains('Ожидание PSO в тяжёлых сценах')) 'Не заполнять пропущенную строку значением следующего интервала.'
     if ($LogDirectory) {
         $files = @(Get-ChildItem -LiteralPath $LogDirectory -File -Filter '*.log')
         Assert-Metric ($files.Count -gt 0) 'Не найдены журналы.'

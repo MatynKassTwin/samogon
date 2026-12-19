@@ -39,6 +39,13 @@ $lines = [Collections.Generic.List[string]]::new()
 $lines.Add('Samogon — отчёт об одном запуске')
 $samples = 0
 $pending = $null
+$desktop = $localIndex = ''
+$first3d = $initialOff = $false
+$firstMax = $lastWait = $null
+$interval = $dropInterval = $psoInterval = $dropFrames = $missed = $indirect = 0L
+$blocked = $weightSeconds = 0.0
+$waitSamples = $weightFrames = 0L
+$storageSample = $null
 $late = $stalls = $freezes = $timedFrames = 0L
 $withTiming = $reached24 = $reached30 = 0
 $used = [Collections.Generic.List[double]]::new()
@@ -67,6 +74,14 @@ try {
     $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
     while ($null -ne ($line = $reader.ReadLine())) {
         if ($line.Contains([char]27)) { $line = $ansi.Replace($line, '') }
+        # The first measured window across the transition may also include menu frames.
+        if ($line -match '^settings\s+.*?\bframe_generation=off(?:,|\s|$)') { $initialOff = $true }
+        if ($line -match 'Samogon: title post-processing ([1-9]\d{1,4}x[1-9]\d{1,4}), desktop presentation ([1-9]\d{1,4}x[1-9]\d{1,4})\b') {
+            $desktop = "Эффекты — $($Matches[1]). Вывод окна — $($Matches[2])."
+        }
+        if ($line -match 'Samogon: local PSO index ready entries=(\d{1,9}) recheck=(\d{1,9}) mib=(\d{1,9}) ms=(\d{1,10})\b') {
+            $localIndex = "Копия эффектов на системном диске — $($Matches[3]) МиБ. Записей в индексе — $($Matches[1]), на перепроверку — $($Matches[2])."
+        }
         # AURA пишет интервалы перед строкой FPS, а память сразу после неё.
         if ($line -match 'times between presents over ') {
             $pending = $null
@@ -80,6 +95,8 @@ try {
             }
         } elseif ($line -match '(\d+(?:\.\d+)?) fps, [\d.]+ ms/frame.*?(\d+) draws/frame') {
             $samples++
+            $interval++
+            if ($first3d -and $null -ne $pending -and $null -eq $firstMax) { $firstMax = $pending[1] }
             $poolLine = $needMemory = $heavy = [int]$Matches[2] -ge 2000
             if ($needMemory) {
                 $rate = [double]$Matches[1]
@@ -89,6 +106,10 @@ try {
                 if ($null -ne $pending) {
                     if ($pending.Count -eq 6) {
                         $withTiming++
+                        if ($rate -gt 0) {
+                            $weightFrames += $pending[2]
+                            $weightSeconds += $pending[2] / $rate
+                        }
                         $timedFrames += $pending[2]
                         $late += $pending[3]
                         $stalls += $pending[4]
@@ -115,6 +136,22 @@ try {
             foreach ($key in $pools.Keys) {
                 if ($line -match ("\b" + $key + '=(\d{1,9})\b')) { $pools[$key].Add([double]$Matches[1]) }
             }
+        } elseif ($heavy -and $interval -gt $dropInterval -and $line -match 'Samogon dropped: frames=(\d{1,9}) no_pipeline=(\d{1,12}) indirect=(\d{1,12})\b') {
+            $dropInterval = $interval
+            $dropFrames += [long]$Matches[1]
+            $missed += [long]$Matches[2]
+            $indirect += [long]$Matches[3]
+        } elseif ($interval -gt $psoInterval -and $line.Contains('Samogon PSO:') -and $line -match '\bwait_ms=(\d{1,12}(?:\.\d{1,6})?)\b') {
+            $current = [double]$Matches[1]
+            if ($heavy -and $psoInterval + 1 -eq $interval -and $null -ne $lastWait -and $current -ge $lastWait) {
+                $blocked += $current - $lastWait
+                $waitSamples++
+            }
+            $lastWait = $current
+            $psoInterval = $interval
+            if ($line -match '\breads=(\d{1,12})\b.*?\bread_worst_ms=(\d{1,12}(?:\.\d{1,6})?)\b.*?\blocal=(\d{1,12})\b.*?\blocal_worst_ms=(\d{1,12}(?:\.\d{1,6})?)\b') {
+                $storageSample = @([long]$Matches[1],[double]$Matches[2],[long]$Matches[3],[double]$Matches[4])
+            }
         } elseif ($line -match 'ChanceScale: temporal reprojection active') {
             $temporal = 'Подавление мерцания по движению работало.'
         } elseif (!$temporal -and $line -match 'ChanceScale: (unmatched history inputs|history disabled|temporal pass unavailable)') {
@@ -129,6 +166,7 @@ try {
             $failed = $true
             if ($line -match 'render scale 1\.0+\b') { $native = $true }
         } elseif ($line -match 'ChanceScale: pass recorded for these sizes') {
+            $first3d = $true
             if ($line -match 'render=(\d+x\d+)\s+output=(\d+x\d+)') {
                 $sizes = " $($Matches[1]) → $($Matches[2])"
             }
@@ -234,6 +272,10 @@ elseif ($stretch) { $chance = "зафиксировано растяжение$s
 elseif ($cubicReady) { $chance = 'выбран Catmull-Rom без модели, выполнение прохода не подтверждено' }
 elseif ($model) { $chance = 'модель найдена, запуск прохода не подтверждён' }
 $lines.Add("ChanceScale — $chance.")
+if ($desktop) { $lines.Add($desktop) }
+if ($null -ne $firstMax) {
+    $lines.Add("Самый долгий кадр в первом замере после запуска апскейлера — $(Format-Metric $firstMax) мс. Сюда может попасть загрузка мира.")
+}
 if ($temporal) { $lines.Add($temporal) }
 if ($vrs) { $lines.Add($vrs) }
 if ($tables) { $lines.Add('Таблицы ChanceScale загружены в видеопамять.') }
@@ -276,7 +318,10 @@ foreach ($generator in @('ChanceFrame','MVFG')) {
         $lines.Add("$generator. Показ дополнительных кадров не подтверждён счётчиками. В панели FPS проверьте число в скобках.")
     }
 }
-if (!$noFg -and !$anyGenerator) { $lines.Add('Включение генерации кадров не подтверждено.') }
+if (!$noFg -and !$anyGenerator) {
+    if ($initialOff) { $lines.Add('При запуске генерация кадров отключена.') }
+    else { $lines.Add('Включение генерации кадров не подтверждено.') }
+}
 if ($skipped) { $lines.Add('Из замеров Present исключены интервалы переключения генерации кадров.') }
 if ($anyPresent) {
     $lines.Add('Частота Present измерена по вызовам, без умножения FPS на коэффициент генерации. В счётчик входят и неудачные вызовы. Показ каждого кадра на экране не гарантирован.')
@@ -286,6 +331,12 @@ $lines.Add('')
 $lines.Add("Тяжёлые сцены — $($fps.Count) из $samples интервалов с замерами FPS (от 2000 вызовов отрисовки на кадр).")
 if ($fps.Count) {
     $lines.Add("Медиана базового FPS — $(Format-Metric (Get-MetricMedian $fps)).")
+    if ($weightSeconds -gt 0 -and $weightFrames -eq $timedFrames -and $withTiming -eq $fps.Count) {
+        $lines.Add("Средний базовый FPS с учётом длины интервалов — около $(Format-Metric ($weightFrames / $weightSeconds)).")
+    }
+    if ($dropFrames -gt 0) {
+        $lines.Add("По $dropFrames кадрам пропущено вызовов без пайплайна — $missed, косвенных вызовов — $indirect.")
+    }
     $lines.Add("От 24 FPS — $reached24 из $($fps.Count) интервалов. От 30 FPS — $reached30 из $($fps.Count).")
     if ($timedFrames) {
         $lines.Add("Измерено кадров — $timedFrames. От 100 мс — $late, из них от 250 мс — $stalls, от 1 с — $freezes.")
@@ -324,6 +375,18 @@ if ($fps.Count) {
 $lines.Add('')
 $lines.Add('Прогрев и ожидание пайплайнов')
 foreach ($s in @($manifest, $enqueued, $queue, $hold, $cache, $shaderfront, $psopack)) { if ($s) { $lines.Add($s) } }
+if ($localIndex) { $lines.Add($localIndex) }
+if ($storageSample) {
+    if ($storageSample[0] -gt 0) {
+        $lines.Add("Чтений PSO из отдельных файлов за сеанс — $($storageSample[0]), самое долгое — $(Format-Metric $storageSample[1]) мс.")
+    }
+    if ($storageSample[2] -gt 0) {
+        $lines.Add("Чтений PSO из системной копии за сеанс — $($storageSample[2]), самое долгое — $(Format-Metric $storageSample[3]) мс.")
+    }
+}
+if ($waitSamples -gt 0) {
+    $lines.Add("Ожидание PSO в тяжёлых сценах — $(Format-Metric $blocked) мс за $waitSamples из $($fps.Count) интервалов. Время потоков суммируется и может перекрываться.")
+}
 if (!$queue -and $maxBuilding) { $lines.Add("Пик числа готовящихся пайплайнов по замерам FPS — $maxBuilding.") }
 if (!$cache) { $lines.Add('Статистики кэша шейдеров нет.') }
 if ($own + $other) {
