@@ -1213,6 +1213,7 @@ struct Context {
     feature: Mutex<Option<Arc<Feature>>>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
+    stability: Mutex<crate::stabilize::History>,
     /// What the last feature that could not be made was asked for (render
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
@@ -1353,6 +1354,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
+        stability: Mutex::default(),
         refused: Mutex::new(None),
         fsr,
         upscaler,
@@ -1685,6 +1687,8 @@ fn chance_jitter_said(jitter: [f32; 2]) {
 /// follows DLSS's evaluation: the layer's sharpening and the copies for frame generation, with the jitter the title's
 /// description has (zero while the title is told one phase of none, [`chance_jitter_said`] says once when it is not).
 fn dispatch_chance(ctx: &Context, desc: *const u8, title_list: This, d: &ChanceInputs) -> u32 {
+    // Count missing lists and resources as gaps. Never reuse their history.
+    let number = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -1703,7 +1707,22 @@ fn dispatch_chance(ctx: &Context, desc: *const u8, title_list: This, d: &ChanceI
         crate::cardzones::own(list, crate::chancescale::CARD_UPSCALING);
         let hdr = ctx.flags & FFX_HDR != 0;
         chance_jitter_said(d.jitter);
-        let result = crate::chancescale::record(list, color, out, d.render, d.upscale, hdr);
+        let filtered = if hdr && crate::stabilize::enabled() && d.jitter == [0.0, 0.0]
+            && ctx.flags & (FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTERED) == 0
+            && let (Some(depth), Some(vectors)) = (input_resource(list, d.depth), input_resource(list, d.vectors))
+        {
+            crate::stabilize::record(&ctx.stability, list, [color, depth, vectors], crate::stabilize::Frame {
+                number,
+                size: d.render,
+                scale: d.scale,
+                inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                cut: d.reset || read::<f32>(desc, 0x190) > 160.0,
+                exposure: read(desc, 0x194),
+            })
+        } else {
+            None
+        };
+        let result = crate::chancescale::record(list, filtered.as_ref().unwrap_or(color), out, d.render, d.upscale, hdr);
         // The pass set a root signature, a heap and a pipeline of ours: the title's next draw or dispatch sets its own.
         state.after_foreign(list);
         match result {

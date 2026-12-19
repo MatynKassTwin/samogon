@@ -534,6 +534,7 @@ fn warm_desktop_pipelines(generator: Generator, start: u32) {
                 return;
             }
             crate::ambient_rdna1::warm();
+            crate::stabilize::warm(&host.device);
             if frame && let Err(why) = crate::mvfg::warm_chanceframe(&host.device) {
                 tracing::warn!(%why, "Samogon: ChanceFrame pipeline warmup failed");
                 return;
