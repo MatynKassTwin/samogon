@@ -102,11 +102,75 @@ def check_filter(w):
     print("PASS reset, reprojection, depth discontinuity, HDR, borders, motion and flicker")
 
 
+def check_flashes(w):
+    at = W * 9 + 12
+    base = [gray(.5)] * N
+    depth = [.25] * N
+    still = [(0., 0.)] * N
+
+    def draw(pixels, prev=base, motion=still, flags=3, z=depth):
+        return w.apply(pixels, z, motion, prev, reuse=flags, strength=.44)
+
+    for spike in (gray(10.), gray(2500.), (2., .1, 1.8, .5), (0., .1, 1., .5), (.7, 1.6, .05, .5)):
+        pixels = base.copy()
+        pixels[at] = spike
+        assert draw(pixels, flags=2) == draw(pixels, flags=0), "reset"
+        plain = draw(pixels, flags=1)
+        assert max(abs(c - .5) for c in plain[at][:3]) > .3, (spike, plain[at])
+        once = draw(pixels)
+        assert all(abs(c - .5) < .122 for c in once[at][:3]), once[at]
+        assert once[at - 1] == base[0] and once[at + 1] == base[0]
+        assert abs(once[at][3] - .5) < .001
+        # A persistent point light must come back. A transient should not
+        # leave a visible afterimage in its place.
+        twice = draw(pixels, prev=once)
+        assert twice == draw(pixels, prev=once, flags=1), (spike, twice[at])
+        third = draw(pixels, prev=twice)
+        assert max(abs(c - .5) for c in third[at][:3]) > .4, (spike, third[at])
+        assert max(abs(c - .5) for c in draw(base, prev=once)[at][:3]) < .02
+        assert draw(pixels, prev=[gray(.5, .15)] * N)[at][:3] == draw(pixels, flags=0)[at][:3]
+        moving = [(6., 0.)] * N
+        assert draw(pixels, motion=moving) == draw(pixels, motion=moving, flags=1)
+        # Neighbours, a depth discontinuity, camera cuts and screen edges
+        # disqualify an isolated-spike decision.
+        pixels[at + 1] = spike
+        assert draw(pixels) == draw(pixels, flags=1)
+        edge = base.copy()
+        edge[W] = spike
+        assert draw(edge) == draw(edge, flags=1)
+
+    black = [gray(0.)] * N
+    pixels = black.copy()
+    pixels[at] = gray(2.)
+    first = draw(pixels, prev=black)
+    assert 0 < first[at][0] < .01
+    assert draw(pixels, prev=first)[at][0] == 2.
+    # Reject unreliable data: an extreme neighbour outside the image,
+    # an invalid vector, mixed-depth history, a new patch of light, or
+    # a sharp foreground edge must not receive the flash-specific clamp.
+    pixels = base.copy()
+    pixels[at] = gray(20.)
+    mixed = base.copy()
+    mixed[at + 1] = gray(.3, .8)
+    for args in (dict(prev=[gray(.1)] * N), dict(z=[math.nan] * N),
+                 dict(motion=[(math.nan, 0.)] * N),
+                 dict(motion=[(.35, 0.)] * N, prev=mixed)):
+        assert draw(pixels, **args) == draw(pixels, flags=1, **args)
+    for extra in (gray(.15), gray(.83), gray(math.inf), gray(math.nan), gray(50.)):
+        edge = pixels.copy()
+        edge[at - W] = extra
+        assert draw(edge)[at] == draw(edge, flags=1)[at]
+    for uniform in (gray(.2), gray(.6), gray(50.), (30., .2, 1., .5)):
+        assert draw([uniform] * N) == draw([uniform] * N, flags=1)
+    print("PASS isolated white/colour flashes, persistent lights, recovery, motion, borders and cuts")
+
+
 def main():
     w = Stabilize()
     try:
         w.setup_filter((ROOT / "samogon_hdr.hlsl").read_text() + "\n" + (ROOT / "stabilize.hlsl").read_text())
         check_filter(w)
+        check_flashes(w)
     finally:
         w.close()
 

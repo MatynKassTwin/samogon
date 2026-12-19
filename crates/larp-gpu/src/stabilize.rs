@@ -31,6 +31,7 @@ fn chosen() -> &'static AtomicU32 {
             match std::env::var("SAMOGON_STABILITY").as_deref() {
                 Ok("gentle") => 1,
                 Ok("steady") => 2,
+                Ok("clean") => 3,
                 _ => 0,
             }
         } else {
@@ -40,7 +41,13 @@ fn chosen() -> &'static AtomicU32 {
     })
 }
 
-const LEVELS: [f32; 3] = [0.0, 0.44, 0.70];
+const LEVELS: [f32; 4] = [0.0, 0.44, 0.70, 0.44];
+
+// Keep the eight DWORD root signature. The low bit remains the sole
+// permission to sample history, even when flash reduction is on.
+fn flags(level: usize, valid: bool) -> u32 {
+    u32::from(valid) | (u32::from(level == 3) << 1)
+}
 
 pub fn stability_mode() -> usize {
     chosen().load(Relaxed) as usize
@@ -418,15 +425,16 @@ pub(crate) fn record(
         static ACTIVE: Once = Once::new();
         ACTIVE.call_once(|| tracing::info!("ChanceScale: temporal reprojection active"));
     }
+    let level = stability_mode();
     let constants = [
         f.size[0],
         f.size[1],
         f.scale[0].to_bits(),
         f.scale[1].to_bits(),
-        strength().to_bits(),
+        LEVELS[level].to_bits(),
         u32::from(f.inverted),
         ratio.unwrap_or(1.0).to_bits(),
-        u32::from(ratio.is_some()),
+        flags(level, ratio.is_some()),
     ];
     let [color, depth, motion] = images;
     pass.dispatch(
@@ -455,6 +463,17 @@ mod tests {
             cut: false,
             exposure: 1.0,
         }
+    }
+
+    #[test]
+    fn flash_reduction_does_not_authorize_an_invalid_history() {
+        for level in 0..3 {
+            assert_eq!(flags(level, false), 0);
+            assert_eq!(flags(level, true), 1);
+        }
+        assert_eq!(flags(3, false), 2);
+        assert_eq!(flags(3, true), 3);
+        assert_eq!(LEVELS[1], LEVELS[3]);
     }
 
     #[test]

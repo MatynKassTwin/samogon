@@ -9,7 +9,7 @@ cbuffer Frame : register(b0)
     float strength;
     uint inverted;
     float exposureRatio;
-    uint reuse;
+    uint flags; // bit 0: valid history, bit 1: reduce isolated flashes
 };
 Texture2D<float4> Scene : register(t0);
 Texture2D<float> Depth : register(t1);
@@ -24,7 +24,7 @@ float peak3(float3 x)
 
 void stabilize_history(int2 at, inout float3 current, float z)
 {
-    if (!reuse || z < 0.0) return;
+    if ((flags & 1u) == 0 || z < 0.0) return;
     float2 mv = Motion.Load(int3(at, 0)) * motionScale;
     float2 old = float2(at) + mv;
     int2 last = int2(size) - 1;
@@ -50,17 +50,44 @@ void stabilize_history(int2 at, inout float3 current, float z)
     }
     if (weight < 0.4) return;
     float3 oldRgb = accum * (exposureRatio / weight);
-    float3 lo = current;
-    float3 hi = current;
+    float3 lo = 65504.0;
+    float3 hi = -65504.0;
     [unroll] for (int q = 0; q < 4; q++) {
         int2 d = q < 2 ? int2(q * 2 - 1, 0) : int2(0, q * 2 - 5);
         float3 v = Scene.Load(int3(clamp(at + d, 0, last), 0)).rgb;
-        if (!BadHalf(v)) {
-            lo = min(lo, v);
-            hi = max(hi, v);
+        // A missing neighbour, including an out-of-bounds offset clamped
+        // to the centre, must not strengthen evidence of a bad centre.
+        if (BadHalf(v)) v = current;
+        lo = min(lo, v);
+        hi = max(hi, v);
+    }
+
+    // Use the very same taps as the history clamp. Lightning, lit edges
+    // and emissive areas have neighbouring support. Suppress only an
+    // isolated bright or saturated sample against a quiet neighbourhood
+    // that also agrees with the reprojected surface. Leave a residual in
+    // history so that a real, persistent point can return on frame two.
+    [branch] if ((flags & 2u) != 0 && weight >= 0.9 && speed < 6.0)
+    {
+        float3 mid = (lo + hi) * 0.5;
+        float ref = max(0.025, peak3(abs(mid)));
+        float spread = peak3(hi - lo);
+        float drift = peak3(abs(oldRgb - mid));
+        float peak = peak3(current);
+        float bottom = min(current.x, min(current.y, current.z));
+        float isolation = peak3(abs(current - mid));
+        bool flash = peak > max(0.15, 3.5 * ref);
+        bool coloured = peak - bottom > max(0.16, 0.85 * ref) && isolation > 0.92 * ref;
+        if ((flash || coloured) && spread < 0.55 * ref && drift < 0.16 * ref)
+        {
+            float keep = min(0.48, 0.24 * ref / max(isolation, 0.001));
+            current = lerp(mid, current, keep);
+            return;
         }
     }
 
+    lo = min(lo, current);
+    hi = max(hi, current);
     // Large changes and fast pans should show the new frame. A small
     // allowance on flat surfaces still helps with quantization flicker.
     float extent = max(0.006, max(peak3(abs(oldRgb)), peak3(abs(current))));
