@@ -33,6 +33,21 @@ internal static class SessionTests {
         Check(expected.Length==actual.Length,"log length");
         for(int i=0;i<actual.Length;i++)Check(actual[i]==expected[i],"log line "+i);
     }
+    static void PinnedSession(Session s,string script) {
+        File.Copy(script,Path.Combine(s.Root,@"bin\samogon-metrics.ps1"));
+        string heavy=new string('x',262144)+"\n"+"23.4 fps, 42.7 ms/frame, 2601 draws/frame\n";
+        File.WriteAllText(s.Log,heavy,Encoding.UTF8);
+        using(var stream=s.PinReport()){
+            using(var p=s.Launch(s.Plan(),false))Check(p.WaitForExit(8000)&&p.ExitCode==0,"launch with pending report");
+            Check(!File.ReadAllText(s.Log).Contains("23.4 fps"),"new game owns play.log");
+            string old=s.BuildReport(stream);
+            Check(old!=null&&old.Contains("Медиана базового FPS — 23,4."),"earlier report still sees its own samples");
+            Check(!s.PublishReport(old,18,19),"do not publish after relaunch");
+            Check(s.PublishReport(old,18,18)&&File.ReadAllText(s.Report)==old,"new file");
+            Check(s.PublishReport(old+"updated",19,19)&&!s.PublishReport(old,18,19)&&File.ReadAllText(s.Report)==old+"updated","atomic report winner");
+        }
+        Console.WriteLine("PASS launch while reading an archived log, redirected PowerShell and report generations");
+    }
     static void Preload(Session s) {
         Check(!s.CanPreload,"no prior list");
         var dir=Path.Combine(s.Root,@"cache\pipelines");
@@ -577,6 +592,7 @@ internal static class SessionTests {
             Environment.SetEnvironmentVariable("LARP_UNEXPECTED_TEST_KEY","sample");
             Environment.SetEnvironmentVariable("SAMOGON_UNEXPECTED_TEST_KEY","sample");
             CheckOutput(s); Matrix(s); Preload(s); CardProfile(s); Files(s); TuningOptions(s); LiveChecks(); LiveProgressSceneTests.Run(); HistoryChecks(s);
+            if(args.Length>1)PinnedSession(s,args[1]);
             Console.WriteLine("PASS "+checks+" checks"); return 0;
         }catch(Exception ex){Console.Error.WriteLine(ex.GetType().Name+" "+ex.Message);return 1;}
     }

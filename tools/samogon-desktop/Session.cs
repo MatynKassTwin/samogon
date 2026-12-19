@@ -337,6 +337,40 @@ internal sealed class Session {
         return cancelled?"Прогрев остановлен":"Завершение прогрева не подтверждено";
     }
     internal string Report {get {return Path.Combine(Logs,"samogon-report.txt");}}
+    // Pin the completed log before a new launch can rotate it. The worker never
+    // opens play.log by name and cannot read a different session's samples.
+    internal FileStream PinReport(){
+        return new FileStream(Log,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,65536,FileOptions.SequentialScan);
+    }
+    internal string BuildReport(FileStream finished) {
+        string script=Path.Combine(Root,@"bin\samogon-metrics.ps1");
+        string path=Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe");
+        var plan=Hidden(path,"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \""+script+"\" -FromLauncher");
+        plan.RedirectStandardInput=plan.RedirectStandardOutput=true;
+        plan.StandardOutputEncoding=new UTF8Encoding(false,true);
+        using(var metrics=Process.Start(plan)){
+            var output=metrics.StandardOutput.ReadToEndAsync();
+            var input=metrics.StandardInput;
+            var feed=System.Threading.Tasks.Task.Run(delegate{using(input)finished.CopyTo(input.BaseStream);});
+            if(!metrics.WaitForExit(30000)||metrics.ExitCode!=0||!feed.Wait(2000)||!output.Wait(2000))return null;
+            var report=output.Result;
+            if(report.Length>65536||!report.StartsWith("Samogon — отчёт об одном запуске",StringComparison.Ordinal))return null;
+            return report;
+        }
+    }
+    internal bool PublishReport(string text,int id,int active){
+        if(id!=active||String.IsNullOrEmpty(text))return false;
+        string tmp=Report+"."+Guid.NewGuid().ToString("N")+".tmp";
+        using(var file=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+        using(var writer=new StreamWriter(file,new UTF8Encoding(true)))writer.Write(text);
+        try {
+            if(File.Exists(Report)){
+                if((File.GetAttributes(Report)&FileAttributes.ReparsePoint)!=0)return false;
+                File.Replace(tmp,Report,null);
+            }else File.Move(tmp,Report);
+            return true;
+        }finally{if(File.Exists(tmp))File.Delete(tmp);}
+    }
     internal const string CloseId = "SAMOGON_CLOSE_ID";
     // Loading the engine from a slow drive can take longer than the
     // launcher window. A confirmed stop stays bound to its launch token.

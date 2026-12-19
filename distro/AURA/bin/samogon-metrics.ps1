@@ -2,10 +2,16 @@
 [CmdletBinding()]
 param(
     [string]$LogPath,
-    [string]$ReportPath
+    [string]$ReportPath,
+    [switch]$FromLauncher
 )
 $ErrorActionPreference = 'Stop'
-if (!$LogPath) { $LogPath = Join-Path $PSScriptRoot '..\logs\play.log' }
+if ($FromLauncher) {
+    if ($LogPath -or $ReportPath -or ![Console]::IsInputRedirected -or ![Console]::IsOutputRedirected) {
+        throw 'Для отчёта лаунчера нужны перенаправленные потоки.'
+    }
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+} elseif (!$LogPath) { $LogPath = Join-Path $PSScriptRoot '..\logs\play.log' }
 $ru = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
 function Format-Metric([double]$value) { $value.ToString('0.##', $ru) }
 function Get-MetricMedian($values) {
@@ -67,8 +73,12 @@ $manifest = $cache = $queue = $hold = $psos = $enqueued = ''
 $waits = $peakWait = $own = $other = $maxBuilding = 0
 $ansi = [regex]'\x1b\[[0-?]*[ -/]*[@-~]'
 try {
-    $source = (Get-Item -LiteralPath $LogPath -Force).FullName
-    $stream = [IO.File]::Open($source, 'Open', 'Read', [IO.FileShare]::ReadWrite)
+    if ($FromLauncher) {
+        $stream = [Console]::OpenStandardInput()
+    } else {
+        $source = (Get-Item -LiteralPath $LogPath -Force).FullName
+        $stream = [IO.File]::Open($source, 'Open', 'Read', [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    }
 } catch { throw 'Не удалось открыть журнал AURA для чтения.' }
 try {
     $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)

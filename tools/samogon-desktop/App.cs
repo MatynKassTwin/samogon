@@ -30,6 +30,7 @@ internal sealed partial class App {
     int category;
     Process proc;
     string closeId;
+    int reportGeneration;
     Session.PendingStop stop;
     bool stopMissed;
     readonly DispatcherTimer timer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(1.5)};
@@ -202,7 +203,11 @@ internal sealed partial class App {
                 DwmSetWindowAttribute(hwnd,36,ref text,4);
             }catch(DllNotFoundException){}catch(EntryPointNotFoundException){}
         };
-        w.StateChanged+=delegate{if(running && !preview && w.WindowState!=WindowState.Minimized)Poll();};
+        w.StateChanged+=delegate{
+            if(!preview && w.WindowState!=WindowState.Minimized){
+                if(running)Poll();else PaintHistory();
+            }
+        };
         var area=SystemParameters.WorkArea;
         w.Width=Math.Min(w.Width,area.Width-12);w.Height=Math.Min(w.Height,area.Height-12);
         var art=(DrawingImage)XamlReader.Parse(Read("Horizon"));art.Freeze();
@@ -488,7 +493,7 @@ internal sealed partial class App {
         else s.Save();
         var plan=warm?s.PreloadPlan():s.Plan();
         proc=s.Launch(plan,warm);
-        if(!warm)NewLog();
+        if(!warm){reportGeneration++;NewLog();}
         preloading=warm;repairing=warm&&repair;warmCancel=false;stop=null;stopMissed=false;
         closeId=plan.EnvironmentVariables[Session.CloseId];
         live=new LiveProgress();elapsed.Restart();running=true;
@@ -591,8 +596,8 @@ internal sealed partial class App {
             bool warm=preloading;
             if(!warm)KeepGraph();
             running=preloading=false;elapsed.Stop();live=null;Refresh(false);
-            if(Find<StackPanel>("Statistics").Visibility==Visibility.Visible)OpenStatistics();
             if(w.WindowState==WindowState.Minimized)w.WindowState=WindowState.Normal;
+            if(Find<StackPanel>("Statistics").Visibility==Visibility.Visible)OpenStatistics();
             if(warm){
                 bool retry;
                 var result=s.PreloadStatus(exit,warmCancel,blockRepair,out retry);
@@ -609,17 +614,24 @@ internal sealed partial class App {
             }
             T("FooterTitle").Text=exit==0?"Игра закрыта":"Игра завершилась с кодом "+exit;
             T("FooterText").Text="Подготовка отчёта на вкладке «Данные»…";
+            int generation=reportGeneration;
+            FileStream source;
+            try {source=s.PinReport();}
+            catch(IOException){T("FooterText").Text="Не удалось открыть журнал игры.";return;}
+            catch(UnauthorizedAccessException){T("FooterText").Text="Нет доступа к журналу игры.";return;}
             ThreadPool.QueueUserWorkItem(delegate{
-                bool ok=false;
-                try {
-                    var script=Path.Combine(s.Root,@"bin\samogon-metrics.ps1");
-                    var path=Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe");
-                    using(var metrics=Process.Start(s.Hidden(path,"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \""+script+"\" -LogPath \""+s.Log+"\" -ReportPath \""+s.Report+"\""))) {
-                        ok=metrics.WaitForExit(30000)&&metrics.ExitCode==0;
-                    }
-                }catch{}
+                string report=null;
+                try {using(source)report=s.BuildReport(source);}
+                catch(Exception){/* Fall back to the original log. */}
                 if(!w.Dispatcher.HasShutdownStarted)w.Dispatcher.BeginInvoke((Action)delegate{
-                    if(!running){FillData();T("FooterText").Text=ok?"Отчёт доступен на вкладке «Данные».":"Проверьте play.log в папке журналов.";}
+                    if(reportGeneration!=generation)return;
+                    bool ok=false;
+                    try{ok=s.PublishReport(report,generation,reportGeneration);}
+                    catch(IOException){}catch(UnauthorizedAccessException){}
+                    if(!running){
+                        FillData();
+                        T("FooterText").Text=ok?"Отчёт доступен на вкладке «Данные».":"Проверьте play.log в папке журналов.";
+                    }
                 });
             });
             return;

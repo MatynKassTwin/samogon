@@ -8,7 +8,7 @@ $flags=@('/nologo','/platform:x64','/codepage:65001','/optimize+','/reference:Sy
 if($Tests){
     & "$fx\csc.exe" @flags /target:exe /main:Samogon.SessionTests "/out:$OutDir\SessionTests.exe" "$PSScriptRoot\Tuning.cs" "$PSScriptRoot\Session.cs" "$PSScriptRoot\LiveProgress.cs" "$PSScriptRoot\SessionHistory.cs" "$PSScriptRoot\SessionTests.cs" "$PSScriptRoot\LiveProgressSceneTests.cs"
     if($LASTEXITCODE){throw 'SessionTests build failed'}
-    & "$OutDir\SessionTests.exe" "$OutDir\testdata"
+    & "$OutDir\SessionTests.exe" "$OutDir\testdata" "$PSScriptRoot\..\..\distro\AURA\bin\samogon-metrics.ps1"
     if($LASTEXITCODE){throw 'SessionTests failed'}
 }
 $icon=Join-Path $OutDir 'Samogon.ico'
